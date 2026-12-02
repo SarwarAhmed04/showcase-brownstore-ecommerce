@@ -68,8 +68,8 @@ describe("security hardening", () => {
     }
   });
 
-  it("keeps login at 10 attempts per 15 minutes and enquiries at 8 per hour", () => {
-    assert.deepEqual(LOGIN_LIMIT, { windowMs: 15 * 60 * 1000, max: 10 });
+  it("keeps login at 10 attempts per 1 minute and enquiries at 8 per hour", () => {
+    assert.deepEqual(LOGIN_LIMIT, { windowMs: 1 * 60 * 1000, max: 10 });
     assert.deepEqual(ENQUIRY_LIMIT, { windowMs: 60 * 60 * 1000, max: 8 });
   });
 

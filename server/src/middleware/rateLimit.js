@@ -1,4 +1,4 @@
-export const LOGIN_LIMIT = { windowMs: 15 * 60 * 1000, max: 10 };
+export const LOGIN_LIMIT = { windowMs: 1 * 60 * 1000, max: 10 };
 export const ENQUIRY_LIMIT = { windowMs: 60 * 60 * 1000, max: 8 };
 
 export function clientAddress(req) {
