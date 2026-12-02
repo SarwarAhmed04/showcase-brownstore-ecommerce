@@ -119,6 +119,15 @@ export async function listCurrentTaxonomyNodes() {
   return { nodes: [...nodes.values()], triples };
 }
 
+function liveCollectionIds(snapshot) {
+  const ids = new Set();
+  for (const row of snapshot || []) {
+    const id = String(row?.collectionId || "").trim();
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
 export async function resolveTaxonomyNotices(partnerSlug, triples) {
   const partner = String(partnerSlug || "").toLowerCase();
   if (!requiredTaxonomyKeys(partner).length) return { resolved: 0 };
@@ -132,6 +141,9 @@ export async function resolveTaxonomyNotices(partnerSlug, triples) {
       .filter((row) => isTaxonomyComplete(partner, row.values))
       .map((row) => String(row.brownCollectionId))
   );
+  const liveCollections = liveCollectionIds(snapshot);
+  // An empty catalog must not close alerts. A failed read looks the same as "everything was deleted".
+  const catalogPresent = liveCollections.size > 0;
   const collectionsByCategory = new Map();
   const collectionsBySubcategory = new Map();
   for (const row of snapshot) {
@@ -142,8 +154,11 @@ export async function resolveTaxonomyNotices(partnerSlug, triples) {
   const done = [];
   for (const notice of open) {
     let ready = false;
-    if (notice.scope === "collection") ready = complete.has(notice.targetId);
-    else if (notice.scope === "subcategory") {
+    if (notice.scope === "collection") {
+      const mapped = complete.has(notice.targetId);
+      const gone = catalogPresent && !liveCollections.has(notice.targetId);
+      ready = mapped || gone;
+    } else if (notice.scope === "subcategory") {
       const cols = collectionsBySubcategory.get(notice.targetId);
       ready = Boolean(cols?.size && [...cols].every((id) => complete.has(id)));
     } else if (notice.scope === "category") {
@@ -209,6 +224,18 @@ export async function syncBrownTaxonomyNotices() {
 
   for (const partner of PARTNER_SLUGS) await resolveTaxonomyNotices(partner, triples);
   return { baseline: false, created: fresh.length * PARTNER_SLUGS.length };
+}
+
+/** Close collection alerts that are already mapped or no longer in the live catalog. */
+export async function reconcileOpenTaxonomyNotices() {
+  const { triples } = await listCurrentTaxonomyNodes();
+  if (!liveCollectionIds(triples).size) return { resolved: 0 };
+  let resolved = 0;
+  for (const partner of PARTNER_SLUGS) {
+    const result = await resolveTaxonomyNotices(partner, triples);
+    resolved += result.resolved || 0;
+  }
+  return { resolved };
 }
 
 export async function runTaxonomyCheck(task = syncBrownTaxonomyNotices) {

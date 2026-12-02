@@ -1,0 +1,58 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { isRegularAdminPlatformBlocked } from "./utils/platformAccess.js";
+
+describe("regular admin platform access", () => {
+  it("keeps mapping reads and writes open", () => {
+    const allowed = [
+      ["GET", "/platforms/gini/category-setup"],
+      ["PUT", "/platforms/gini/category-setup/col-1"],
+      ["GET", "/platforms/gini/categories"],
+      ["GET", "/platforms/gini/taxonomy-notices"],
+      ["GET", "/platforms/gini"],
+      ["GET", "/platforms"],
+      ["GET", "/stats"],
+      ["GET", "/products"],
+      ["GET", "/platforms/miswag/mapping-categories"],
+      ["PUT", "/platforms/miswag/mapping-categories/col-1"],
+      ["GET", "/platforms/miswag/sync-one/categories"],
+      ["GET", "/platforms/miswag/sync-one/brands"],
+      ["POST", "/platforms/elryan/mapping/save"],
+      ["PUT", "/platforms/elryan/value-mappings"],
+      ["POST", "/platforms/elryan/warranty-mapping"],
+      ["POST", "/platforms/elryan/collection-dimensions"],
+      ["POST", "/platforms/elryan/staging-dimensions"],
+      ["POST", "/platforms/elryan/category-catalog/sync"],
+    ];
+    for (const [method, path] of allowed) {
+      assert.equal(isRegularAdminPlatformBlocked(method, path), false, `${method} ${path}`);
+    }
+  });
+
+  it("blocks the other platform sections", () => {
+    const blocked = [
+      ["GET", "/platforms/gini/connection"],
+      ["PUT", "/platforms/miswag/connection"],
+      ["POST", "/platforms/gini/sync-one/send"],
+      ["POST", "/platforms/elryan/sync-all/start"],
+      ["POST", "/platforms/miswag/sync-one/send"],
+      ["GET", "/platforms/miswag/sync-one/products"],
+      ["POST", "/platforms/gini/sync-all/start"],
+      ["GET", "/platforms/gini/availability"],
+      ["POST", "/platforms/gini/availability"],
+      ["GET", "/platforms/gini/excel"],
+      ["PUT", "/platforms/gini/excel-columns"],
+      ["GET", "/platforms/gini/products"],
+      ["PATCH", "/platforms/gini/products/abc"],
+      ["PATCH", "/platforms/gini"],
+      ["POST", "/platforms"],
+      ["POST", "/commissions"],
+      ["DELETE", "/commissions/abc"],
+      ["POST", "/platforms/elryan/staging-price-approvals"],
+    ];
+    for (const [method, path] of blocked) {
+      assert.equal(isRegularAdminPlatformBlocked(method, path), true, `${method} ${path}`);
+    }
+    assert.equal(isRegularAdminPlatformBlocked("GET", "/commissions"), false);
+  });
+});

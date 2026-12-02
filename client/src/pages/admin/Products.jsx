@@ -251,7 +251,17 @@ export default function AdminProducts() {
     setSyncing(true);
     setMessage("");
     try {
-      const result = await api.sync();
+      const result = await api.sync((status) => {
+        const pages = Number(status?.progress?.pagesCompleted) || 0;
+        const total = Number(status?.progress?.totalPages) || 0;
+        if (total > 0) {
+          setMessage(
+            t.syncProgress
+              .replace("{pages}", pages.toLocaleString("en-US"))
+              .replace("{total}", total.toLocaleString("en-US"))
+          );
+        }
+      });
       const synced = Number(result.uniqueProducts ?? result.products ?? 0).toLocaleString("en-US");
       const remote = Number(result.remoteTotal || result.uniqueProducts || result.products || 0).toLocaleString(
         "en-US"
@@ -260,7 +270,9 @@ export default function AdminProducts() {
       const refreshed = await api.adminProducts(query);
       setData(refreshed);
     } catch (err) {
-      setMessage(err.message);
+      if (err.code === "still_running") setMessage(t.syncStillRunning);
+      else if (err.code === "sync_stopped") setMessage(t.syncStopped);
+      else setMessage(err.message);
     } finally {
       setSyncing(false);
     }

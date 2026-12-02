@@ -214,13 +214,15 @@ function GiniCategorySetup({ partnerSlug, t, lang, onNotices, onOpenConnection }
       {connectionRequired ? (
         <section className="rounded-3xl bg-amber-50 p-5 text-amber-950 ring-1 ring-amber-200">
           <p className="font-semibold">{t.giniConnectFirst}</p>
-          <button
-            type="button"
-            onClick={onOpenConnection}
-            className="mt-3 rounded-full bg-brown px-4 py-2 text-sm font-semibold text-cream"
-          >
-            {t.giniOpenConnection}
-          </button>
+          {onOpenConnection ? (
+            <button
+              type="button"
+              onClick={onOpenConnection}
+              className="mt-3 rounded-full bg-brown px-4 py-2 text-sm font-semibold text-cream"
+            >
+              {t.giniOpenConnection}
+            </button>
+          ) : null}
         </section>
       ) : null}
 

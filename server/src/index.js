@@ -21,11 +21,15 @@ import { Category } from "./models/Category.js";
 import { startIbsherAutoSync } from "./utils/ibsherAutoSync.js";
 import { maybeArmOwnershipWindow } from "./utils/giniOwnershipAuthorizationWindow.js";
 import { OWNERSHIP_SAVE_INDEXES_READY, OWNERSHIP_SAVE_RELEASED } from "./utils/giniVariantOwnershipAudit.js";
+import { securityHeaders } from "./middleware/securityHeaders.js";
+import { productionSecretError } from "./utils/productionSecrets.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const port = Number(process.env.PORT) || 5000;
 const isProd = process.env.NODE_ENV === "production";
+
+if (isProd) app.set("trust proxy", 1);
 
 function allowedOrigins() {
   const listed = String(process.env.CLIENT_ORIGIN || "http://localhost:5173")
@@ -36,6 +40,7 @@ function allowedOrigins() {
   return [...new Set(listed)];
 }
 
+app.use(securityHeaders);
 app.use((req, res, next) => {
   if (req.path.startsWith("/api/partners")) {
     return cors({
@@ -134,9 +139,8 @@ async function importFileCache() {
 
 async function start() {
   armClosedOwnershipWindow();
-  if (isProd && (!process.env.JWT_SECRET || process.env.JWT_SECRET === "change-this-to-a-long-random-secret")) {
-    throw new Error("Set a strong JWT_SECRET before running in production");
-  }
+  const secretError = productionSecretError();
+  if (secretError) throw new Error(secretError);
 
   await connectDatabase();
   await seedAdmin();

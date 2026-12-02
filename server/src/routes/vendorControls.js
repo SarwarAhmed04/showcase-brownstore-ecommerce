@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { isPrimaryAdmin } from "../utils/adminUser.js";
 import {
   listVendorControlRows,
   setVendorBlock,
@@ -14,6 +15,15 @@ function sendError(res, err, fallback) {
     code: err?.code || "",
   });
 }
+
+function requirePrimaryAdmin(req, res, next) {
+  if (!isPrimaryAdmin(req.user)) {
+    return res.status(403).json({ message: "Only the primary admin can manage vendors and brands" });
+  }
+  next();
+}
+
+vendorControlsRouter.use("/vendor-controls", requirePrimaryAdmin);
 
 vendorControlsRouter.get("/vendor-controls", async (req, res) => {
   try {

@@ -17,17 +17,7 @@
       rel="stylesheet"
     />
     <title>Brown Store</title>
-    <script>
-      (function () {
-        try {
-          if (location.pathname.indexOf("/admin") !== 0) {
-            document.documentElement.classList.add("sf");
-          } else if (localStorage.getItem("brownstore-admin-theme") === "dark") {
-            document.documentElement.classList.add("admin-dark");
-          }
-        } catch (e) {}
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

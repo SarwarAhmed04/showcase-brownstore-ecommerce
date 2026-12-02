@@ -4,6 +4,7 @@ import { Category, categoryListSort } from "../models/Category.js";
 import { CATEGORY_LAYOUTS, getSiteSettings } from "../models/SiteSettings.js";
 import { requireAdmin } from "../middleware/auth.js";
 import { isPrimaryAdmin, toAdminAccount, verifyApiKeyPin } from "../utils/adminUser.js";
+import { isRegularAdminPlatformBlocked } from "../utils/platformAccess.js";
 import { User } from "../models/User.js";
 import bcrypt from "bcryptjs";
 import { brownStoreSellingPriceExpr, matchesImportedDiscount } from "../utils/ibsherPrice.js";
@@ -38,6 +39,7 @@ import {
 import { applyCatalogAbsence } from "../utils/catalogStaleGuard.js";
 import { syncRemoteCategories } from "../utils/categoryCatalogSync.js";
 import { defaultPauseFileExists, manualCatalogSyncAllowed } from "../utils/ibsherAutoSync.js";
+import { createCatalogSyncJob } from "../utils/catalogSyncJob.js";
 import {
   BROWNSTORE_PRODUCTS_PATH,
   catalogSyncMeta,
@@ -98,11 +100,15 @@ import {
   productEligibility,
 } from "../utils/platformTaxonomy.js";
 import { eligibilityBucket } from "../utils/platformEligibility.js";
-import { runTaxonomyCheck } from "../utils/taxonomyNotices.js";
+import { reconcileOpenTaxonomyNotices, runTaxonomyCheck } from "../utils/taxonomyNotices.js";
 import { PlatformTaxonomyNotice } from "../models/PlatformTaxonomyNotice.js";
 
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
+adminRouter.use((req, res, next) => {
+  if (isPrimaryAdmin(req.user) || !isRegularAdminPlatformBlocked(req.method, req.path)) return next();
+  return res.status(403).json({ message: "Only the primary admin can use this platform section" });
+});
 adminRouter.use(platformManagementRouter);
 adminRouter.use(miswagConnectionRouter);
 adminRouter.use(giniConnectionRouter);
@@ -759,7 +765,7 @@ adminRouter.patch("/banners/:slot", async (req, res) => {
   }
 });
 
-let activeSync = null;
+const catalogJob = createCatalogSyncJob();
 
 function catalogValue(value) {
   if (value == null) return null;
@@ -920,11 +926,18 @@ async function runCatalogSync() {
         seen.add(id);
         fresh.push(item);
       }
-      if (!fresh.length) return;
-      const write = await upsertProducts(fresh, syncedAt);
-      inserted += write.inserted;
-      updated += write.updated;
-      refreshed += write.refreshed;
+      if (fresh.length) {
+        const write = await upsertProducts(fresh, syncedAt);
+        inserted += write.inserted;
+        updated += write.updated;
+        refreshed += write.refreshed;
+      }
+      catalogJob.noteProgress({
+        pagesCompleted: pagesFetched.size,
+        totalPages: Number(pageMeta.totalPages) || 0,
+        uniqueProducts: seen.size,
+        remoteTotal: Number(pageMeta.remoteTotal) || 0,
+      });
     });
   } catch (err) {
     const reason = String(err.message || "Catalog sync failed");
@@ -1036,16 +1049,33 @@ async function upsertRemoteCategoriesFetch() {
 }
 
 export function syncFromIbsher() {
-  if (!activeSync) {
-    activeSync = runCatalogSync().finally(() => {
-      activeSync = null;
-    });
-  }
-  return activeSync;
+  return catalogJob.start(() => runCatalogSync()).promise;
+}
+
+function catalogJobResponse() {
+  const snap = catalogJob.snapshot();
+  const result = snap.result && typeof snap.result === "object" ? snap.result : {};
+  return {
+    ...catalogSyncMeta(),
+    ...result,
+    status: snap.status,
+    running: snap.status === "running",
+    startedAt: snap.startedAt,
+    finishedAt: snap.finishedAt,
+    progress: snap.progress,
+    message:
+      snap.status === "failed"
+        ? snap.error || "Sync failed"
+        : snap.status === "complete"
+          ? "Sync complete"
+          : snap.status === "running"
+            ? "Sync started"
+            : "",
+  };
 }
 
 adminRouter.get("/sync/status", (_req, res) => {
-  res.json(catalogSyncMeta());
+  res.json(catalogJobResponse());
 });
 
 adminRouter.post("/sync", async (req, res) => {
@@ -1066,30 +1096,29 @@ adminRouter.post("/sync", async (req, res) => {
     });
     return;
   }
-  try {
-    const result = await syncFromIbsher();
-    await logActivity(req, "catalog.sync", {
-      products: result.uniqueProducts,
-      categories: result.categories,
-      source: result.source,
-      remoteTotal: result.remoteTotal,
-      limited: result.limited,
-      pausedAuthorization: decision.authorized,
-      actorId: String(req.user?._id || ""),
-    });
-    res.json({
-      message: "Sync complete",
-      ...result,
-    });
-  } catch (err) {
-    console.error("Catalog sync failed:", err.message);
-    const meta = catalogSyncMeta();
-    res.status(502).json({
-      message: err.message || "Sync failed",
-      ...meta,
-      ...(err.diagnostics || {}),
-    });
+  const alreadyRunning = catalogJob.isRunning();
+  const pending = syncFromIbsher();
+  if (!alreadyRunning) {
+    pending
+      .then((result) =>
+        logActivity(req, "catalog.sync", {
+          products: result.uniqueProducts,
+          categories: result.categories,
+          source: result.source,
+          remoteTotal: result.remoteTotal,
+          limited: result.limited,
+          pausedAuthorization: decision.authorized,
+          actorId: String(req.user?._id || ""),
+        })
+      )
+      .catch((err) => {
+        console.error("Catalog sync failed:", err.message);
+      });
   }
+  res.status(202).json({
+    ...catalogJobResponse(),
+    message: alreadyRunning ? "Sync already running" : "Sync started",
+  });
 });
 
 function parsePercentage(value) {
@@ -1134,6 +1163,11 @@ function customizedProductMatches(product, overrides, q) {
 }
 
 async function partnerCounts() {
+  try {
+    await reconcileOpenTaxonomyNotices();
+  } catch (err) {
+    console.error("Taxonomy notice resolve failed:", err?.message || err);
+  }
   const [ruleCounts, customRows, noticeRows] = await Promise.all([
     Commission.aggregate([{ $group: { _id: "$partner", rules: { $sum: 1 } } }]),
     PlatformProduct.find({}, { partner: 1, overrides: 1 }).lean(),
@@ -1815,8 +1849,10 @@ adminRouter.delete("/commissions/:id", async (req, res) => {
 adminRouter.get("/accounts", async (req, res) => {
   try {
     const users = await User.find().sort({ createdAt: 1 });
+    const primary = isPrimaryAdmin(req.user);
     res.json({
-      canDelete: isPrimaryAdmin(req.user),
+      canCreate: primary,
+      canDelete: primary,
       accounts: users.map(toAdminAccount),
     });
   } catch (err) {
@@ -1827,6 +1863,9 @@ adminRouter.get("/accounts", async (req, res) => {
 
 adminRouter.post("/accounts", async (req, res) => {
   try {
+    if (!isPrimaryAdmin(req.user)) {
+      return res.status(403).json({ message: "Only the primary admin can create accounts" });
+    }
     const email = String(req.body.email || "").toLowerCase().trim();
     const password = String(req.body.password || "");
     if (!email || !email.includes("@")) {

@@ -189,16 +189,27 @@ export async function platformDashboard(partner) {
   const noticeFilter = { partner: partner.slug, status: "open" };
   // Miswag Mapping Categories alerts are Collection-scoped only.
   if (partner.slug === "miswag") noticeFilter.scope = "collection";
-  const [eligibility, priceRules, collectionIds, newTaxonomyAlerts] = await Promise.all([
+  const [eligibility, priceRules, collectionIds] = await Promise.all([
     countEligibility(context),
     Commission.countDocuments({ partner: partner.slug }),
     Product.aggregate([
       { $match: { "collectionName._id": { $exists: true, $nin: [null, ""] } } },
       { $group: { _id: { $toString: "$collectionName._id" } } },
     ]),
-    PlatformTaxonomyNotice.countDocuments(noticeFilter),
   ]);
-  const known = new Set(collectionIds.map((row) => String(row._id || "")).filter(Boolean));
+  const knownIds = collectionIds.map((row) => String(row._id || "")).filter(Boolean);
+  if (knownIds.length) {
+    try {
+      await resolveTaxonomyNotices(
+        partner.slug,
+        knownIds.map((id) => ({ categoryId: "", subcategoryId: "", collectionId: id }))
+      );
+    } catch (err) {
+      console.error("Taxonomy notice resolve failed:", err?.message || err);
+    }
+  }
+  const newTaxonomyAlerts = await PlatformTaxonomyNotice.countDocuments(noticeFilter);
+  const known = new Set(knownIds);
   let configuredCollections = 0;
   for (const id of context.configuredCollectionIds) {
     if (known.has(id)) configuredCollections += 1;

@@ -151,11 +151,13 @@ function AdminShell() {
     { to: "/admin", end: true, label: t.dashboard, icon: LayoutGrid },
     { to: "/admin/products", label: t.products, icon: Package },
     { to: "/admin/categories", label: t.categoriesPage, icon: Tags },
-    { to: "/admin/vendors", label: t.vendorControls, icon: Store },
+    ...(user?.isPrimary
+      ? [{ to: "/admin/vendors", label: t.vendorControls, icon: Store }]
+      : []),
     { to: "/admin/platforms", label: t.platforms, icon: PlatformNavIcon },
     { to: "/admin/activity", label: t.activity, icon: Activity },
     { to: "/admin/banners", label: t.banners, icon: Image },
-    { to: "/admin/accounts", label: t.accounts, icon: Users },
+    ...(user?.isPrimary ? [{ to: "/admin/accounts", label: t.accounts, icon: Users }] : []),
   ];
 
   function onLogout() {

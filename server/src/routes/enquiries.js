@@ -1,10 +1,11 @@
 import { Router } from "express";
 import { Enquiry } from "../models/Enquiry.js";
 import { logActivity } from "../utils/activity.js";
+import { enquiryRateLimit } from "../middleware/rateLimit.js";
 
 export const enquiriesRouter = Router();
 
-enquiriesRouter.post("/", async (req, res) => {
+enquiriesRouter.post("/", enquiryRateLimit, async (req, res) => {
   try {
     const name = String(req.body?.name || "").trim();
     const email = String(req.body?.email || "").trim();

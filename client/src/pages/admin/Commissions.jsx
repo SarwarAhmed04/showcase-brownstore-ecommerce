@@ -78,6 +78,7 @@ import MiswagMappingCategories from "../../components/admin/platform/MiswagMappi
 import MiswagSyncAll from "../../components/admin/platform/MiswagSyncAll";
 import PlatformOverview from "../../components/admin/platform/PlatformOverview";
 import { reasonLabel, StatusBadge } from "../../components/admin/platform/platformUi";
+import { defaultMappingTab, isPlatformMappingSection } from "../../components/admin/platform/PlatformSidebar";
 import { usePlatformNav } from "../../components/admin/platform/platformNav";
 import {
   applyFilterChange,
@@ -1068,14 +1069,14 @@ function PartnerCommission({ partnerSlug, t, lang }) {
   const [editOpen, setEditOpen] = useState(false);
   const [editName, setEditName] = useState("");
   const [editImage, setEditImage] = useState("");
-  const [tab, setTab] = useState("overview");
+  const [tab, setTab] = useState(() => (isPrimary ? "overview" : defaultMappingTab(partnerSlug)));
   const [noticeCount, setNoticeCount] = useState(0);
 
   useEffect(() => {
-    if (partnerSlug !== "elryan") return;
-    const next = resolveElryanPlatformTab(tab);
+    let next = partnerSlug === "elryan" ? resolveElryanPlatformTab(tab) : tab;
+    if (!isPrimary && !isPlatformMappingSection(next)) next = defaultMappingTab(partnerSlug);
     if (next !== tab) setTab(next);
-  }, [partnerSlug, tab]);
+  }, [partnerSlug, tab, isPrimary]);
 
   useEffect(() => {
     let ignore = false;
@@ -1275,7 +1276,7 @@ function PartnerCommission({ partnerSlug, t, lang }) {
     setPriceDetailId(null);
     setEligibility("all");
     facetKeyRef.current = "";
-    setTab("overview");
+    setTab(isPrimary ? "overview" : defaultMappingTab(partnerSlug));
     setExcelColumns([]);
     setExcelSaved(false);
     setColumnToDelete(null);
@@ -1692,9 +1693,16 @@ function PartnerCommission({ partnerSlug, t, lang }) {
       setNav(null);
       return undefined;
     }
-    setNav({ partner, tab, setTab, onEdit: openPlatformEditor, noticeCount });
+    setNav({
+      partner,
+      tab,
+      setTab,
+      onEdit: isPrimary ? openPlatformEditor : null,
+      noticeCount,
+      mappingOnly: !isPrimary,
+    });
     return undefined;
-  }, [partner, tab, setNav, openPlatformEditor, noticeCount]);
+  }, [partner, tab, setNav, openPlatformEditor, noticeCount, isPrimary]);
 
   useEffect(() => () => setNav(null), [setNav]);
 
@@ -2192,7 +2200,7 @@ function PartnerCommission({ partnerSlug, t, lang }) {
           t={t}
           lang={lang}
           onNotices={setNoticeCount}
-          onOpenConnection={() => setTab("connection")}
+          onOpenConnection={isPrimary ? () => setTab("connection") : null}
         />
       ) : null}
 

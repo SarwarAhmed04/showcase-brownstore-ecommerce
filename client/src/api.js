@@ -56,6 +56,35 @@ async function downloadFile(path, filename) {
   URL.revokeObjectURL(url);
 }
 
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Start the catalog sync, then poll. The POST itself stays short so a live proxy does not cut it off. */
+async function syncCatalog(onProgress) {
+  const started = await request("/api/admin/sync", { method: "POST" });
+  const startedAt = started.startedAt || "";
+  const deadline = Date.now() + 60 * 60 * 1000;
+  let status = started;
+  while (status.status === "running") {
+    if (typeof onProgress === "function") onProgress(status);
+    if (Date.now() > deadline) {
+      const err = new Error("Catalog sync is still running.");
+      err.code = "still_running";
+      throw err;
+    }
+    await wait(3000);
+    status = await request("/api/admin/sync/status");
+    if (status.status === "idle" || (startedAt && status.startedAt && status.startedAt !== startedAt)) {
+      const err = new Error("Catalog sync stopped before it finished.");
+      err.code = "sync_stopped";
+      throw err;
+    }
+  }
+  if (status.status === "failed") throw new Error(status.message || "Sync failed");
+  return status;
+}
+
 export const api = {
   products: (params = {}) => {
     const qs = new URLSearchParams();
@@ -92,7 +121,7 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
-  sync: () => request("/api/admin/sync", { method: "POST" }),
+  sync: (onProgress) => syncCatalog(onProgress),
   syncCategories: () => request("/api/admin/categories/sync", { method: "POST" }),
   reorderCategories: (ids) =>
     request("/api/admin/categories/order", {

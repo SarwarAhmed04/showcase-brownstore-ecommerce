@@ -203,11 +203,25 @@ export async function listMiswagCategoryMappings({
   page = 1,
   limit = 20,
 } = {}) {
-  const [{ collections }, configs, openNotices] = await Promise.all([
+  const [{ collections }, configs] = await Promise.all([
     discoverBrownCollections(),
     PlatformTaxonomyConfig.find({ partner: PARTNER }).lean(),
-    listOpenCollectionNotices(100),
   ]);
+  if (collections.length) {
+    try {
+      await resolveTaxonomyNotices(
+        PARTNER,
+        collections.map((row) => ({
+          categoryId: clean(row.brownCategoryId),
+          subcategoryId: clean(row.brownSubCategoryId),
+          collectionId: clean(row.brownCollectionId),
+        }))
+      );
+    } catch (err) {
+      console.error("Miswag mapping notice resolve failed:", err?.message || err);
+    }
+  }
+  const openNotices = await listOpenCollectionNotices(100);
   const byCollection = new Map(
     configs.map((row) => [clean(row.brownCollectionId), row.values || {}])
   );

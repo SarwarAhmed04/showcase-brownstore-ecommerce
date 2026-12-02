@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
+import express from "express";
 import mongoose from "mongoose";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { vendorControlsRouter } from "./routes/vendorControls.js";
 import { CatalogBlock } from "./models/CatalogBlock.js";
 import { Product } from "./models/Product.js";
 import { Partner } from "./models/Partner.js";
@@ -133,5 +135,49 @@ describe("catalog vendor/brand blocks", { concurrency: 1 }, () => {
       () => setVendorBrandBlock("vendor-a", "brand-a", false),
       (err) => err.code === "vendor_inactive"
     );
+  });
+});
+
+describe("vendor control access", () => {
+  it("lets only the primary admin read or change vendors and brands", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = { email: "staff@brown.com", role: "admin" };
+      next();
+    });
+    const admin = express.Router();
+    admin.use(vendorControlsRouter);
+    admin.get("/stats", (_req, res) => res.json({ products: 3 }));
+    app.use("/api/admin", admin);
+    const server = await new Promise((resolve) => {
+      const running = app.listen(0, "127.0.0.1", () => resolve(running));
+    });
+    try {
+      const { port } = server.address();
+      const root = `http://127.0.0.1:${port}/api/admin`;
+      const stats = await fetch(`${root}/stats`);
+      assert.equal(stats.status, 200);
+      assert.deepEqual(await stats.json(), { products: 3 });
+      const base = `${root}/vendor-controls`;
+      const list = await fetch(base);
+      const vendor = await fetch(`${base}/vendors/vendor-a`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active: false }),
+      });
+      const brand = await fetch(`${base}/vendors/vendor-a/brands/brand-a`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active: false }),
+      });
+      assert.equal(list.status, 403);
+      assert.equal(vendor.status, 403);
+      assert.equal(brand.status, 403);
+      const body = await list.json();
+      assert.match(body.message, /primary admin/i);
+    } finally {
+      await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    }
   });
 });

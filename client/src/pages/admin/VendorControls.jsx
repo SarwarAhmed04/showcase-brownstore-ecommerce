@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
+import { Navigate } from "react-router-dom";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { api } from "../../api";
+import { useAuth } from "../../context/AuthContext";
 import { useLang } from "../../context/LangContext";
 import { tName } from "../../i18n";
 import Spinner from "../../components/Spinner";
@@ -36,6 +38,8 @@ function Toggle({ checked, disabled, onChange, label }) {
 
 export default function AdminVendorControls() {
   const { t, lang } = useLang();
+  const { user } = useAuth();
+  const allowed = Boolean(user?.isPrimary);
   const [q, setQ] = useState("");
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -50,6 +54,7 @@ export default function AdminVendorControls() {
   }
 
   useEffect(() => {
+    if (!allowed) return undefined;
     let ignore = false;
     const timer = setTimeout(() => {
       api
@@ -68,7 +73,7 @@ export default function AdminVendorControls() {
       ignore = true;
       clearTimeout(timer);
     };
-  }, [listKey]);
+  }, [allowed, listKey]);
 
   const rows = data?.rows || [];
   const counts = data?.counts || { vendors: 0, inactiveVendors: 0, inactiveBrands: 0 };
@@ -80,6 +85,8 @@ export default function AdminVendorControls() {
       .replace("{inactiveVendors}", formatCount(counts.inactiveVendors))
       .replace("{inactiveBrands}", formatCount(counts.inactiveBrands));
   }, [t.vendorControlsSummary, counts]);
+
+  if (!allowed) return <Navigate to="/admin" replace />;
 
   function toggleOpen(vendorId) {
     setOpenVendors((prev) => {

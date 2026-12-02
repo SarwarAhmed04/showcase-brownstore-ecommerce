@@ -5,6 +5,7 @@ export function primaryAdminEmail() {
 }
 
 export function isPrimaryAdmin(user) {
+  if (user?.isPrimary === true) return true;
   return String(user?.email || "").toLowerCase() === primaryAdminEmail();
 }
 
@@ -29,7 +30,7 @@ export function toAdminAccount(user) {
     id: user._id.toString(),
     email,
     role: user.role,
-    isPrimary: email === primaryAdminEmail(),
+    isPrimary: isPrimaryAdmin(user),
     createdAt: user.createdAt,
   };
 }

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Navigate } from "react-router-dom";
 import { api } from "../../api";
 import { useAuth } from "../../context/AuthContext";
 import { useLang } from "../../context/LangContext";
@@ -7,7 +8,9 @@ import Spinner from "../../components/Spinner";
 export default function AdminAccounts() {
   const { t } = useLang();
   const { user } = useAuth();
+  const allowed = Boolean(user?.isPrimary);
   const [accounts, setAccounts] = useState([]);
+  const [canCreate, setCanCreate] = useState(false);
   const [canDelete, setCanDelete] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -21,15 +24,20 @@ export default function AdminAccounts() {
       .adminAccounts()
       .then((data) => {
         setAccounts(data.accounts || []);
+        setCanCreate(Boolean(data.canCreate));
         setCanDelete(Boolean(data.canDelete));
       });
   }
 
   useEffect(() => {
+    if (!allowed) return undefined;
     load()
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
-  }, []);
+    return undefined;
+  }, [allowed]);
+
+  if (!allowed) return <Navigate to="/admin" replace />;
 
   async function onAdd(event) {
     event.preventDefault();
@@ -82,38 +90,42 @@ export default function AdminAccounts() {
           <p className="text-[11px] font-semibold tracking-[0.2em] text-tan uppercase">
             {t.addAccount}
           </p>
-          <form onSubmit={onAdd} className="mt-5 space-y-4">
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-brown/50">{t.emailLabel}</label>
-              <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                required
-                autoComplete="off"
-                className="w-full rounded-full border border-brown/10 bg-cream px-4 py-2.5 text-sm outline-none ring-tan/40 focus:ring-2"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-brown/50">{t.password}</label>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-                minLength={8}
-                autoComplete="new-password"
-                className="w-full rounded-full border border-brown/10 bg-cream px-4 py-2.5 text-sm outline-none ring-tan/40 focus:ring-2"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={busy}
-              className="w-full rounded-full bg-brown px-5 py-2.5 text-sm font-semibold text-cream disabled:opacity-50"
-            >
-              {t.addAccount}
-            </button>
-          </form>
+          {canCreate ? (
+            <form onSubmit={onAdd} className="mt-5 space-y-4">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-brown/50">{t.emailLabel}</label>
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  required
+                  autoComplete="off"
+                  className="w-full rounded-full border border-brown/10 bg-cream px-4 py-2.5 text-sm outline-none ring-tan/40 focus:ring-2"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-brown/50">{t.password}</label>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  className="w-full rounded-full border border-brown/10 bg-cream px-4 py-2.5 text-sm outline-none ring-tan/40 focus:ring-2"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full rounded-full bg-brown px-5 py-2.5 text-sm font-semibold text-cream disabled:opacity-50"
+              >
+                {t.addAccount}
+              </button>
+            </form>
+          ) : (
+            <p className="mt-5 text-sm text-brown/55">{t.onlyPrimaryCanCreate}</p>
+          )}
         </section>
 
         <section className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5">

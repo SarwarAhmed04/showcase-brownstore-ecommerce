@@ -293,6 +293,65 @@ describe("Miswag Mapping Categories", { concurrency: 1 }, () => {
     assert.equal(listed.notices[0].message, "New BrownStore collection needs Miswag category mapping");
   });
 
+  it("drops a stale alert when the collection is already mapped", async () => {
+    await Product.create(product("base-mapped", "col-old"));
+    await syncBrownTaxonomyNotices();
+    await Product.create(product("stands-mapped", "col-stands"));
+    await syncBrownTaxonomyNotices();
+    await PlatformTaxonomyConfig.create([
+      {
+        partner: "miswag",
+        brownCollectionId: "col-old",
+        values: { categoryId: "L4-100", categoryName: "Other" },
+      },
+      {
+        partner: "miswag",
+        brownCollectionId: "col-stands",
+        values: { categoryId: "L3-346", categoryName: "Music Stands" },
+      },
+    ]);
+
+    const listed = await listMiswagCategoryMappings();
+    assert.equal(listed.counts.total, 2);
+    assert.equal(listed.counts.mapped, 2);
+    assert.equal(listed.counts.missing, 0);
+    assert.equal(listed.counts.newCollectionAlerts, 0);
+    assert.equal(listed.notices.length, 0);
+    assert.equal(
+      await PlatformTaxonomyNotice.countDocuments({
+        partner: "miswag",
+        scope: "collection",
+        targetId: "col-stands",
+        status: "resolved",
+      }),
+      1
+    );
+  });
+
+  it("drops a stale alert when the collection is no longer in the catalog", async () => {
+    await Product.create(product("base-gone", "col-old"));
+    await syncBrownTaxonomyNotices();
+    await Product.create(product("stands-gone", "col-stands"));
+    await syncBrownTaxonomyNotices();
+    await Product.deleteMany({ ibsherId: "ibs-stands-gone" });
+    await PlatformTaxonomyConfig.create({
+      partner: "miswag",
+      brownCollectionId: "col-old",
+      values: { categoryId: "L4-100", categoryName: "Other" },
+    });
+
+    const listed = await listMiswagCategoryMappings();
+    assert.equal(listed.counts.total, 1);
+    assert.equal(listed.counts.missing, 0);
+    assert.equal(listed.counts.newCollectionAlerts, 0);
+    assert.equal(listed.notices.length, 0);
+
+    const platforms = await call("GET", "/api/admin/platforms");
+    assert.equal(platforms.status, 200);
+    const miswag = (platforms.json.platforms || []).find((row) => row.slug === "miswag");
+    assert.equal(miswag.taxonomyNotices, 0);
+  });
+
   it("saving a mapping resolves the new Collection notice", async () => {
     await Product.create(product("base-3", "col-old"));
     await syncBrownTaxonomyNotices();

@@ -46,7 +46,7 @@ export default function EnquiryDialog({ product, trigger, defaultSubject }) {
         err.details.forEach((d) => setError(d.field, { message: d.message }))
         toast.error(t.toastFields)
       } else {
-        toast.error(err.message || t.toastSendFail)
+        toast.error(err.code === "rate_limited" ? t.tooManyAttempts : (err.message || t.toastSendFail))
       }
     }
   }

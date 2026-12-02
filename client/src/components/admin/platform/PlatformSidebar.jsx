@@ -11,6 +11,29 @@ import {
   withElryanSharedSections,
 } from "../../../utils/elryanCategoryMappingPage";
 
+const MAPPING_SECTION_IDS = new Set([
+  "mapping",
+  "mappingCategories",
+  "elryanCategoryMapping",
+  "elryanBrandMapping",
+  "elryanColourMapping",
+  "elryanWarrantyMapping",
+  "elryanDimensionsMapping",
+  "elryanCategories",
+  "elryanSmartMapping",
+  "elryanAttributes",
+]);
+
+export function isPlatformMappingSection(id) {
+  return MAPPING_SECTION_IDS.has(String(id || ""));
+}
+
+export function defaultMappingTab(partnerSlug) {
+  if (partnerSlug === "miswag") return "mappingCategories";
+  if (partnerSlug === "elryan") return "elryanCategoryMapping";
+  return "mapping";
+}
+
 export const PLATFORM_SECTIONS = [
   ["overview", "overviewTab"],
   ["mapping", "categoryMapping"],
@@ -145,7 +168,9 @@ export function PlatformNavBody({ nav, t, onNavigate }) {
           sharedSections: PLATFORM_SECTIONS,
         })
       : null;
-  const sections = elryanNav ? elryanNav.sections : platformSectionsFor(partner?.slug);
+  const sections = (elryanNav ? elryanNav.sections : platformSectionsFor(partner?.slug)).filter(
+    ([id]) => !nav?.mappingOnly || isPlatformMappingSection(id)
+  );
   return (
     <div className="flex h-full flex-col">
       <div className="px-4 pb-4 pt-6">

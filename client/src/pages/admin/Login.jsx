@@ -25,7 +25,7 @@ export default function AdminLogin() {
       await login(email, password);
       navigate("/admin");
     } catch (err) {
-      setError(err.message);
+      setError(err.code === "rate_limited" ? t.tooManyAttempts : err.message);
     } finally {
       setBusy(false);
     }

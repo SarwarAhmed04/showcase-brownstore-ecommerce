@@ -157,6 +157,59 @@ describe("taxonomy notices", { concurrency: 1 }, () => {
     assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "gini", scope: "subcategory", targetId: "sub-new", status: "resolved" }), 1);
   });
 
+  it("resolves a collection notice after that collection leaves the catalog", async () => {
+    await Product.create(product("P1", "cat-1", "sub-1", "col-1"));
+    await syncBrownTaxonomyNotices();
+    await Product.create(product("COL", "cat-1", "sub-1", "col-new"));
+    await syncBrownTaxonomyNotices();
+    assert.equal((await openNotices("collection", "col-new")).length, PARTNER_SLUGS.length);
+
+    await Product.deleteMany({ ibsherId: "COL" });
+    await syncBrownTaxonomyNotices();
+    assert.equal(
+      await PlatformTaxonomyNotice.countDocuments({
+        scope: "collection",
+        targetId: "col-new",
+        status: "open",
+      }),
+      0
+    );
+    assert.equal(
+      await PlatformTaxonomyNotice.countDocuments({
+        scope: "collection",
+        targetId: "col-new",
+        status: "resolved",
+      }),
+      PARTNER_SLUGS.length
+    );
+    assert.equal(
+      await PlatformTaxonomyNotice.countDocuments({
+        scope: "collection",
+        targetId: "col-1",
+        status: "open",
+      }),
+      0
+    );
+  });
+
+  it("does not resolve collection notices when the catalog is empty", async () => {
+    await Product.create(product("P1", "cat-1", "sub-1", "col-1"));
+    await syncBrownTaxonomyNotices();
+    await Product.create(product("COL", "cat-1", "sub-1", "col-new"));
+    await syncBrownTaxonomyNotices();
+    await Product.deleteMany({});
+    const result = await syncBrownTaxonomyNotices();
+    assert.equal(result.skipped, "empty");
+    assert.equal(
+      await PlatformTaxonomyNotice.countDocuments({
+        scope: "collection",
+        targetId: "col-new",
+        status: "open",
+      }),
+      PARTNER_SLUGS.length
+    );
+  });
+
   it("keeps a category notice open when it has no collections", async () => {
     await Product.create(product("P1", "cat-1", "sub-1", "col-1"));
     await syncBrownTaxonomyNotices();
