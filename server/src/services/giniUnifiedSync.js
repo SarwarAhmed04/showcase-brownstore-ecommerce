@@ -122,6 +122,157 @@ async function readRemote(perform, sku, withVariants) {
   }
 }
 
+const PREVIEW_LOOKUP_CONCURRENCY = 2;
+const PREVIEW_PROGRESS_BATCH = 20;
+const PREVIEW_PROGRESS_MS = 1000;
+const RATE_LIMIT_WAIT_CAP_MS = 120000;
+
+function previewSignature(plan) {
+  return JSON.stringify({
+    action: plan?.action || "",
+    reasons: [...(plan?.reasons || [])].sort(),
+    group: plan?.group || "",
+    counted: plan?.counted !== false,
+    verified: plan?.verified === true,
+    flow: plan?.flow || "",
+  });
+}
+
+/**
+ * A local block can skip GINI only when absence, presence, and an uncertain read
+ * all produce the same action, reasons, group, and verification flag.
+ * Anything that could become CREATE, UPDATE, or UNCHANGED still requires the remote read.
+ */
+function lookupRequired(doc, context) {
+  const sku = normalizeGiniItemCode(doc?.itemCode);
+  const samples = [
+    { state: "not_read", status: 0, variants: null },
+    { state: "absent", status: 404, variants: null },
+    { state: "uncertain", status: 503, variants: null },
+    {
+      state: "present",
+      status: 200,
+      id: "remote-identity",
+      sku,
+      price: Number(doc?.price) || 0,
+      quantity: 1,
+      visibility: "visible",
+      variants: [],
+    },
+  ];
+  const signatures = samples.map((remote) => previewSignature(assessOne(doc, context, remote)));
+  if (signatures.some((signature) => signature !== signatures[0])) return true;
+  const plan = assessOne(doc, context, samples[0]);
+  return plan.action !== "BLOCKED" || plan.verified === true || Boolean(plan.giniProductId);
+}
+
+function rateLimitDelayMs(retryAfter) {
+  const seconds = Number(retryAfter);
+  if (!Number.isFinite(seconds) || seconds <= 0) return 50;
+  return Math.min(seconds * 1000, RATE_LIMIT_WAIT_CAP_MS);
+}
+
+function createLookupGate(limit) {
+  let active = 0;
+  const waiting = [];
+  const pump = () => {
+    while (active < limit && waiting.length) {
+      active += 1;
+      const run = waiting.shift();
+      run();
+    }
+  };
+  return function gate(task) {
+    return new Promise((resolve, reject) => {
+      waiting.push(() => {
+        Promise.resolve()
+          .then(task)
+          .then(resolve, reject)
+          .finally(() => {
+            active -= 1;
+            pump();
+          });
+      });
+      pump();
+    });
+  };
+}
+
+function createPreviewLookups(reading) {
+  const gate = createLookupGate(PREVIEW_LOOKUP_CONCURRENCY);
+  const parentCache = new Map();
+  const parentInflight = new Map();
+  const variantCache = new Map();
+  const variantInflight = new Map();
+
+  function parent(sku) {
+    const key = giniSkuKey(sku);
+    if (parentCache.has(key)) return Promise.resolve(parentCache.get(key));
+    if (parentInflight.has(key)) return parentInflight.get(key);
+    const promise = gate(() => findExistingGiniProduct(sku, reading)).then((found) => {
+      parentInflight.delete(key);
+      if (found && found.error !== true && (found.exists === true || found.exists === false)) parentCache.set(key, found);
+      return found;
+    }, (error) => {
+      parentInflight.delete(key);
+      throw error;
+    });
+    parentInflight.set(key, promise);
+    return promise;
+  }
+
+  function variants(sku) {
+    const key = giniSkuKey(sku);
+    if (variantCache.has(key)) return Promise.resolve(variantCache.get(key));
+    if (variantInflight.has(key)) return variantInflight.get(key);
+    const promise = gate(() => reading({ method: "GET", path: `${parentPath(sku)}/variants` })).then((response) => {
+      variantInflight.delete(key);
+      if (response?.status === 200) variantCache.set(key, response);
+      return response;
+    }, (error) => {
+      variantInflight.delete(key);
+      throw error;
+    });
+    variantInflight.set(key, promise);
+    return promise;
+  }
+
+  return { parent, variants };
+}
+
+async function readPreviewRemote(lookups, sku, withVariants) {
+  let found;
+  try {
+    found = await lookups.parent(sku);
+  } catch {
+    return { state: "uncertain", status: 0, variants: null };
+  }
+  if (found?.failure === "rate_limited") {
+    return { state: "uncertain", status: 429, failure: "rate_limited", retryAfter: found.retryAfter, variants: null };
+  }
+  if (!found || found.error || (found.exists !== true && found.exists !== false)) {
+    return { state: "uncertain", status: Number(found?.status) || 0, variants: null };
+  }
+  if (found.exists === false) return { state: "absent", status: 404, variants: null };
+  if (!found.giniProductId || giniSkuKey(found.sku) !== giniSkuKey(sku)) {
+    return { state: "uncertain", status: 200, variants: null };
+  }
+  const parent = presentFromLookup(found);
+  if (!withVariants) return parent;
+  let response;
+  try {
+    response = await lookups.variants(sku);
+  } catch {
+    return { ...parent, variants: null };
+  }
+  if (response?.status === 429) {
+    return { state: "uncertain", status: 429, failure: "rate_limited", retryAfter: response.retryAfter, variants: null };
+  }
+  const variants = readVariantRows(response);
+  if (!variants) return { ...parent, state: "uncertain", variants: null };
+  return { ...parent, variants };
+}
+
 function preservedHold(sku) {
   if (isGiniHistoricalHoldSku(sku)) return "historical_sku_hold";
   if (isUnresolvedHistoricalGiniSku(sku) || RECONCILIATION_SKU_KEYS.has(giniSkuKey(sku))) return "historical_sku_unresolved";
@@ -469,6 +620,19 @@ function launchPreview(jobId, deps) {
   return true;
 }
 
+async function waitWhileScanning(jobId, generation, waitMs) {
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    if (generation !== scanGeneration) return false;
+    const state = await GiniUnifiedSyncJob.findById(jobId).select("status").lean();
+    if (state?.status !== "scanning") return false;
+    const slice = Math.min(200, Math.max(0, deadline - Date.now()));
+    if (slice <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, slice));
+  }
+  return generation === scanGeneration;
+}
+
 async function scanPreview(jobId, deps, generation) {
   const current = () => generation === scanGeneration;
   try {
@@ -488,34 +652,134 @@ async function scanPreview(jobId, deps, generation) {
     const savedRows = await GiniUnifiedSyncItem.find({ jobId }).select("productId action group counted verified giniProductId").lean();
     const saved = new Set(savedRows.map((row) => row.productId));
     let totals = countsOf(savedRows);
+    let cursorProductId = "";
     if (saved.size) {
       await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, {
         $set: { ...totals, scanned: saved.size },
       });
     }
-    for (const doc of products) {
-      if (!current()) return;
+    const lookups = createPreviewLookups(reading);
+    const pending = products.filter((doc) => !saved.has(String(doc._id)));
+    let dirty = 0;
+    let lastFlush = Date.now();
+    let flushChain = Promise.resolve();
+    let commitChain = Promise.resolve();
+    let statusAt = 0;
+    let statusOk = true;
+
+    const flush = (force) => {
+      if (!force && dirty < PREVIEW_PROGRESS_BATCH && Date.now() - lastFlush < PREVIEW_PROGRESS_MS) return flushChain;
+      const snapshot = { ...totals, scanned: saved.size, cursorProductId };
+      dirty = 0;
+      lastFlush = Date.now();
+      flushChain = flushChain.then(() => GiniUnifiedSyncJob.updateOne(
+        { _id: jobId, status: "scanning" },
+        { $set: snapshot }
+      ));
+      return flushChain;
+    };
+
+    async function stillScanning(force) {
+      if (!current()) return false;
+      if (!force && statusAt && Date.now() - statusAt < 250) return statusOk;
       const state = await GiniUnifiedSyncJob.findById(jobId).select("status").lean();
-      if (state?.status !== "scanning") return;
+      statusAt = Date.now();
+      statusOk = state?.status === "scanning";
+      return statusOk;
+    }
+
+    async function persist(doc, remote) {
+      if (!(await stillScanning(true))) return false;
+      let plan = assessOne(doc, context, remote);
+      if (plan.action === "CREATE" && remote?.state !== "absent") {
+        plan = assessOne(doc, context, { state: "uncertain", status: Number(remote?.status) || 0, variants: null });
+      }
       const productId = String(doc._id);
-      if (saved.has(productId)) continue;
-      const flow = selectSellableFlow(doc);
-      const remote = await readRemote(reading, normalizeGiniItemCode(doc.itemCode), flow.flow === "variant");
-      const plan = assessOne(doc, context, remote);
       const item = itemFromPlan(jobId, plan);
       try {
         await GiniUnifiedSyncItem.create(item);
+        totals = addCounts(totals, countsOf([item]));
       } catch (err) {
         if (err?.code !== 11000) throw err;
       }
       saved.add(productId);
-      totals = addCounts(totals, countsOf([item]));
-      await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, {
-        $set: { ...totals, scanned: saved.size, cursorProductId: productId },
-      });
+      cursorProductId = productId;
+      dirty += 1;
+      await flush(Boolean(deps.afterProduct));
       if (deps.afterProduct) await deps.afterProduct({ productId, scanned: saved.size });
+      return true;
+    }
+
+    const commit = (doc, remote) => {
+      const run = commitChain.then(() => persist(doc, remote));
+      commitChain = run.then(() => {}, () => {});
+      return run;
+    };
+
+    while (current() && pending.some((doc) => !saved.has(String(doc._id)))) {
+      const savedBeforePass = saved.size;
+      let nextIndex = 0;
+      let stopError = null;
+      let rateLimitWait = 0;
+      const worker = async () => {
+        while (!stopError && current()) {
+          const index = nextIndex;
+          nextIndex += 1;
+          if (index >= pending.length) return;
+          const doc = pending[index];
+          const productId = String(doc._id);
+          if (saved.has(productId)) continue;
+          if (!(await stillScanning(false))) return;
+          let remote;
+          if (!lookupRequired(doc, context)) {
+            remote = { state: "not_read", status: 0, variants: null };
+          } else {
+            const flow = selectSellableFlow(doc);
+            remote = await readPreviewRemote(lookups, normalizeGiniItemCode(doc.itemCode), flow.flow === "variant");
+            if (remote.failure === "rate_limited") {
+              rateLimitWait = Math.max(rateLimitWait, rateLimitDelayMs(remote.retryAfter));
+              return;
+            }
+          }
+          if (!current()) return;
+          try {
+            const kept = await commit(doc, remote);
+            if (!kept) return;
+          } catch (err) {
+            stopError = err;
+            return;
+          }
+        }
+      };
+      await Promise.all([worker(), worker()]);
+      await commitChain;
+      await flushChain;
+      if (stopError) throw stopError;
+      if (!current()) return;
+      const state = await GiniUnifiedSyncJob.findById(jobId).select("status").lean();
+      if (state?.status !== "scanning") return;
+      if (!rateLimitWait) {
+        if (!pending.some((doc) => !saved.has(String(doc._id)))) break;
+        if (saved.size === savedBeforePass) return;
+        continue;
+      }
+      await flush(true);
+      await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, {
+        $set: {
+          errorCode: "rate_limited",
+          lastError: "GINI rate limited this preview. It will continue after Retry-After. Nothing is sent.",
+        },
+      });
+      const proceed = await waitWhileScanning(jobId, generation, rateLimitWait);
+      if (!proceed || !current()) return;
+      const resumed = await GiniUnifiedSyncJob.findById(jobId).select("status").lean();
+      if (resumed?.status !== "scanning") return;
+      await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, { $set: { errorCode: "", lastError: "" } });
     }
     if (!current()) return;
+    const state = await GiniUnifiedSyncJob.findById(jobId).select("status").lean();
+    if (state?.status !== "scanning") return;
+    await flush(true);
     const items = await GiniUnifiedSyncItem.find({ jobId }).select("action group counted verified giniProductId").lean();
     await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, {
       $set: { status: "preview", ...countsOf(items), scanned: items.length, total: products.length, lastError: "", errorCode: "" },
@@ -1290,6 +1554,16 @@ export function resetGiniUnifiedSyncForTests() {
   previewRun += 1;
   previewRunner = "";
   previewDeps = null;
+}
+
+/** Read-only lookup gate used to prove same-SKU dedupe and the two-request cap. */
+export function previewLookupForTests(perform) {
+  return createPreviewLookups(async (request) => {
+    if (String(request?.method || "GET").toUpperCase() !== "GET") {
+      throw new GiniUnifiedSyncError("Preview only reads GINI.", { code: "preview_write_blocked" });
+    }
+    return perform(request);
+  });
 }
 
 /** Drops the in-memory scanner the way an API restart does. The saved job stays scanning. */
