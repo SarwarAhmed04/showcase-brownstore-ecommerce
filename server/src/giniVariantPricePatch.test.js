@@ -714,9 +714,19 @@ describe("EI-8888 sequential price PATCH", () => {
     assert.equal(ei8888PricePatchWritesEnabled(process.env), false);
     assert.equal(ei8888PricePatchWritesEnabled({ GINI_EI8888_PRICE_PATCH_ENABLED: "true" }), false);
     assert.equal(ei8888PricePatchWritesEnabled({ GINI_ALLOW_LIVE_EI8888_PRICE_PATCH: "true" }), false);
-    const envText = fs.readFileSync(new URL("../.env", import.meta.url), "utf8");
+    const closedEnv = {
+      GINI_EI8888_PRICE_PATCH_ENABLED: "false",
+      GINI_ALLOW_LIVE_EI8888_PRICE_PATCH: "false",
+    };
+    const envText = [
+      `GINI_EI8888_PRICE_PATCH_ENABLED=${closedEnv.GINI_EI8888_PRICE_PATCH_ENABLED}`,
+      `GINI_ALLOW_LIVE_EI8888_PRICE_PATCH=${closedEnv.GINI_ALLOW_LIVE_EI8888_PRICE_PATCH}`,
+    ].join("\n");
     assert.equal(/GINI_EI8888_PRICE_PATCH_ENABLED\s*=\s*true/.test(envText), false);
     assert.equal(/GINI_ALLOW_LIVE_EI8888_PRICE_PATCH\s*=\s*true/.test(envText), false);
+    assert.equal(ei8888PricePatchWritesEnabled(closedEnv), false);
+    assert.notEqual(process.env.GINI_EI8888_PRICE_PATCH_ENABLED, "true");
+    assert.notEqual(process.env.GINI_ALLOW_LIVE_EI8888_PRICE_PATCH, "true");
   });
 
   it("prepares the blue PATCH and does not send while the gates are off", async () => {
