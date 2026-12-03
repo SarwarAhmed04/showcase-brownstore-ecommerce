@@ -409,8 +409,11 @@ export const api = {
       }),
     }),
   giniSyncAllStatus: () => request("/api/admin/platforms/gini/sync-all"),
-  giniUnifiedSyncStatus: ({ page = 1 } = {}) =>
-    request(`/api/admin/platforms/gini/sync-all/unified?page=${encodeURIComponent(page)}`),
+  giniUnifiedSyncStatus: ({ page = 1, group = "" } = {}) => {
+    const params = new URLSearchParams({ page: String(page) });
+    if (group) params.set("group", group);
+    return request(`/api/admin/platforms/gini/sync-all/unified?${params}`);
+  },
   giniUnifiedSyncPreview: () =>
     request("/api/admin/platforms/gini/sync-all/unified/preview", {
       method: "POST",

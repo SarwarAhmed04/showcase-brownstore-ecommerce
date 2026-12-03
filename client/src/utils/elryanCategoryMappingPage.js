@@ -3,6 +3,7 @@
  * Navigation, BrownStore taxonomy labels, and per-card picker state.
  * Picking a category never persists a mapping.
  */
+import { placeOverviewFirst } from "./platformSectionOrder.js";
 import { pickElryanCategoryState } from "./elryanSmartMappingSelect.js";
 import {
   ELRYAN_BRAND_MAPPING_TAB,
@@ -53,7 +54,7 @@ export function withElryanSharedSections(elryanSections, sharedSections) {
   const shared = (Array.isArray(sharedSections) ? sharedSections : []).filter(
     ([id]) => id !== "mapping"
   );
-  return [...elryan, ...shared];
+  return placeOverviewFirst([...elryan, ...shared]);
 }
 
 /** Tabs rendered by ElryanPlatformHost, including retired category tab ids. */

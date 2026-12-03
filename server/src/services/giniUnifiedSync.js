@@ -23,6 +23,7 @@ import { giniPartialUpdateBody, giniProductUpdatePath } from "../utils/giniProdu
 import {
   GINI_UNIFIED_LIMITATIONS,
   giniUnifiedSyncWritesEnabled,
+  finalizePreviewClassification,
   planUnifiedProduct,
   selectSellableFlow,
 } from "../utils/giniUnifiedSyncPlan.js";
@@ -194,6 +195,10 @@ function assessOne(doc, context, remote) {
   const mapping = mappingFromTree(taxonomyValuesForProduct(doc, context.eligibility), context.categories);
   const eligibility = evaluatePlatformEligibility(doc, context.eligibility);
   if (selected.flow === "variant") {
+    const skuOwner = ownerFor(context, normalizeGiniItemCode(doc.itemCode), doc._id);
+    const approvedOwnerId = skuOwner && (skuOwner.status === "verified_remote" || skuOwner.status === "approved")
+      ? String(skuOwner.productId || "")
+      : "";
     const classified = classifyVariantProduct({
       doc: source,
       giniPrice: priced?.priceReview ? null : priced?.price,
@@ -201,7 +206,7 @@ function assessOne(doc, context, remote) {
       categoryId: mapping.category?.id == null ? "" : String(mapping.category.id),
       subcategoryId: mapping.subcategory?.id == null ? "" : String(mapping.subcategory.id),
       ownerIds: duplicateIds,
-      canonicalOwnerId: duplicateIds.length === 1 ? duplicateIds[0] : "",
+      canonicalOwnerId: duplicateIds.length === 1 ? duplicateIds[0] : approvedOwnerId,
       identities: identitiesFor(context, doc._id),
       colorContract: context.colorContract || null,
       remoteParent: null,
@@ -210,7 +215,7 @@ function assessOne(doc, context, remote) {
     if (catalogStockHold && remote?.state === "absent") blockers.push("catalog_stock_hold");
     const held = preservedHold(doc?.itemCode);
     if (held) blockers.push(held);
-    return planUnifiedProduct({
+    return finalizePreviewClassification(planUnifiedProduct({
       doc,
       flow: "variant",
       blockers,
@@ -220,6 +225,9 @@ function assessOne(doc, context, remote) {
       owner: ownerFor(context, classified.parentSku, doc._id),
       price: priced?.price ?? null,
       quantity: classified.combinations.reduce((sum, row) => sum + Number(row.stock || 0), 0),
+    }), {
+      duplicateIds,
+      owner: ownerFor(context, classified.parentSku, doc._id),
     });
   }
   const plan = buildGiniPlanFromParts({
@@ -238,13 +246,16 @@ function assessOne(doc, context, remote) {
   const held = preservedHold(doc?.itemCode);
   if (held) blockers.push(held);
   return {
-    ...planUnifiedProduct({
+    ...finalizePreviewClassification(planUnifiedProduct({
       doc,
       flow: selected.flow === "simple" ? "simple" : "blocked",
       blockers,
       remote,
       price: plan.giniPrice,
       quantity: plan.quantity,
+    }), {
+      duplicateIds,
+      owner: ownerFor(context, normalizeGiniItemCode(doc.itemCode), doc._id),
     }),
     payloadPreview: plan.payloadPreview,
   };
@@ -264,13 +275,60 @@ async function colorContract(perform, deps) {
   }
 }
 
+function emptyPreviewGroup() {
+  return { total: 0, ready: 0, new: 0, changed: 0, unchanged: 0, blocked: 0, verified: 0 };
+}
+
 function countsOf(items) {
-  return {
-    create: items.filter((row) => row.action === "CREATE").length,
-    update: items.filter((row) => row.action === "UPDATE").length,
-    unchanged: items.filter((row) => row.action === "UNCHANGED").length,
-    blocked: items.filter((row) => row.action === "BLOCKED").length,
+  const groupCounts = {
+    regular: emptyPreviewGroup(),
+    variants: emptyPreviewGroup(),
+    vendors: emptyPreviewGroup(),
+    blocked: emptyPreviewGroup(),
   };
+  const totals = {
+    create: 0,
+    update: 0,
+    unchanged: 0,
+    blocked: 0,
+    ready: 0,
+    previewNew: 0,
+    verified: 0,
+    previewTotal: 0,
+    excluded: 0,
+  };
+  for (const row of items || []) {
+    if (row?.counted === false || row?.group === "excluded") {
+      totals.excluded += 1;
+      continue;
+    }
+    const group = groupCounts[row?.group] || groupCounts.blocked;
+    group.total += 1;
+    totals.previewTotal += 1;
+    if (row?.action === "CREATE") {
+      totals.create += 1;
+      totals.previewNew += 1;
+      totals.ready += 1;
+      group.new += 1;
+      group.ready += 1;
+    } else if (row?.action === "UPDATE") {
+      totals.update += 1;
+      totals.ready += 1;
+      group.changed += 1;
+      group.ready += 1;
+    } else if (row?.action === "UNCHANGED") {
+      totals.unchanged += 1;
+      group.unchanged += 1;
+    } else {
+      totals.blocked += 1;
+      group.blocked += 1;
+    }
+    if (row?.verified === true) {
+      totals.verified += 1;
+      group.verified += 1;
+    }
+  }
+  return { ...totals, groupCounts };
 }
 
 function publicJob(job, items = []) {
@@ -286,6 +344,12 @@ function publicJob(job, items = []) {
     update: job.update,
     unchanged: job.unchanged,
     blocked: job.blocked,
+    ready: job.ready || 0,
+    previewNew: job.previewNew || 0,
+    verified: job.verified || 0,
+    previewTotal: job.previewTotal || 0,
+    excluded: job.excluded || 0,
+    groupCounts: job.groupCounts || {},
     scanned: Number(job.scanned) || 0,
     total: Number(job.total) || 0,
     created: job.created,
@@ -306,6 +370,9 @@ function publicJob(job, items = []) {
       sku: row.sku,
       productId: row.productId,
       flow: row.flow,
+      group: row.group || "",
+      counted: row.counted !== false,
+      verified: row.verified === true,
       action: row.action,
       stage: row.stage,
       reasons: row.reasons,
@@ -342,6 +409,9 @@ function itemFromPlan(jobId, plan) {
     sku: plan.sku,
     skuKey: plan.skuKey,
     flow: plan.flow === "variant" || plan.flow === "simple" ? plan.flow : "blocked",
+    group: plan.group || "blocked",
+    counted: plan.counted !== false,
+    verified: plan.verified === true,
     action: plan.action,
     reasons: plan.reasons,
     messages: plan.messages?.length ? plan.messages : plan.reasons.map(blockerMessage),
@@ -391,7 +461,7 @@ async function scanPreview(jobId, deps, generation) {
     await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, { $set: { total: products.length } });
     const saved = new Set((await GiniUnifiedSyncItem.find({ jobId }).select("productId action").lean()).map((row) => row.productId));
     if (saved.size) {
-      const existing = await GiniUnifiedSyncItem.find({ jobId }).select("action").lean();
+      const existing = await GiniUnifiedSyncItem.find({ jobId }).select("action group counted verified giniProductId").lean();
       await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, {
         $set: { ...countsOf(existing), scanned: existing.length },
       });
@@ -411,14 +481,14 @@ async function scanPreview(jobId, deps, generation) {
         if (err?.code !== 11000) throw err;
       }
       saved.add(productId);
-      const counts = countsOf(await GiniUnifiedSyncItem.find({ jobId }).select("action").lean());
+      const counts = countsOf(await GiniUnifiedSyncItem.find({ jobId }).select("action group counted verified giniProductId").lean());
       await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, {
         $set: { ...counts, scanned: saved.size, cursorProductId: productId },
       });
       if (deps.afterProduct) await deps.afterProduct({ productId, scanned: saved.size });
     }
     if (!current()) return;
-    const items = await GiniUnifiedSyncItem.find({ jobId }).select("action").lean();
+    const items = await GiniUnifiedSyncItem.find({ jobId }).select("action group counted verified giniProductId").lean();
     await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, {
       $set: { status: "preview", ...countsOf(items), scanned: items.length, total: products.length, lastError: "", errorCode: "" },
     });
@@ -443,8 +513,12 @@ export async function getGiniUnifiedSyncStatus(deps, query = {}) {
   const job = await GiniUnifiedSyncJob.findById(selected._id);
   const requested = Number(query.page);
   const paged = Number.isInteger(requested) && requested >= 1;
-  const rowCount = await GiniUnifiedSyncItem.countDocuments({ jobId: job._id });
-  const itemQuery = GiniUnifiedSyncItem.find({ jobId: job._id }).sort({ sku: 1, productId: 1 });
+  const group = ["canonical", "regular", "variants", "vendors", "blocked", "excluded"].includes(query.group) ? query.group : "";
+  const filter = { jobId: job._id };
+  if (group === "canonical") filter.group = { $ne: "excluded" };
+  else if (group) filter.group = group;
+  const rowCount = await GiniUnifiedSyncItem.countDocuments(filter);
+  const itemQuery = GiniUnifiedSyncItem.find(filter).sort({ sku: 1, productId: 1 });
   const items = paged
     ? await itemQuery.skip((requested - 1) * UNIFIED_PAGE_SIZE).limit(UNIFIED_PAGE_SIZE).lean()
     : await itemQuery.lean();
@@ -452,6 +526,7 @@ export async function getGiniUnifiedSyncStatus(deps, query = {}) {
   visible.rowCount = rowCount;
   visible.page = paged ? requested : 1;
   visible.pageSize = paged ? UNIFIED_PAGE_SIZE : rowCount;
+  visible.group = group;
   return {
     job: visible,
     dryRun: job.mode !== "sync",

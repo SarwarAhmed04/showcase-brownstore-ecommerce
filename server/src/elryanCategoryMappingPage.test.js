@@ -70,6 +70,8 @@ describe("Elryan unified category mapping page", () => {
     assert.equal(ids.includes("syncAll"), true);
 
     const sidebar = withElryanSharedSections(entries, SHARED).map(([id]) => id);
+    assert.equal(sidebar[0], "overview");
+    assert.equal(sidebar.filter((id) => id === "overview").length, 1);
     assert.equal(sidebar.filter((id) => id === "mapping").length, 0);
     assert.equal(sidebar.filter((id) => id === ELRYAN_CATEGORY_MAPPING_TAB).length, 1);
     for (const id of ["overview", "availability", "commissions", "products", "excel", "api"]) {

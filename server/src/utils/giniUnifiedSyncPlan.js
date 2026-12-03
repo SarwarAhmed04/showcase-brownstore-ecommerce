@@ -42,7 +42,69 @@ const REASONS = {
   size_attribute_unverified: "This product has more than one size, and GINI has no verified size attribute for it.",
   missing_variant_sku_approval: "A sellable variant does not have an approved child SKU.",
   missing_attribute: "A sellable color is not mapped to the verified GINI color attribute.",
+  duplicate_parent_not_counted: "Another Brown Store product is the canonical parent for this SKU, so this copy is not counted.",
+  duplicate_parent_sku: "More than one BrownStore product uses this parent SKU.",
 };
+
+const NOT_READY_REASONS = new Set([
+  "ownership_unverified",
+  "other_vendor_owns_parent",
+  "missing_variant_sku_approval",
+  "missing_variant_sku",
+  "lookup_uncertain",
+  "gini_lookup_failed",
+  "child_id_mismatch",
+  "visibility_unreadable",
+  "approved_child_sku_missing",
+]);
+
+export const PREVIEW_GROUPS = Object.freeze(["regular", "variants", "vendors", "blocked"]);
+
+/**
+ * One counted row per parent SKU. Multi-color products that also have an approved
+ * vendor owner stay in the vendor group. Unresolved ownership, missing variant
+ * approval, and unverified remote identity cannot be ready.
+ */
+export function finalizePreviewClassification(plan, { duplicateIds = [], owner = null } = {}) {
+  const reasons = unique([...(plan?.reasons || [])]);
+  const productId = String(plan?.productId || "");
+  const ids = unique((duplicateIds || []).map((id) => String(id))).sort();
+  const multiVendor = ids.length > 1;
+  const approvedOwner = Boolean(
+    owner &&
+      String(owner.productId || "") === productId &&
+      (owner.status === "verified_remote" || owner.status === "approved")
+  );
+  let counted = true;
+  if (multiVendor) {
+    const canonical = approvedOwner ? productId : ids[0];
+    if (productId !== canonical) {
+      counted = false;
+      reasons.push("duplicate_parent_not_counted");
+    } else if (!approvedOwner) {
+      reasons.push("ownership_unverified");
+    }
+  }
+  const notReady = reasons.some((code) => NOT_READY_REASONS.has(code));
+  let action = plan?.action || "BLOCKED";
+  if (!counted || notReady) action = "BLOCKED";
+  let group = "blocked";
+  if (!counted) group = "excluded";
+  else if (action !== "BLOCKED" && multiVendor && approvedOwner) group = "vendors";
+  else if (action !== "BLOCKED" && plan?.flow === "variant") group = "variants";
+  else if (action !== "BLOCKED" && plan?.flow === "simple") group = "regular";
+  const verified = counted && Boolean(plan?.giniProductId) && (action === "UPDATE" || action === "UNCHANGED");
+  return {
+    ...plan,
+    action,
+    reasons: unique(reasons),
+    messages: unique(reasons).map(unifiedReason),
+    group,
+    counted,
+    verified,
+    ready: counted && (action === "CREATE" || action === "UPDATE"),
+  };
+}
 
 export function unifiedReason(code) {
   return REASONS[code] || blockerMessage(code);

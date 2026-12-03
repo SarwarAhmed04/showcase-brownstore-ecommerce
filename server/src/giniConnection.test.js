@@ -8,6 +8,7 @@ import mongoose from "mongoose";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { adminRouter } from "./routes/admin.js";
 import { User } from "./models/User.js";
+import { createGiniPrimaryTestAdmin } from "./utils/giniTestAdmin.js";
 import { Partner } from "./models/Partner.js";
 import { Commission, COMMISSION_SCOPES } from "./models/Commission.js";
 import { PlatformTaxonomyConfig } from "./models/PlatformTaxonomyConfig.js";
@@ -97,12 +98,7 @@ describe("GINI API connection", { concurrency: 1 }, () => {
   before(async () => {
     memory = await MongoMemoryServer.create();
     await mongoose.connect(memory.getUri("brownstore"));
-    const user = await User.create({
-      email: "gini-conn@brownstore.test",
-      passwordHash: "hash",
-      role: "admin",
-    });
-    token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);
+    token = (await createGiniPrimaryTestAdmin()).token;
     server = await listen(app());
   });
 
@@ -159,6 +155,23 @@ describe("GINI API connection", { concurrency: 1 }, () => {
     assert.equal(signed.body, body);
     assert.equal(signed.path, "/api/v2.0/third-party/products");
     assert.equal(signed.signature, expected);
+  });
+
+  it("still refuses a regular admin without changing the primary-admin check", async () => {
+    const regular = await User.create({
+      email: "gini-regular@brownstore.test",
+      passwordHash: "hash",
+      role: "admin",
+      isPrimary: false,
+    });
+    const primaryToken = token;
+    token = jwt.sign({ sub: regular._id.toString(), role: "admin" }, process.env.JWT_SECRET);
+    const refused = await call("PUT", "/api/admin/platforms/gini/connection", {
+      body: { baseUrl: GINI_DEFAULT_BASE_URL, clientId: CLIENT_ID, clientSecret: SECRET },
+    });
+    token = primaryToken;
+    assert.equal(refused.status, 403);
+    assert.equal(refused.json.message, "Only the primary admin can use this platform section");
   });
 
   it("encrypts the client secret at rest and never returns it", async () => {

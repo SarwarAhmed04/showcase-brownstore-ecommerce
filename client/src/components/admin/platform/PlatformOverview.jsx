@@ -1,8 +1,16 @@
 import { useEffect, useState } from "react";
 import { api } from "../../../api";
+import GiniPlatformOverview from "./GiniPlatformOverview";
 import { formatCount } from "./platformUi";
 
-export default function PlatformOverview({ partnerSlug, partner, t, onOpen, onPartner }) {
+export default function PlatformOverview(props) {
+  if (props.partnerSlug === "gini") {
+    return <GiniPlatformOverview partner={props.partner} t={props.t} onOpen={props.onOpen} onPartner={props.onPartner} />;
+  }
+  return <SharedPlatformOverview {...props} />;
+}
+
+function SharedPlatformOverview({ partnerSlug, partner, t, onOpen, onPartner }) {
   const [stats, setStats] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -63,10 +71,6 @@ export default function PlatformOverview({ partnerSlug, partner, t, onOpen, onPa
 
   const actions = [
     ...(partnerSlug === "miswag" ? [["connection", t.miswagApiConnection]] : []),
-    ...(partnerSlug === "gini" ? [["connection", t.giniApiConnection]] : []),
-    ...(partnerSlug === "gini" ? [["syncOne", t.giniSyncOneTitle]] : []),
-    ...(partnerSlug === "gini" ? [["variantSync", t.giniVariantSyncTitle]] : []),
-    ...(partnerSlug === "gini" ? [["syncAll", t.giniSyncAllTitle]] : []),
     ...(partnerSlug === "miswag"
       ? [["mappingCategories", t.miswagMappingCategories]]
       : partnerSlug === "elryan"

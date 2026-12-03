@@ -10,6 +10,7 @@ import {
   selectElryanSidebarSections,
   withElryanSharedSections,
 } from "../../../utils/elryanCategoryMappingPage";
+import { placeOverviewFirst } from "../../../utils/platformSectionOrder";
 
 const MAPPING_SECTION_IDS = new Set([
   "mapping",
@@ -70,21 +71,21 @@ function loadElryanSections() {
 
 export function platformSectionsFor(partnerSlug, elryanSections = null) {
   if (partnerSlug === "miswag") {
-    return [
+    return placeOverviewFirst([
       ["connection", "miswagApiConnection"],
       ["syncAll", "miswagSyncAllTitle"],
       ["mappingCategories", "miswagMappingCategories"],
       ...PLATFORM_SECTIONS.filter(([id]) => id !== "mapping"),
-    ];
+    ]);
   }
   if (partnerSlug === "gini") {
-    return [
+    return placeOverviewFirst([
       ["connection", "giniApiConnection"],
       ["syncOne", "giniSyncOneTitle"],
       ["variantSync", "giniVariantSyncTitle"],
       ["syncAll", "giniSyncAllTitle"],
       ...PLATFORM_SECTIONS,
-    ];
+    ]);
   }
   if (partnerSlug === "elryan" && Array.isArray(elryanSections) && elryanSections.length) {
     return withElryanSharedSections(elryanSections, PLATFORM_SECTIONS);

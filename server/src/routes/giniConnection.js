@@ -206,7 +206,7 @@ giniConnectionRouter.post("/platforms/gini/sync-all/reconcile", async (req, res)
 
 giniConnectionRouter.get("/platforms/gini/sync-all/unified", async (req, res) => {
   try {
-    res.json(assertNoSecretLeak(await getGiniUnifiedSyncStatus(undefined, { page: Number(req.query.page) }), ""));
+    res.json(assertNoSecretLeak(await getGiniUnifiedSyncStatus(undefined, { page: Number(req.query.page), group: String(req.query.group || "") }), ""));
   } catch (err) {
     fail(res, err, "Failed to load the GINI new and changed sync");
   }

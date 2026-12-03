@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../../api";
-import { canReplaceGiniImage, confirmedCreateCount, giniImageSelectionRequired, reconciliationWarnings, selectGiniSyncDisplay, sendCounter } from "./giniSyncAllDisplay.js";
+import { canReplaceGiniImage, confirmedCreateCount, giniImageSelectionRequired, reconciliationWarnings, selectGiniSyncDisplay, sendCounter, storedCount, unifiedActionLabel, unifiedBlockerLines, unifiedRowReady, unifiedStageLabel } from "./giniSyncAllDisplay.js";
 
 const CONTROL =
   "w-full rounded-full border border-brown/10 bg-cream px-4 py-2.5 text-sm font-semibold text-brown outline-none ring-tan/40 focus:ring-2";
@@ -26,6 +26,10 @@ const STATE_KEYS = {
 
 function count(value) {
   return Number(value || 0).toLocaleString("en-US");
+}
+
+function showCount(value) {
+  return typeof value === "number" && Number.isFinite(value) ? count(value) : null;
 }
 
 function fill(template, value) {
@@ -189,6 +193,55 @@ function confirmChangedSync(t, row) {
     .replaceAll("{changes}", changes);
 }
 
+function UnifiedRows({ rows, t, unifiedPreviewId, unifiedSelected, setUnifiedSelected }) {
+  if (!rows.length) return <p className="mt-2 text-sm text-brown/50">{t.giniUnifiedLaneEmpty}</p>;
+  return (
+    <ul className="mt-2 space-y-2 text-sm text-brown/70">
+      {rows.map((row) => {
+        const ready = unifiedRowReady(row);
+        const selectable = Boolean(unifiedPreviewId) && ready && Boolean(row.productId);
+        const blockers = unifiedBlockerLines(row, t);
+        return (
+          <li
+            key={row.productId || row.sku}
+            data-gini-unified-row={row.sku}
+            data-gini-unified-action={row.action}
+            data-gini-unified-flow={row.flow || ""}
+            data-gini-unified-stage={row.stage || ""}
+            data-gini-unified-product={row.productId || ""}
+            data-gini-unified-ready={ready ? "yes" : "no"}
+          >
+            {selectable ? (
+              <input
+                type="checkbox"
+                className="me-2 align-middle"
+                checked={unifiedSelected.has(row.productId)}
+                data-gini-unified-select={row.sku}
+                onChange={() => {
+                  setUnifiedSelected((current) => {
+                    const next = new Set(current);
+                    if (next.has(row.productId)) next.delete(row.productId);
+                    else next.add(row.productId);
+                    return next;
+                  });
+                }}
+              />
+            ) : null}
+            <span className="font-semibold text-brown" dir="ltr">{row.sku}</span>
+            {unifiedActionLabel(row.action, t) ? ` · ${unifiedActionLabel(row.action, t)}` : ""}
+            {unifiedStageLabel(row.stage, t) && unifiedStageLabel(row.stage, t) !== unifiedActionLabel(row.action, t) ? ` · ${unifiedStageLabel(row.stage, t)}` : ""}
+            {blockers.length ? (
+              <span className="mt-1 block" data-gini-unified-reasons={(row.reasons || []).join(",")}>
+                {t.giniUnifiedBlocker}: {blockers.join("; ")}
+              </span>
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function Stat({ label, value, marker, markerValue, extra }) {
   const marked = marker ? { [marker]: markerValue ?? "" } : {};
   return (
@@ -205,7 +258,9 @@ export default function GiniSyncAll({ t }) {
   const [unified, setUnified] = useState(null);
   const [unifiedSelected, setUnifiedSelected] = useState(() => new Set());
   const [unifiedPage, setUnifiedPageState] = useState(1);
+  const [unifiedGroup, setUnifiedGroup] = useState("canonical");
   const unifiedPageRef = useRef(1);
+  const unifiedGroupRef = useRef("canonical");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -241,6 +296,8 @@ export default function GiniSyncAll({ t }) {
     setUnifiedSelected(new Set());
     unifiedPageRef.current = 1;
     setUnifiedPageState(1);
+    unifiedGroupRef.current = "canonical";
+    setUnifiedGroup("canonical");
   }, [unifiedJobId]);
 
   function setUnifiedPage(page) {
@@ -249,25 +306,32 @@ export default function GiniSyncAll({ t }) {
     setUnifiedPageState(next);
   }
 
+  function rememberUnifiedGroup(group) {
+    unifiedGroupRef.current = group;
+    setUnifiedGroup(group);
+  }
+
   async function refresh() {
     const data = await api.giniSyncAllStatus();
     setStatus(data);
     const page = unifiedPageRef.current;
-    api.giniUnifiedSyncStatus({ page }).then((payload) => {
-      if (unifiedPageRef.current !== page) return;
+    const group = unifiedGroupRef.current;
+    api.giniUnifiedSyncStatus({ page, group }).then((payload) => {
+      if (unifiedPageRef.current !== page || unifiedGroupRef.current !== group) return;
       setUnified(payload);
     }).catch(() => {});
     return data;
   }
 
-  async function showUnifiedPage(next) {
-    const page = Math.min(Math.max(1, next), unifiedPageCount);
+  async function showUnifiedPage(next, group = unifiedGroupRef.current) {
+    const page = Math.min(Math.max(1, next), group === unifiedGroupRef.current ? unifiedPageCount : next);
     setUnifiedPage(page);
+    rememberUnifiedGroup(group);
     setBusy("unified-page");
     setError("");
     try {
-      const payload = await api.giniUnifiedSyncStatus({ page });
-      if (unifiedPageRef.current !== page) return;
+      const payload = await api.giniUnifiedSyncStatus({ page, group });
+      if (unifiedPageRef.current !== page || unifiedGroupRef.current !== group) return;
       setUnified(payload);
     } catch (err) {
       setError(err.message);
@@ -366,6 +430,38 @@ export default function GiniSyncAll({ t }) {
   const failures = current?.recentFailures || [];
   const examples = current?.blockerExamples || [];
   const stateLabel = current ? t[STATE_KEYS[current.status]] || current.status : "";
+  const unifiedPreview = unified?.job?.status === "preview" ? unified.job : null;
+  const summary = unifiedPreview
+    ? {
+        total: storedCount(unifiedPreview, "previewTotal"),
+        ready: storedCount(unifiedPreview, "ready"),
+        new: storedCount(unifiedPreview, "previewNew"),
+        changed: storedCount(unifiedPreview, "update"),
+        unchanged: storedCount(unifiedPreview, "unchanged"),
+        blocked: storedCount(unifiedPreview, "blocked"),
+        verified: storedCount(unifiedPreview, "verified"),
+        source: "unified",
+      }
+    : approved
+      ? {
+          total: storedCount(approved, "total"),
+          ready: null,
+          new: storedCount(approved, "readyCreate"),
+          changed: storedCount(approved, "changed"),
+          unchanged: storedCount(approved, "unchanged"),
+          blocked: storedCount(approved, "blocked"),
+          verified: storedCount(approved, "alreadyExists"),
+          source: "full",
+        }
+      : null;
+  const unifiedFilters = [
+    ["canonical", t.giniUnifiedFilterCanonical, storedCount(unifiedPreview, "previewTotal")],
+    ["regular", t.giniUnifiedLaneRegular, storedCount(unifiedPreview?.groupCounts?.regular, "total")],
+    ["variants", t.giniUnifiedLaneColors, storedCount(unifiedPreview?.groupCounts?.variants, "total")],
+    ["vendors", t.giniUnifiedLaneVendors, storedCount(unifiedPreview?.groupCounts?.vendors, "total")],
+    ["blocked", t.giniUnifiedFilterBlocked, storedCount(unifiedPreview?.groupCounts?.blocked, "total")],
+    ["excluded", t.giniUnifiedFilterExcluded, storedCount(unifiedPreview, "excluded")],
+  ];
 
   return (
     <section className="space-y-6" data-gini-sync-all="true" data-gini-sync-workflow="new-and-changed">
@@ -379,11 +475,116 @@ export default function GiniSyncAll({ t }) {
             {t.giniSyncConnected}
           </span>
         </div>
-        <p className={`mt-4 rounded-2xl px-4 py-3 text-sm ${writesEnabled ? "bg-amber-50 text-amber-950" : "bg-cream text-brown/70"}`}>
-          {writesEnabled ? t.giniSyncAllWritesOn : t.giniSyncAllWritesOff}
-        </p>
-        <p className={`mt-2 rounded-2xl px-4 py-3 text-sm ${updateWritesEnabled ? "bg-amber-50 text-amber-950" : "bg-cream text-brown/70"}`}>
-          {updateWritesEnabled ? t.giniSyncAllUpdateWritesOn : t.giniSyncAllUpdateWritesOff}
+        <div className="mt-5 grid gap-4 lg:grid-cols-2">
+          <div className="rounded-2xl bg-cream px-4 py-4" data-gini-full-sync-card="true">
+            <p className="text-xs font-semibold tracking-wide text-brown/50 uppercase">{t.giniFullSyncTitle}</p>
+            <p className="mt-1 text-sm text-brown/60">{t.giniFullSyncCardHint}</p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                className={BUTTON}
+                disabled={Boolean(busy)}
+                onClick={() => run(() => api.giniSyncAllPreview(), "preview")}
+              >
+                {busy === "preview" ? t.loading : t.giniRunFullPreview}
+              </button>
+              <button
+                type="button"
+                className={BUTTON}
+                disabled={!canStartCatalog}
+                onClick={() => {
+                  if (!canStartCatalog) return;
+                  const message = String(t.giniStartFullConfirm || "")
+                    .replace("{count}", count(writesEnabled ? ready : 0))
+                    .replace("{changed}", count(updateWritesEnabled ? changedCount : 0));
+                  if (!window.confirm(message)) return;
+                  run(
+                    () =>
+                      api.giniSyncAllStart({
+                        confirm: true,
+                        previewJobId: approved.id,
+                        catalogSignature: approved.catalogSignature,
+                        expectedReady: approved.readyCreate,
+                        scope: "full",
+                        approveFullRun: true,
+                        expectedChanged: Number(approved.changed) || 0,
+                      }),
+                    "full"
+                  );
+                }}
+              >
+                {busy === "full" ? t.loading : t.giniStartFullSync}
+              </button>
+            </div>
+          </div>
+          <div className="rounded-2xl bg-cream px-4 py-4" data-gini-changed-sync-card="true">
+            <p className="text-xs font-semibold tracking-wide text-brown/50 uppercase">{t.giniChangedSyncTitle}</p>
+            <p className="mt-1 text-sm text-brown/60">{t.giniChangedSyncCardHint}</p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                className={BUTTON}
+                data-gini-changed-preview-button="true"
+                disabled={Boolean(busy)}
+                onClick={() => run(() => api.giniChangedPreview(), "changed-preview")}
+              >
+                {busy === "changed-preview" ? t.loading : t.giniRunChangedPreview}
+              </button>
+              <button
+                type="button"
+                className={BUTTON}
+                data-gini-start-changed-sync="true"
+                disabled={!canStartChangedSync}
+                onClick={() => {
+                  if (!canStartChangedSync || !selectedUpdate) return;
+                  if (!window.confirm(confirmChangedSync(t, selectedUpdate))) return;
+                  run(
+                    () =>
+                      api.giniChangedSyncStart({
+                        confirm: true,
+                        previewId: changedPreview.previewId,
+                        previewSignature: changedPreview.previewSignature,
+                        sku: selectedUpdate.sku,
+                        expectedChanges: selectedUpdate.updateChanges,
+                      }),
+                    "changed-sync"
+                  );
+                }}
+              >
+                {busy === "changed-sync" ? t.loading : t.giniStartChangedSync}
+              </button>
+            </div>
+          </div>
+        </div>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button type="button" className={GHOST} disabled={Boolean(busy)} onClick={() => run(() => api.giniSyncAllPause(), "pause")}>
+            {t.giniPauseSync}
+          </button>
+          <button type="button" className={GHOST} disabled={Boolean(busy)} onClick={() => run(() => api.giniSyncAllResume(), "resume")}>
+            {t.giniResumeSync}
+          </button>
+          <button type="button" className={GHOST} disabled={Boolean(busy)} onClick={() => run(() => api.giniSyncAllStop(), "stop")}>
+            {t.giniStopSync}
+          </button>
+          <button type="button" className={GHOST} disabled={Boolean(busy)} onClick={() => run(() => api.giniSyncAllStatus(), "refresh")}>
+            {t.giniRefreshStatus}
+          </button>
+        </div>
+        {!approved ? <p className="mt-4 text-sm text-brown/50">{t.giniPreviewRequired}</p> : null}
+        <p className="mt-3 text-xs text-brown/45">{t.giniSyncPreviewNote}</p>
+        {error ? <p className="mt-4 text-sm text-red-700">{error}</p> : null}
+        {message ? <p className="mt-4 text-sm text-emerald-800">{message}</p> : null}
+        <div className="mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4" data-gini-clean-summary="true">
+          <Stat label={t.giniSyncTotal} value={showCount(summary?.total)} marker="data-gini-summary-total" markerValue={summary?.total ?? ""} />
+          <Stat label={t.giniSyncSummaryReady} value={showCount(summary?.ready)} marker="data-gini-summary-ready" markerValue={summary?.ready ?? "unavailable"} />
+          <Stat label={t.giniSyncSummaryNew} value={showCount(summary?.new)} marker="data-gini-summary-new" markerValue={summary?.new ?? ""} />
+          <Stat label={t.giniSyncChanged} value={showCount(summary?.changed)} marker="data-gini-summary-changed" markerValue={summary?.changed ?? ""} />
+          <Stat label={t.giniSyncUnchanged} value={showCount(summary?.unchanged)} marker="data-gini-summary-unchanged" markerValue={summary?.unchanged ?? ""} />
+          <Stat label={t.giniSyncBlocked} value={showCount(summary?.blocked)} marker="data-gini-summary-blocked" markerValue={summary?.blocked ?? ""} />
+          <Stat label={t.giniOverviewVerified} value={showCount(summary?.verified)} marker="data-gini-summary-verified" markerValue={summary?.verified ?? ""} />
+        </div>
+        <p className="mt-3 text-sm text-brown/60" data-gini-summary-ready="unavailable">
+          {summary?.source === "unified" ? t.giniUnifiedPreviewCounts : summary ? t.giniSyncSummaryReadyNote : t.giniSyncSummaryMissing}
         </p>
         <div className="mt-5 rounded-2xl bg-cream px-4 py-4" data-gini-unified-preview="true">
           <p className="text-xs font-semibold tracking-wide text-brown/50 uppercase">{t.giniUnifiedTitle}</p>
@@ -405,15 +606,15 @@ export default function GiniSyncAll({ t }) {
           <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             <Stat
               label={t.giniUnifiedScanned}
-              value={unified?.job ? `${unified.job.scanned ?? 0}/${unified.job.total ?? 0}` : "—"}
+              value={unified?.job ? `${count(unified.job.scanned)}/${count(unified.job.total)}` : null}
               marker="data-gini-unified-scanned"
-              markerValue={unified?.job?.scanned ?? 0}
-              extra={{ "data-gini-unified-total": unified?.job?.total ?? 0 }}
+              markerValue={unified?.job ? unified.job.scanned : ""}
+              extra={{ "data-gini-unified-total": unified?.job ? unified.job.total : "" }}
             />
-            <Stat label={t.giniUnifiedCreate} value={count(unified?.job?.create)} marker="data-gini-unified-create" markerValue={unified?.job?.create ?? 0} />
-            <Stat label={t.giniUnifiedUpdate} value={count(unified?.job?.update)} marker="data-gini-unified-update" markerValue={unified?.job?.update ?? 0} />
-            <Stat label={t.giniUnifiedUnchanged} value={count(unified?.job?.unchanged)} marker="data-gini-unified-unchanged" markerValue={unified?.job?.unchanged ?? 0} />
-            <Stat label={t.giniUnifiedBlocked} value={count(unified?.job?.blocked)} marker="data-gini-unified-blocked" markerValue={unified?.job?.blocked ?? 0} />
+            <Stat label={t.giniUnifiedCreate} value={showCount(storedCount(unifiedPreview, "create"))} marker="data-gini-unified-create" markerValue={unifiedPreview ? unifiedPreview.create : ""} />
+            <Stat label={t.giniUnifiedUpdate} value={showCount(storedCount(unifiedPreview, "update"))} marker="data-gini-unified-update" markerValue={unifiedPreview ? unifiedPreview.update : ""} />
+            <Stat label={t.giniUnifiedUnchanged} value={showCount(storedCount(unifiedPreview, "unchanged"))} marker="data-gini-unified-unchanged" markerValue={unifiedPreview ? unifiedPreview.unchanged : ""} />
+            <Stat label={t.giniUnifiedBlocked} value={showCount(storedCount(unifiedPreview, "blocked"))} marker="data-gini-unified-blocked" markerValue={unifiedPreview ? unifiedPreview.blocked : ""} />
           </div>
           <p className="mt-4 text-sm font-semibold text-brown" data-gini-unified-selected={unifiedSelected.size} data-gini-unified-job={unifiedPreviewId}>
             {t.giniUnifiedSelected}: {unifiedSelected.size}
@@ -426,6 +627,7 @@ export default function GiniSyncAll({ t }) {
               data-gini-unified-preview-button="true"
               onClick={() => {
                 setUnifiedPage(1);
+                rememberUnifiedGroup("canonical");
                 run(() => api.giniUnifiedSyncPreview(), "unified-preview");
               }}
             >
@@ -445,40 +647,37 @@ export default function GiniSyncAll({ t }) {
               {busy === "unified-start" ? t.loading : t.giniUnifiedStart}
             </button>
           </div>
-          {unifiedVisibleRows.length ? (
-            <ul className="mt-4 space-y-2 text-sm text-brown/70">
-              {unifiedVisibleRows.map((row) => {
-                const selectable = Boolean(unifiedPreviewId) && (row.action === "CREATE" || row.action === "UPDATE") && Boolean(row.productId);
-                return (
-                  <li key={row.productId || row.sku} data-gini-unified-row={row.sku} data-gini-unified-action={row.action} data-gini-unified-flow={row.flow || ""} data-gini-unified-stage={row.stage || ""} data-gini-unified-product={row.productId || ""}>
-                    {selectable ? (
-                      <input
-                        type="checkbox"
-                        className="me-2 align-middle"
-                        checked={unifiedSelected.has(row.productId)}
-                        data-gini-unified-select={row.sku}
-                        onChange={() => {
-                          setUnifiedSelected((current) => {
-                            const next = new Set(current);
-                            if (next.has(row.productId)) next.delete(row.productId);
-                            else next.add(row.productId);
-                            return next;
-                          });
-                        }}
-                      />
-                    ) : null}
-                    <span className="font-semibold text-brown">{row.sku}</span>
-                    {" · "}
-                    {row.action}
-                    {row.stage ? ` · ${row.stage}` : ""}
-                    {((row.messages || []).length ? row.messages : row.reasons || []).length
-                      ? ` — ${((row.messages || []).length ? row.messages : row.reasons || []).join("; ")}`
-                      : ""}
-                  </li>
-                );
-              })}
-            </ul>
-          ) : null}
+          <p className="mt-4 text-sm text-brown/60">{t.giniUnifiedLaneNote}</p>
+          <p
+            className="mt-3 text-sm font-semibold text-brown"
+            data-gini-canonical-total={unifiedPreview ? unifiedPreview.previewTotal : ""}
+            data-gini-excluded-total={unifiedPreview ? unifiedPreview.excluded : ""}
+          >
+            {t.giniUnifiedCanonicalTotal}: {showCount(storedCount(unifiedPreview, "previewTotal")) ?? "—"}
+            {" · "}
+            {t.giniUnifiedExcludedTotal}: {showCount(storedCount(unifiedPreview, "excluded")) ?? "—"}
+          </p>
+          <p className="mt-1 text-sm text-brown/60">{t.giniUnifiedExcludedNote}</p>
+          <div className="mt-4 flex flex-wrap gap-2" data-gini-unified-filters="true">
+            {unifiedFilters.map(([id, label, total]) => (
+              <button
+                key={id}
+                type="button"
+                className={unifiedGroup === id ? BUTTON : GHOST}
+                data-gini-unified-filter={id}
+                data-gini-unified-filter-total={total ?? ""}
+                aria-pressed={unifiedGroup === id}
+                disabled={busy !== ""}
+                onClick={() => showUnifiedPage(1, id)}
+              >
+                {label}{total == null ? "" : ` ${count(total)}`}
+              </button>
+            ))}
+          </div>
+          {unifiedGroup === "vendors" ? <p className="mt-3 text-sm text-brown/60">{t.giniUnifiedVendorsNote}</p> : null}
+          <div className="mt-4 rounded-2xl bg-white px-4 py-4 ring-1 ring-brown/10" data-gini-unified-group={unifiedGroup}>
+            <UnifiedRows rows={unifiedVisibleRows} t={t} unifiedPreviewId={unifiedPreviewId} unifiedSelected={unifiedSelected} setUnifiedSelected={setUnifiedSelected} />
+          </div>
           {unifiedRowCount > 0 ? (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
               <p className="text-sm font-semibold text-brown" data-gini-unified-range={unifiedRangeLabel} data-gini-unified-row-count={unifiedRowCount} data-gini-unified-page={unifiedShownPage}>
@@ -507,24 +706,19 @@ export default function GiniSyncAll({ t }) {
             </div>
           ) : null}
         </div>
-        <p className="mt-3 text-xs text-brown/45" dir="ltr">
-          {t.giniSyncEndpoint}: POST {status?.endpoint || "/api/v2.0/third-party/products"}
-        </p>
-
-        <div className="mt-5 grid gap-4 lg:grid-cols-3">
-          <div className="rounded-2xl bg-cream px-4 py-4">
-            <p className="text-xs font-semibold tracking-wide text-brown/50 uppercase">{t.giniFullSyncTitle}</p>
-            <p className="mt-1 text-sm text-brown/60">{t.giniFullSyncHint}</p>
-            <button
-              type="button"
-              className={`${BUTTON} mt-3`}
-              disabled={Boolean(busy)}
-              onClick={() => run(() => api.giniSyncAllPreview(), "preview")}
-            >
-              {busy === "preview" ? t.loading : t.giniRunFullPreview}
-            </button>
-          </div>
-          <div className="rounded-2xl bg-cream px-4 py-4">
+        <details className="mt-6 rounded-2xl bg-cream px-4 py-4" data-gini-advanced="true">
+          <summary className="cursor-pointer text-sm font-semibold text-brown">{t.giniAdvancedTitle}</summary>
+          <p className={`mt-4 rounded-2xl px-4 py-3 text-sm ${writesEnabled ? "bg-amber-50 text-amber-950" : "bg-white text-brown/70"}`}>
+            {writesEnabled ? t.giniSyncAllWritesOn : t.giniSyncAllWritesOff}
+          </p>
+          <p className={`mt-2 rounded-2xl px-4 py-3 text-sm ${updateWritesEnabled ? "bg-amber-50 text-amber-950" : "bg-white text-brown/70"}`}>
+            {updateWritesEnabled ? t.giniSyncAllUpdateWritesOn : t.giniSyncAllUpdateWritesOff}
+          </p>
+          <p className="mt-3 text-xs text-brown/45" dir="ltr">
+            {t.giniSyncEndpoint}: POST {status?.endpoint || "/api/v2.0/third-party/products"}
+          </p>
+          <p className="mt-3 text-sm text-brown/60">{t.giniFullSyncHint}</p>
+          <div className="mt-4 rounded-2xl bg-white px-4 py-4 ring-1 ring-brown/10">
             <p className="text-xs font-semibold tracking-wide text-brown/50 uppercase">{t.giniLimitedSyncTitle}</p>
             <p className="mt-1 text-sm text-brown/60">{t.giniLimitedSyncHint}</p>
             <label className="mt-3 block text-sm font-semibold text-brown">
@@ -563,18 +757,9 @@ export default function GiniSyncAll({ t }) {
               {busy === "limited" ? t.loading : t.giniStartLimitedSync}
             </button>
           </div>
-          <div className="rounded-2xl bg-cream px-4 py-4">
+          <div className="mt-4 rounded-2xl bg-white px-4 py-4 ring-1 ring-brown/10">
             <p className="text-xs font-semibold tracking-wide text-brown/50 uppercase">{t.giniChangedSyncTitle}</p>
             <p className="mt-1 text-sm text-brown/60">{t.giniChangedSyncHint}</p>
-            <button
-              type="button"
-              className={`${BUTTON} mt-3`}
-              data-gini-changed-preview-button="true"
-              disabled={Boolean(busy)}
-              onClick={() => run(() => api.giniChangedPreview(), "changed-preview")}
-            >
-              {busy === "changed-preview" ? t.loading : t.giniRunChangedPreview}
-            </button>
             <p className="mt-3 text-sm text-brown/70">{t.giniChangedSyncContractRequired}</p>
             <p className="mt-2 text-sm text-brown/70">{t.giniChangedSyncUnsupported}</p>
             <p className="mt-2 text-sm text-brown/70">{t.giniImageWriteBlocked}</p>
@@ -586,29 +771,6 @@ export default function GiniSyncAll({ t }) {
             <p className="mt-2 text-xs text-brown/45" dir="ltr">
               POST /api/v2.0/third-party/products/{"{sku}"} · _method=PUT
             </p>
-            <button
-              type="button"
-              className={`${BUTTON} mt-3`}
-              data-gini-start-changed-sync="true"
-              disabled={!canStartChangedSync}
-              onClick={() => {
-                if (!canStartChangedSync || !selectedUpdate) return;
-                if (!window.confirm(confirmChangedSync(t, selectedUpdate))) return;
-                run(
-                  () =>
-                    api.giniChangedSyncStart({
-                      confirm: true,
-                      previewId: changedPreview.previewId,
-                      previewSignature: changedPreview.previewSignature,
-                      sku: selectedUpdate.sku,
-                      expectedChanges: selectedUpdate.updateChanges,
-                    }),
-                  "changed-sync"
-                );
-              }}
-            >
-              {busy === "changed-sync" ? t.loading : t.giniStartChangedSync}
-            </button>
             <button
               type="button"
               className={`${BUTTON} mt-3`}
@@ -699,53 +861,112 @@ export default function GiniSyncAll({ t }) {
               </button>
             </div>
           </div>
-        </div>
+      <div className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5">
+        {current ? (
+          <div className="space-y-4">
+            <p className="text-sm text-brown/60" data-gini-sync-mode={current.mode || ""} data-gini-sync-status={current.status || ""}>
+              {t.status}: <span className="font-semibold text-brown">{stateLabel}</span>
+              {current.runScope ? ` · ${current.runScope}` : ""}
+            </p>
+            {current.lastError ? (
+              <p className="text-sm text-red-700" data-gini-job-error="true">
+                <span className="font-semibold">{t.giniSyncJobError}</span>
+                {current.errorCode ? <span dir="ltr"> · {current.errorCode}</span> : null}
+                <span className="mt-1 block" dir="ltr">
+                  {current.lastError}
+                </span>
+              </p>
+            ) : null}
+            <div>
+              <div className="flex items-center justify-between text-xs font-semibold text-brown/50">
+                <span>{t.giniSyncProgress}</span>
+                <span className="tabular-nums">{percent}%</span>
+              </div>
+              <div
+                className="mt-2 h-2 overflow-hidden rounded-full bg-brown/10"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={percent}
+                aria-label={t.giniSyncProgress}
+              >
+                <div className="h-full bg-brown" style={{ width: `${percent}%` }} />
+              </div>
+            </div>
+            {current.mappingCoverage ? (
+              <div className="rounded-2xl bg-cream px-4 py-3 text-sm text-brown/70" data-gini-mapping-coverage="true">
+                <p className="font-semibold text-brown">{t.giniMappingCoverage}</p>
+                <p className="mt-1" dir="ltr">
+                  {current.mappingCoverage.configured || 0} mapped · {current.mappingCoverage.unmapped || current.mappingCoverage.missing || 0} unmapped ·{" "}
+                  {current.mappingCoverage.invalid || 0} invalid · {current.mappingCoverage.inactive || 0} inactive
+                </p>
+                <p className="mt-1">{t.giniMappingNotEligible}</p>
+                {(current.mappingCoverage.unmappedCollections || []).length ? (
+                  <ul className="mt-2 space-y-1" dir="ltr">
+                    {(current.mappingCoverage.unmappedCollections || []).map((row) => (
+                      <li key={row.id || row.name}>
+                        {t.giniMappingUnmapped}: {row.name || row.id} · {count(row.productCount)}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            {current.limitReached ? <p className="text-sm text-brown/70">{t.giniSyncLimitReached}</p> : null}
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <Stat label={t.giniSyncTotal} value={count(current.total)} />
+              <Stat label={t.giniSyncEligible} value={count(current.eligible)} />
+              <Stat label={t.giniSyncReady} value={count(current.readyCreate)} />
+              <Stat label={t.giniSyncChanged} value={count(current.changed)} marker="data-gini-changed" markerValue={String(current.changed || 0)} />
+              <Stat label={t.giniSyncUnchanged} value={count(current.unchanged)} marker="data-gini-unchanged" markerValue={String(current.unchanged || 0)} />
+              <Stat label={t.giniSyncExists} value={count(current.alreadyExists)} />
+              <Stat label={t.giniSyncPriceStockUpdated} value={count(sendCounter(current, "updated"))} />
+              <Stat label={t.giniSyncBlocked} value={count(current.blocked)} />
+              <Stat label={t.giniSyncInactive} value={count(current.inactive)} />
+              <Stat label={t.giniSyncNeedsReview} value={count(current.needsReview)} />
+              <Stat label={t.giniSyncLookupUncertain} value={count(current.lookupUncertain)} />
+              <Stat
+                label={t.giniSyncCreated}
+                value={count(confirmedCreateCount(current))}
+                marker="data-gini-created"
+                markerValue={String(confirmedCreateCount(current))}
+              />
+              <Stat label={t.giniSyncFailed} value={count(sendCounter(current, "failed"))} />
+              <Stat label={t.giniSyncCreateUncertain} value={count(sendCounter(current, "createUncertain"))} />
+              <Stat label={t.giniSyncProgress} value={`${count(current.processed)} / ${count(current.total)}`} />
+            </div>
+            {warnings.length ? (
+              <div className="rounded-2xl bg-amber-50 px-4 py-3 text-sm text-amber-950" data-gini-reconcile="true">
+                <p className="font-semibold">{t.giniSyncReconcileTitle}</p>
+                <ul className="mt-2 space-y-2">
+                  {warnings.map((row) => (
+                    <li key={`${row.code}-${row.sku}-${row.giniProductId}`} dir="ltr">
+                      {warningText(t, row)}
+                      {row.liveGiniProductId ? <span> · {row.liveGiniProductId}</span> : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {current.mode === "sync" && approved ? (
+              <div className="rounded-2xl bg-cream px-4 py-4" data-gini-preview-summary="true">
+                <p className="text-xs font-semibold tracking-wide text-brown/50 uppercase">{t.giniSyncPreviewTitle}</p>
+                <p className="mt-1 text-sm text-brown/60">{t.giniSyncPreviewSeparate}</p>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                  <Stat label={t.giniSyncReady} value={count(approved.readyCreate)} />
+                  <Stat label={t.giniSyncExists} value={count(approved.alreadyExists)} />
+                  <Stat label={t.giniSyncBlocked} value={count(approved.blocked)} />
+                  <Stat label={t.giniSyncLookupUncertain} value={count(approved.lookupUncertain)} />
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <p className="text-sm text-brown/50">{t.giniSyncNoJob}</p>
+        )}
+      </div>
 
-        <div className="mt-4 flex flex-wrap gap-2">
-          <button
-            type="button"
-            className={BUTTON}
-            disabled={!canStartCatalog}
-            onClick={() => {
-              if (!canStartCatalog) return;
-              const message = String(t.giniStartFullConfirm || "")
-                .replace("{count}", count(writesEnabled ? ready : 0))
-                .replace("{changed}", count(updateWritesEnabled ? changedCount : 0));
-              if (!window.confirm(message)) return;
-              run(
-                () =>
-                  api.giniSyncAllStart({
-                    confirm: true,
-                    previewJobId: approved.id,
-                    catalogSignature: approved.catalogSignature,
-                    expectedReady: approved.readyCreate,
-                    scope: "full",
-                    approveFullRun: true,
-                    expectedChanged: Number(approved.changed) || 0,
-                  }),
-                "full"
-              );
-            }}
-          >
-            {busy === "full" ? t.loading : t.giniStartFullSync}
-          </button>
-          <button type="button" className={GHOST} disabled={Boolean(busy)} onClick={() => run(() => api.giniSyncAllPause(), "pause")}>
-            {t.giniPauseSync}
-          </button>
-          <button type="button" className={GHOST} disabled={Boolean(busy)} onClick={() => run(() => api.giniSyncAllResume(), "resume")}>
-            {t.giniResumeSync}
-          </button>
-          <button type="button" className={GHOST} disabled={Boolean(busy)} onClick={() => run(() => api.giniSyncAllStop(), "stop")}>
-            {t.giniStopSync}
-          </button>
-          <button type="button" className={GHOST} disabled={Boolean(busy)} onClick={() => run(() => api.giniSyncAllStatus(), "refresh")}>
-            {t.giniRefreshStatus}
-          </button>
-        </div>
-        {!approved ? <p className="mt-3 text-sm text-brown/50">{t.giniPreviewRequired}</p> : null}
-        <p className="mt-3 text-xs text-brown/45">{t.giniSyncPreviewNote}</p>
-        {error ? <p className="mt-4 text-sm text-red-700">{error}</p> : null}
-        {message ? <p className="mt-4 text-sm text-emerald-800">{message}</p> : null}
+        </details>
       </div>
 
       {changedPreview ? (
@@ -891,111 +1112,6 @@ export default function GiniSyncAll({ t }) {
           ) : null}
         </div>
       ) : null}
-
-      <div className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5">
-        {current ? (
-          <div className="space-y-4">
-            <p className="text-sm text-brown/60" data-gini-sync-mode={current.mode || ""} data-gini-sync-status={current.status || ""}>
-              {t.status}: <span className="font-semibold text-brown">{stateLabel}</span>
-              {current.runScope ? ` · ${current.runScope}` : ""}
-            </p>
-            {current.lastError ? (
-              <p className="text-sm text-red-700" data-gini-job-error="true">
-                <span className="font-semibold">{t.giniSyncJobError}</span>
-                {current.errorCode ? <span dir="ltr"> · {current.errorCode}</span> : null}
-                <span className="mt-1 block" dir="ltr">
-                  {current.lastError}
-                </span>
-              </p>
-            ) : null}
-            <div>
-              <div className="flex items-center justify-between text-xs font-semibold text-brown/50">
-                <span>{t.giniSyncProgress}</span>
-                <span className="tabular-nums">{percent}%</span>
-              </div>
-              <div
-                className="mt-2 h-2 overflow-hidden rounded-full bg-brown/10"
-                role="progressbar"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={percent}
-                aria-label={t.giniSyncProgress}
-              >
-                <div className="h-full bg-brown" style={{ width: `${percent}%` }} />
-              </div>
-            </div>
-            {current.mappingCoverage ? (
-              <div className="rounded-2xl bg-cream px-4 py-3 text-sm text-brown/70" data-gini-mapping-coverage="true">
-                <p className="font-semibold text-brown">{t.giniMappingCoverage}</p>
-                <p className="mt-1" dir="ltr">
-                  {current.mappingCoverage.configured || 0} mapped · {current.mappingCoverage.unmapped || current.mappingCoverage.missing || 0} unmapped ·{" "}
-                  {current.mappingCoverage.invalid || 0} invalid · {current.mappingCoverage.inactive || 0} inactive
-                </p>
-                <p className="mt-1">{t.giniMappingNotEligible}</p>
-                {(current.mappingCoverage.unmappedCollections || []).length ? (
-                  <ul className="mt-2 space-y-1" dir="ltr">
-                    {(current.mappingCoverage.unmappedCollections || []).map((row) => (
-                      <li key={row.id || row.name}>
-                        {t.giniMappingUnmapped}: {row.name || row.id} · {count(row.productCount)}
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </div>
-            ) : null}
-            {current.limitReached ? <p className="text-sm text-brown/70">{t.giniSyncLimitReached}</p> : null}
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <Stat label={t.giniSyncTotal} value={count(current.total)} />
-              <Stat label={t.giniSyncEligible} value={count(current.eligible)} />
-              <Stat label={t.giniSyncReady} value={count(current.readyCreate)} />
-              <Stat label={t.giniSyncChanged} value={count(current.changed)} marker="data-gini-changed" markerValue={String(current.changed || 0)} />
-              <Stat label={t.giniSyncUnchanged} value={count(current.unchanged)} marker="data-gini-unchanged" markerValue={String(current.unchanged || 0)} />
-              <Stat label={t.giniSyncExists} value={count(current.alreadyExists)} />
-              <Stat label={t.giniSyncPriceStockUpdated} value={count(sendCounter(current, "updated"))} />
-              <Stat label={t.giniSyncBlocked} value={count(current.blocked)} />
-              <Stat label={t.giniSyncInactive} value={count(current.inactive)} />
-              <Stat label={t.giniSyncNeedsReview} value={count(current.needsReview)} />
-              <Stat label={t.giniSyncLookupUncertain} value={count(current.lookupUncertain)} />
-              <Stat
-                label={t.giniSyncCreated}
-                value={count(confirmedCreateCount(current))}
-                marker="data-gini-created"
-                markerValue={String(confirmedCreateCount(current))}
-              />
-              <Stat label={t.giniSyncFailed} value={count(sendCounter(current, "failed"))} />
-              <Stat label={t.giniSyncCreateUncertain} value={count(sendCounter(current, "createUncertain"))} />
-              <Stat label={t.giniSyncProgress} value={`${count(current.processed)} / ${count(current.total)}`} />
-            </div>
-            {warnings.length ? (
-              <div className="rounded-2xl bg-amber-50 px-4 py-3 text-sm text-amber-950" data-gini-reconcile="true">
-                <p className="font-semibold">{t.giniSyncReconcileTitle}</p>
-                <ul className="mt-2 space-y-2">
-                  {warnings.map((row) => (
-                    <li key={`${row.code}-${row.sku}-${row.giniProductId}`} dir="ltr">
-                      {warningText(t, row)}
-                      {row.liveGiniProductId ? <span> · {row.liveGiniProductId}</span> : null}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-            {current.mode === "sync" && approved ? (
-              <div className="rounded-2xl bg-cream px-4 py-4" data-gini-preview-summary="true">
-                <p className="text-xs font-semibold tracking-wide text-brown/50 uppercase">{t.giniSyncPreviewTitle}</p>
-                <p className="mt-1 text-sm text-brown/60">{t.giniSyncPreviewSeparate}</p>
-                <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                  <Stat label={t.giniSyncReady} value={count(approved.readyCreate)} />
-                  <Stat label={t.giniSyncExists} value={count(approved.alreadyExists)} />
-                  <Stat label={t.giniSyncBlocked} value={count(approved.blocked)} />
-                  <Stat label={t.giniSyncLookupUncertain} value={count(approved.lookupUncertain)} />
-                </div>
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <p className="text-sm text-brown/50">{t.giniSyncNoJob}</p>
-        )}
-      </div>
 
       {examples.length ? (
         <div className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5">

@@ -3,11 +3,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { after, before, beforeEach, describe, it } from "node:test";
 import express from "express";
-import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { adminRouter } from "./routes/admin.js";
 import { User } from "./models/User.js";
+import { createGiniPrimaryTestAdmin } from "./utils/giniTestAdmin.js";
 import { Partner } from "./models/Partner.js";
 import { Product } from "./models/Product.js";
 import { Commission } from "./models/Commission.js";
@@ -369,8 +369,7 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     const namesAfterCheck = (await mongoose.connection.db.listCollections().toArray()).map((item) => item.name);
     assert.equal(namesAfterCheck.includes("giniskucreatepreviews"), false);
     assert.equal(namesAfterCheck.includes("giniskucreateattempts"), false);
-    const user = await User.create({ email: "sku-create@brownstore.test", passwordHash: "hash", role: "admin" });
-    token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);
+    token = (await createGiniPrimaryTestAdmin()).token;
     await Partner.create({ slug: "gini", name: "Gini", isActive: true });
     await PlatformTaxonomyConfig.create({
       partner: "gini",

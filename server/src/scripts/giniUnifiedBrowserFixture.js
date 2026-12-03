@@ -1,16 +1,17 @@
 /**
  * Local-only BrownStore admin with fixture products and a mocked GINI API.
  * It never calls merchant.gini.iq. Production write gates stay closed because
- * NODE_ENV is not production; the unified flags apply only to this process.
+ * NODE_ENV is not production. Write flags stay off unless GINI_FIXTURE_WRITES=true.
  */
 process.env.NODE_ENV = "development";
 process.env.JWT_SECRET = "gini-unified-browser-fixture";
 process.env.ADMIN_EMAIL = "karim@brown.com";
 process.env.ADMIN_PASSWORD = "karim0fadmin";
-process.env.GINI_UNIFIED_SYNC_WRITES_ENABLED = "true";
-process.env.GINI_ALLOW_LIVE_UNIFIED_SYNC = "true";
-process.env.GINI_VARIANT_SYNC_WRITES_ENABLED = "true";
-process.env.GINI_ALLOW_LIVE_VARIANT_SYNC = "true";
+const fixtureWrites = process.env.GINI_FIXTURE_WRITES === "true";
+process.env.GINI_UNIFIED_SYNC_WRITES_ENABLED = fixtureWrites ? "true" : "false";
+process.env.GINI_ALLOW_LIVE_UNIFIED_SYNC = fixtureWrites ? "true" : "false";
+process.env.GINI_VARIANT_SYNC_WRITES_ENABLED = fixtureWrites ? "true" : "false";
+process.env.GINI_ALLOW_LIVE_VARIANT_SYNC = fixtureWrites ? "true" : "false";
 
 import express from "express";
 import cors from "cors";
@@ -194,9 +195,9 @@ function colors(itemCode) {
   }));
 }
 
-async function makeProduct(itemCode, variants, price) {
+async function makeProduct(itemCode, variants, price, collectionId = "col-acne") {
   return Product.create({
-    ibsherId: `ibs-${itemCode}`,
+    ibsherId: `ibs-${itemCode}-${new mongoose.Types.ObjectId().toString().slice(-6)}`,
     itemCode,
     name: { en: `${itemCode} name`, ar: `${itemCode} اسم`, ku: itemCode },
     description: { en: "English description.", ar: "وصف عربي للمنتج", ku: "وەسف" },
@@ -205,7 +206,7 @@ async function makeProduct(itemCode, variants, price) {
     brand: { _id: "brand-cosrx", name: "COSRX" },
     category: { _id: "cat-beauty", name: { en: "Beauty" } },
     subCategory: { _id: "sub-skin", name: { en: "Skin" } },
-    collectionName: { _id: "col-acne", name: { en: "Acne" } },
+    collectionName: { _id: collectionId, name: { en: "Acne" } },
     isActive: true,
     variants,
   });
@@ -250,9 +251,24 @@ const createdVariant = await makeProduct("NEW-VAR", colors("NEW-VAR"), 1000);
 const updatedVariant = await makeProduct("UPD-VAR", colors("UPD-VAR"), 1000);
 await makeProduct("UPD-SIMPLE", simpleVariant(), 6500);
 await makeProduct("NEW-EXTRA", simpleVariant(), 6500);
-for (let index = 1; index <= 5; index += 1) {
+for (let index = 1; index <= 16; index += 1) {
   await makeProduct(`LIST-${String(index).padStart(2, "0")}`, simpleVariant(), 6500);
 }
+await makeProduct("COLOR-MISSING", colors("COLOR-MISSING"), 1000);
+await makeProduct("UNMAPPED-1", simpleVariant(), 6500, "col-missing");
+await makeProduct("DUP-OPEN", simpleVariant(), 6500);
+await makeProduct("DUP-OPEN", simpleVariant(), 6500);
+const vendorOwner = await makeProduct("VEND-01", colors("VEND-01"), 1000);
+await makeProduct("VEND-01", colors("VEND-01"), 1000);
+await approveChildren(vendorOwner);
+await GiniVariantParentOwner.create({
+  skuKey: giniSkuKey("VEND-01"),
+  parentSku: "VEND-01",
+  productId: String(vendorOwner._id),
+  giniProductId: "",
+  status: "verified_remote",
+  approvalNote: "Fixture owner for a preview-only multi-vendor parent.",
+});
 await makeProduct("BLOCKED-SIZE", [{
   _id: new mongoose.Types.ObjectId(),
   color: { en: "White", ar: "أبيض", ku: "سپی" },
@@ -291,7 +307,7 @@ await GiniConnection.updateOne({ singletonKey: "default" }, {
 
 const starts = [];
 const app = express();
-app.use(cors({ origin: "http://localhost:5174", credentials: true }));
+app.use(cors({ origin: ["http://localhost:5174", "http://127.0.0.1:5174"], credentials: true }));
 app.use(cookieParser());
 app.use(express.json({ limit: "2mb" }));
 app.use((req, _res, next) => {

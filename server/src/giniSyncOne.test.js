@@ -3,11 +3,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { after, before, beforeEach, describe, it } from "node:test";
 import express from "express";
-import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { adminRouter } from "./routes/admin.js";
-import { User } from "./models/User.js";
+import { createGiniPrimaryTestAdmin } from "./utils/giniTestAdmin.js";
 import { Partner } from "./models/Partner.js";
 import { Product } from "./models/Product.js";
 import { Commission } from "./models/Commission.js";
@@ -372,12 +371,7 @@ describe("GINI Sync 1 preview and send", { concurrency: 1 }, () => {
   before(async () => {
     memory = await MongoMemoryServer.create();
     await mongoose.connect(memory.getUri("gini-sync-one"));
-    const user = await User.create({
-      email: "gini-sync@brownstore.test",
-      passwordHash: "hash",
-      role: "admin",
-    });
-    token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);
+    token = (await createGiniPrimaryTestAdmin()).token;
     await Partner.create({ slug: "gini", name: "Gini" });
     await GiniSkuCreateAttempt.createIndexes();
     server = await listen(app());
