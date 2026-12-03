@@ -408,3 +408,149 @@ test("a closed pilot gate does not create a parent, and an uncertain parent is n
   assert.equal(stopped.code, "pilot_stopped_uncertain");
   assert.equal(calls.includes("retry"), false);
 });
+
+test("the two-color batch keeps JR-PBF27, leaves shared vendors unchosen, and cannot send", async () => {
+  const { buildTwoColorBatch } = await import("./utils/giniTwoColorBatch.js");
+  const routes = fs.readFileSync(new URL("./routes/giniConnection.js", import.meta.url), "utf8");
+  assert.equal(routes.includes("variant-sync/two-color-batch/send"), false);
+  const line = (color, sku) => ({
+    color,
+    colorKey: color.toLowerCase(),
+    size: "small",
+    sizeKey: "small",
+    stock: 10,
+    price: 30000,
+    images: 1,
+    proposedSku: sku,
+    attributeId: "3696",
+    sourceVariantId: `${sku}-v`,
+    sourceSizeId: `${sku}-s`,
+  });
+  const plan = buildTwoColorBatch({
+    products: [
+      {
+        productId: "power",
+        parentSku: "JR-PBF27",
+        name: "Power bank",
+        vendor: "Brown Store",
+        vendorId: "brown",
+        ownerCount: 1,
+        status: "APPROVED_FOR_FUTURE_SYNC",
+        blockers: [],
+        categoryId: "3",
+        subcategoryId: "58",
+        combinations: [line("Blue", "JR-PBF27-BLUE"), line("Black", "JR-PBF27-BLACK")],
+      },
+      shared("57542", "IT Lobby", "lobby", 10),
+      shared("57542", "Jawal Flex", "jawal", 10),
+      shared("47225", "IT Lobby", "lobby", 5),
+      shared("47225", "Jawal Flex", "jawal", 5),
+      {
+        productId: "white",
+        parentSku: "SW05",
+        name: "Watch",
+        vendor: "Brown Store",
+        ownerCount: 1,
+        status: "BLOCKED",
+        blockers: ["missing_attribute", "missing_variant_sku_approval"],
+        categoryId: "3",
+        subcategoryId: "58",
+        combinations: [
+          { ...line("White", "SW05-WHITE"), attributeId: "" },
+          line("Black", "SW05-BLACK"),
+        ],
+      },
+    ],
+  });
+  assert.equal(plan.canSend, false);
+  assert.equal(plan.sentToGini, 0);
+  assert.equal(plan.eligible, false);
+  assert.equal(plan.colorAttributeCreated, false);
+  assert.equal(plan.sizeAttributeCreated, false);
+  assert.equal(plan.batch[0].parentSku, "JR-PBF27");
+  assert.equal(plan.batch[0].status, "READY");
+  assert.equal(plan.batch[0].blockers.length, 0);
+  assert.equal(plan.readyProducts, 1);
+  const sharedCard = plan.batch.find((card) => card.parentSku === "57542");
+  assert.equal(sharedCard.productId, "");
+  assert.equal(sharedCard.vendor, "");
+  assert.equal(sharedCard.ownershipRequired, true);
+  assert.equal(sharedCard.status, "BLOCKED");
+  assert.deepEqual(sharedCard.vendors.map((vendor) => vendor.vendor), ["IT Lobby", "Jawal Flex"]);
+  assert.equal(sharedCard.blockers.includes("duplicate_parent_sku"), true);
+  assert.equal(plan.missingColors.products, 1);
+  assert.equal(plan.missingColors.colors.some((row) => row.color === "White"), true);
+  assert.equal(plan.batch.length <= 5, true);
+  const cleared = buildTwoColorBatch({ products: plan.batch.length ? fiveApproved() : [], selectedSkus: ["A", "B", "C", "D"] });
+  assert.equal(cleared.eligible, true);
+  assert.equal(cleared.canSend, false);
+  const listed = buildTwoColorBatch({
+    products: [
+      fiveApproved()[0],
+      { ...shared("38104", "IT Lobby", "lobby", 4), remoteParent: { giniProductId: "live" }, blockers: ["duplicate_parent_sku", "missing_variant_sku_approval", "existing_remote_listing"] },
+      { ...shared("38104", "Jawal Flex", "jawal", 4), remoteParent: { giniProductId: "live" }, blockers: ["duplicate_parent_sku", "missing_variant_sku_approval", "existing_remote_listing"] },
+      shared("46885", "IT Lobby", "lobby", 2),
+      shared("46885", "Jawal Flex", "jawal", 2),
+    ],
+  });
+  assert.equal(listed.suggestedSkus.includes("38104"), false);
+  assert.equal(listed.suggestedSkus.includes("46885"), true);
+  assert.equal(listed.review.find((card) => card.parentSku === "38104").remoteListing, true);
+  assert.equal(listed.review.find((card) => card.parentSku === "38104").productId, "");
+});
+
+function shared(sku, vendor, vendorId, stock) {
+  return {
+    productId: `${sku}-${vendorId}`,
+    parentSku: sku,
+    name: `Phone ${sku}`,
+    vendor,
+    vendorId,
+    ownerCount: 2,
+    status: "NEEDS_REVIEW",
+    blockers: ["duplicate_parent_sku", "missing_variant_sku_approval"],
+    categoryId: "3",
+    subcategoryId: "58",
+    combinations: ["Blue", "Black"].map((color) => ({
+      color,
+      colorKey: color.toLowerCase(),
+      size: "medium",
+      sizeKey: "medium",
+      stock,
+      price: 1000,
+      images: 1,
+      proposedSku: `${sku}-${color.toUpperCase()}`,
+      attributeId: "3696",
+      sourceVariantId: `${sku}-${vendorId}-${color}`,
+      sourceSizeId: `${sku}-${vendorId}-${color}-size`,
+    })),
+  };
+}
+
+function fiveApproved() {
+  return ["JR-PBF27", "A", "B", "C", "D"].map((sku, index) => ({
+    productId: `ready-${index}`,
+    parentSku: sku,
+    name: sku,
+    vendor: "Brown Store",
+    vendorId: "brown",
+    ownerCount: 1,
+    status: "APPROVED_FOR_FUTURE_SYNC",
+    blockers: [],
+    categoryId: "3",
+    subcategoryId: "58",
+    combinations: ["Blue", "Black"].map((color) => ({
+      color,
+      colorKey: color.toLowerCase(),
+      size: "small",
+      sizeKey: "small",
+      stock: 2,
+      price: 30000,
+      images: 1,
+      proposedSku: `${sku}-${color.toUpperCase()}`,
+      attributeId: "3696",
+      sourceVariantId: `${sku}-${color}`,
+      sourceSizeId: `${sku}-${color}-size`,
+    })),
+  }));
+}

@@ -6,6 +6,7 @@ import GiniKe20PricePatchPanel from "./GiniKe20PricePatchPanel";
 import GiniEi8888PricePatchPanel from "./GiniEi8888PricePatchPanel";
 import GiniVariantStockPatchPanel from "./GiniVariantStockPatchPanel";
 import GiniOwnershipSelectionPanel from "./GiniOwnershipSelectionPanel";
+import GiniTwoColorBatchPanel from "./GiniTwoColorBatchPanel";
 
 const FILTERS = [
   ["", "All"],
@@ -240,6 +241,7 @@ export default function GiniVariantSyncPanel() {
           </div>
         ) : null}
       </div>
+      <GiniTwoColorBatchPanel />
       <GiniOwnershipSelectionPanel />
       <GiniKe20PricePatchPanel />
       <GiniEi8888PricePatchPanel />

@@ -9,10 +9,11 @@ import {
 } from "../services/giniConnection.js";
 import { previewGiniSyncOne, searchGiniSyncProducts, sendGiniSyncOne } from "../services/giniSyncOne.js";
 import {
+  getGiniChangedPreviewStatus,
   getLatestGiniSyncJob,
   pauseGiniSyncAll,
   resumeGiniSyncAll,
-  runGiniChangedPreview,
+  startGiniChangedPreview,
   reconcileStoredGiniPreview,
   runGiniSuccessorPreview,
   runGiniSyncPreview,
@@ -31,6 +32,7 @@ import { getLatestGiniResyncJob, reconcileGiniResync, runGiniResyncPreview, star
 import { previewGiniSkuCreate, sendGiniSkuCreate } from "../services/giniSkuCreate.js";
 import { loadVariantTestImageBytes, mongoVariantTestOperation, previewGiniVariantTest, runGiniVariantTestStage } from "../services/giniVariantTest.js";
 import { approveParentOwner, approveVariantSkus, variantCatalogPage } from "../services/giniVariantSync.js";
+import { previewTwoColorBatch } from "../services/giniTwoColorBatch.js";
 import { previewGiniVariant38104, previewGiniVariantPilot, runGiniVariant38104Stage, runGiniVariantPilotStage } from "../services/giniVariantPilot.js";
 import { previewVariantChangedSync } from "../services/giniVariantChangedSync.js";
 import {
@@ -248,9 +250,17 @@ giniConnectionRouter.post("/platforms/gini/sync-all/unified/resume", async (req,
   }
 });
 
+giniConnectionRouter.get("/platforms/gini/sync-all/changed-preview", async (_req, res) => {
+  try {
+    res.json(assertNoSecretLeak(await getGiniChangedPreviewStatus(), ""));
+  } catch (err) {
+    fail(res, err, "Failed to load the GINI Changed Preview");
+  }
+});
+
 giniConnectionRouter.post("/platforms/gini/sync-all/changed-preview", async (_req, res) => {
   try {
-    res.json(assertNoSecretLeak(await runGiniChangedPreview(), ""));
+    res.json(assertNoSecretLeak(await startGiniChangedPreview(), ""));
   } catch (err) {
     fail(res, err, "Failed to preview GINI changes");
   }
@@ -452,6 +462,15 @@ giniConnectionRouter.get("/platforms/gini/variant-sync", async (req, res) => {
     res.json(assertNoSecretLeak(page, ""));
   } catch (err) {
     fail(res, err, "Failed to preview GINI variants");
+  }
+});
+
+giniConnectionRouter.get("/platforms/gini/variant-sync/two-color-batch", async (req, res) => {
+  try {
+    const selectedSkus = req.query.skus == null ? null : String(req.query.skus).split(",").map((sku) => sku.trim()).filter(Boolean);
+    res.json(assertNoSecretLeak(await previewTwoColorBatch({ selectedSkus }), ""));
+  } catch (err) {
+    fail(res, err, "Failed to preview the two-color batch");
   }
 });
 

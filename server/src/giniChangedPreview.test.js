@@ -12,7 +12,9 @@ import { Partner } from "./models/Partner.js";
 import { Product } from "./models/Product.js";
 import { Commission } from "./models/Commission.js";
 import { PlatformTaxonomyConfig } from "./models/PlatformTaxonomyConfig.js";
+import { GiniChangedPreviewJob, GiniChangedPreviewProgress } from "./models/GiniChangedPreviewJob.js";
 import { GiniSyncJob } from "./models/GiniSyncJob.js";
+import { GiniUnifiedSyncJob } from "./models/GiniUnifiedSyncJob.js";
 import { GiniSyncProductResult } from "./models/GiniSyncProductResult.js";
 import { GiniSyncSendState } from "./models/GiniSyncSendState.js";
 import { GINI_CATEGORIES_PATH, GINI_PING_PATH } from "./utils/giniSigner.js";
@@ -29,7 +31,7 @@ import {
   buildGiniPlanFromParts,
   mappingFromTree,
 } from "./utils/giniSyncEvaluate.js";
-import { resetGiniBulkForTests, runGiniChangedPreview, startGiniSyncAll } from "./services/giniSyncAll.js";
+import { abandonGiniChangedPreviewForTests, resetGiniBulkForTests, runGiniChangedPreview, startGiniSyncAll } from "./services/giniSyncAll.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-changed-preview-test-secret";
 
@@ -55,6 +57,8 @@ let token;
 let calls;
 let remote;
 let lookupMode;
+let lookupGate;
+let rateHits;
 
 function app() {
   const instance = express();
@@ -69,9 +73,9 @@ function listen(instance) {
   });
 }
 
-function mockResponse(status, body, contentType = "application/json") {
+function mockResponse(status, body, contentType = "application/json", extraHeaders = {}) {
   const text = JSON.stringify(body);
-  const headers = { "content-type": contentType };
+  const headers = { "content-type": contentType, ...extraHeaders };
   return {
     status,
     headers: { get: (name) => headers[String(name).toLowerCase()] ?? null },
@@ -98,7 +102,10 @@ function installFetch() {
     if (method !== "GET") throw new Error(`GINI write attempted: ${method} ${target}`);
     if (target.endsWith(GINI_PING_PATH)) return mockResponse(200, { data: { ok: true } });
     if (target.split("?")[0].endsWith(GINI_CATEGORIES_PATH)) return mockResponse(200, LIVE_TREE);
-    if (target.includes("/products/")) return handleLookup(skuFromProductUrl(target));
+    if (target.includes("/products/")) {
+      if (lookupGate) await lookupGate();
+      return handleLookup(skuFromProductUrl(target));
+    }
     if (target.includes("/products?")) return mockResponse(200, { data: [], meta: { last_page: 1, total: 0 } });
     throw new Error(`unexpected ${target}`);
   });
@@ -107,6 +114,10 @@ function installFetch() {
 function handleLookup(sku) {
   if (lookupMode === "error") return mockResponse(500, { message: "upstream unavailable" });
   if (lookupMode === "auth") return mockResponse(401, { message: "unauthorized" });
+  if (lookupMode === "rate") {
+    rateHits += 1;
+    if (rateHits <= 4) return mockResponse(429, { message: "rate limited" }, "application/json", { "retry-after": "0" });
+  }
   const found = remote.get(giniSkuKey(sku));
   if (found) return mockResponse(200, { data: { id: found.id, sku: found.sku, name: "Live product" } });
   return mockResponse(404, { message: "Product not found." });
@@ -253,6 +264,17 @@ function assertNoSecret(value) {
   assert.equal(text.includes(SECRET), false);
   assert.equal(text.toLowerCase().includes("clientsecret"), false);
   assert.equal(text.includes("X-SIGNATURE"), false);
+}
+
+async function waitChanged() {
+  const deadline = Date.now() + 20000;
+  let current = await call("GET", "/api/admin/platforms/gini/sync-all/changed-preview");
+  while (current.json.status === "running" || current.json.status === "rate_limited") {
+    if (Date.now() > deadline) throw new Error(`changed preview stayed ${current.json.status}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    current = await call("GET", "/api/admin/platforms/gini/sync-all/changed-preview");
+  }
+  return current;
 }
 
 function assertGetOnly() {
@@ -418,6 +440,8 @@ describe("GINI changed preview", { concurrency: 1, timeout: 120000 }, () => {
     delete process.env.GINI_ALLOW_LIVE_BULK_WRITES;
     remote = new Map();
     lookupMode = "";
+    lookupGate = null;
+    rateHits = 0;
     installFetch();
     await Promise.all([
       Product.deleteMany({}),
@@ -426,6 +450,9 @@ describe("GINI changed preview", { concurrency: 1, timeout: 120000 }, () => {
       GiniSyncJob.deleteMany({}),
       GiniSyncProductResult.deleteMany({}),
       GiniSyncSendState.deleteMany({}),
+      GiniChangedPreviewJob.deleteMany({}),
+      GiniChangedPreviewProgress.deleteMany({}),
+      GiniUnifiedSyncJob.deleteMany({}),
       Partner.updateOne({ slug: "gini" }, { $set: { isActive: true } }),
     ]);
     const current = await getGiniConnectionPublic();
@@ -493,9 +520,15 @@ describe("GINI changed preview", { concurrency: 1, timeout: 120000 }, () => {
     const resultCountBefore = await GiniSyncProductResult.countDocuments();
     calls = [];
 
-    const response = await call("POST", "/api/admin/platforms/gini/sync-all/changed-preview", { body: {} });
+    const accepted = await call("POST", "/api/admin/platforms/gini/sync-all/changed-preview", { body: {} });
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.json.readOnly, true);
+    assert.equal(accepted.json.sentToGini, 0);
+    assert.equal(["running", "preview"].includes(accepted.json.status), true);
+    const response = await waitChanged();
     const preview = response.json;
     assert.equal(response.status, 200);
+    assert.equal(preview.status, "preview");
     assert.equal(preview.checked, 8);
     assert.equal(preview.changed, 2);
     assert.equal(preview.unchanged, 1);
@@ -599,5 +632,154 @@ describe("GINI changed preview", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(await GiniSyncJob.countDocuments(), 0);
     delete process.env.GINI_BULK_WRITES_ENABLED;
     delete process.env.GINI_ALLOW_LIVE_BULK_WRITES;
+  });
+
+  it("returns a long Changed Preview before the GINI reads finish and keeps one job", async () => {
+    await mapCollection();
+    const first = await makeProduct("SKU-LONG-1");
+    const second = await makeProduct("SKU-LONG-2");
+    for (const [product, id] of [[first, "811"], [second, "812"]]) {
+      const planned = await payloadHashFor(product._id);
+      await confirmSend(product, { giniProductId: id, payloadHash: planned.hash, price: planned.price, quantity: planned.quantity, imageCount: planned.imageCount });
+      remote.set(giniSkuKey(product.itemCode), { id, sku: product.itemCode });
+    }
+    let release = () => {};
+    const hold = new Promise((resolve) => { release = resolve; });
+    let held = false;
+    lookupGate = async () => {
+      if (!held) {
+        held = true;
+        await hold;
+      }
+    };
+    calls = [];
+    const accepted = await call("POST", "/api/admin/platforms/gini/sync-all/changed-preview", { body: {} });
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.json.status, "running");
+    assert.equal(accepted.json.readOnly, true);
+    assert.equal(accepted.json.sentToGini, 0);
+    assert.equal(accepted.json.checked < 2, true);
+    const again = await call("POST", "/api/admin/platforms/gini/sync-all/changed-preview", { body: {} });
+    assert.equal(again.status, 200);
+    assert.equal(again.json.jobId, accepted.json.jobId);
+    assert.equal(await GiniChangedPreviewJob.countDocuments({}), 1);
+    release();
+    const finished = await waitChanged();
+    assert.equal(finished.json.status, "preview");
+    assert.equal(finished.json.jobId, accepted.json.jobId);
+    assert.equal(finished.json.checked, 2);
+    assert.equal(finished.json.total, 2);
+    assert.equal(finished.json.checked, finished.json.changed + finished.json.unchanged + finished.json.reconciliationNeeded + finished.json.blocked);
+    assert.equal(await GiniChangedPreviewJob.countDocuments({}), 1);
+    assert.equal(await GiniChangedPreviewProgress.countDocuments({ jobId: accepted.json.jobId }), 2);
+    assertGetOnly();
+  });
+
+  it("refuses Changed Preview while a Unified Preview is scanning and does not replace it", async () => {
+    const unified = await GiniUnifiedSyncJob.create({
+      partner: "gini",
+      status: "scanning",
+      mode: "preview",
+      total: 49571,
+      scanned: 45612,
+      writesEnabled: false,
+      productionWritesEnabled: false,
+    });
+    const response = await call("POST", "/api/admin/platforms/gini/sync-all/changed-preview", { body: {} });
+    assert.equal(response.status, 409);
+    assert.equal(response.json.code, "unified_preview_running");
+    assert.match(response.json.message, /still scanning/);
+    assert.equal(await GiniChangedPreviewJob.countDocuments({}), 0);
+    const kept = await GiniUnifiedSyncJob.findById(unified._id).lean();
+    assert.equal(kept.status, "scanning");
+    assert.equal(kept.scanned, 45612);
+    assert.equal(kept.total, 49571);
+  });
+
+  it("refuses a new Unified Preview while Changed Preview is running", async () => {
+    await mapCollection();
+    const product = await makeProduct("SKU-BUSY");
+    const planned = await payloadHashFor(product._id);
+    await confirmSend(product, { giniProductId: "830", payloadHash: planned.hash, price: planned.price, quantity: planned.quantity, imageCount: planned.imageCount });
+    remote.set(giniSkuKey("SKU-BUSY"), { id: "830", sku: "SKU-BUSY" });
+    let release = () => {};
+    const hold = new Promise((resolve) => { release = resolve; });
+    lookupGate = () => hold;
+    const accepted = await call("POST", "/api/admin/platforms/gini/sync-all/changed-preview", { body: {} });
+    assert.equal(accepted.json.status, "running");
+    const blocked = await call("POST", "/api/admin/platforms/gini/sync-all/unified/preview", { body: {} });
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.json.code, "changed_preview_running");
+    assert.match(blocked.json.message, /still running/);
+    assert.equal(await GiniUnifiedSyncJob.countDocuments({}), 0);
+    const running = await GiniChangedPreviewJob.findById(accepted.json.jobId).lean();
+    assert.equal(running.status, "running");
+    release();
+    const finished = await waitChanged();
+    assert.equal(finished.json.jobId, accepted.json.jobId);
+    assert.equal(finished.json.status, "preview");
+    assertGetOnly();
+  });
+
+  it("keeps a rate-limited Changed Preview and resumes the same job", async () => {
+    await mapCollection();
+    const product = await makeProduct("SKU-RATE");
+    const planned = await payloadHashFor(product._id);
+    await confirmSend(product, { giniProductId: "840", payloadHash: planned.hash, price: planned.price, quantity: planned.quantity, imageCount: planned.imageCount });
+    remote.set(giniSkuKey("SKU-RATE"), { id: "840", sku: "SKU-RATE" });
+    lookupMode = "rate";
+    calls = [];
+    const accepted = await call("POST", "/api/admin/platforms/gini/sync-all/changed-preview", { body: {} });
+    assert.equal(accepted.status, 200);
+    const finished = await waitChanged();
+    assert.equal(finished.json.status, "preview");
+    assert.equal(finished.json.jobId, accepted.json.jobId);
+    assert.equal(finished.json.checked, 1);
+    assert.equal(finished.json.total, 1);
+    assert.equal(await GiniChangedPreviewJob.countDocuments({}), 1);
+    assert.equal(rateHits > 4, true);
+    assertGetOnly();
+  });
+
+  it("resumes the same Changed Preview after the runner is abandoned", async () => {
+    await mapCollection();
+    const first = await makeProduct("SKU-RECOVER-1");
+    const second = await makeProduct("SKU-RECOVER-2");
+    for (const [product, id] of [[first, "851"], [second, "852"]]) {
+      const planned = await payloadHashFor(product._id);
+      await confirmSend(product, { giniProductId: id, payloadHash: planned.hash, price: planned.price, quantity: planned.quantity, imageCount: planned.imageCount });
+      remote.set(giniSkuKey(product.itemCode), { id, sku: product.itemCode });
+    }
+    let release = () => {};
+    const hold = new Promise((resolve) => { release = resolve; });
+    let seen = 0;
+    lookupGate = async () => {
+      seen += 1;
+      if (seen === 2) await hold;
+    };
+    const accepted = await call("POST", "/api/admin/platforms/gini/sync-all/changed-preview", { body: {} });
+    const deadline = Date.now() + 10000;
+    let mid = accepted.json;
+    while ((mid.checked || 0) < 1) {
+      if (Date.now() > deadline) throw new Error("changed preview did not save the first product");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      mid = (await call("GET", "/api/admin/platforms/gini/sync-all/changed-preview")).json;
+    }
+    assert.equal(mid.jobId, accepted.json.jobId);
+    assert.equal(mid.status, "running");
+    abandonGiniChangedPreviewForTests();
+    const parked = await GiniChangedPreviewJob.findById(accepted.json.jobId).lean();
+    assert.equal(parked.status, "running");
+    assert.equal(parked.checked, 1);
+    assert.equal(await GiniChangedPreviewJob.countDocuments({}), 1);
+    release();
+    const finished = await waitChanged();
+    assert.equal(finished.json.status, "preview");
+    assert.equal(finished.json.jobId, accepted.json.jobId);
+    assert.equal(finished.json.checked, 2);
+    assert.equal(finished.json.total, 2);
+    assert.equal(await GiniChangedPreviewProgress.countDocuments({ jobId: accepted.json.jobId }), 2);
+    assert.equal(await GiniChangedPreviewJob.countDocuments({}), 1);
+    assertGetOnly();
   });
 });

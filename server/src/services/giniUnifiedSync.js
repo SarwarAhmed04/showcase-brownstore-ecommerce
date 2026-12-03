@@ -279,6 +279,32 @@ function emptyPreviewGroup() {
   return { total: 0, ready: 0, new: 0, changed: 0, unchanged: 0, blocked: 0, verified: 0 };
 }
 
+function addCounts(left, right) {
+  const sumGroup = (first, second) => {
+    const keys = new Set([...Object.keys(first || {}), ...Object.keys(second || {})]);
+    const out = {};
+    for (const key of keys) out[key] = (Number(first?.[key]) || 0) + (Number(second?.[key]) || 0);
+    return out;
+  };
+  return {
+    create: left.create + right.create,
+    update: left.update + right.update,
+    unchanged: left.unchanged + right.unchanged,
+    blocked: left.blocked + right.blocked,
+    ready: left.ready + right.ready,
+    previewNew: left.previewNew + right.previewNew,
+    verified: left.verified + right.verified,
+    previewTotal: left.previewTotal + right.previewTotal,
+    excluded: left.excluded + right.excluded,
+    groupCounts: {
+      regular: sumGroup(left.groupCounts.regular, right.groupCounts.regular),
+      variants: sumGroup(left.groupCounts.variants, right.groupCounts.variants),
+      vendors: sumGroup(left.groupCounts.vendors, right.groupCounts.vendors),
+      blocked: sumGroup(left.groupCounts.blocked, right.groupCounts.blocked),
+    },
+  };
+}
+
 function countsOf(items) {
   const groupCounts = {
     regular: emptyPreviewGroup(),
@@ -459,11 +485,12 @@ async function scanPreview(jobId, deps, generation) {
     context.colorContract = deps.colorContract || await colorContract(reading, deps);
     const products = context.products || [];
     await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, { $set: { total: products.length } });
-    const saved = new Set((await GiniUnifiedSyncItem.find({ jobId }).select("productId action").lean()).map((row) => row.productId));
+    const savedRows = await GiniUnifiedSyncItem.find({ jobId }).select("productId action group counted verified giniProductId").lean();
+    const saved = new Set(savedRows.map((row) => row.productId));
+    let totals = countsOf(savedRows);
     if (saved.size) {
-      const existing = await GiniUnifiedSyncItem.find({ jobId }).select("action group counted verified giniProductId").lean();
       await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, {
-        $set: { ...countsOf(existing), scanned: existing.length },
+        $set: { ...totals, scanned: saved.size },
       });
     }
     for (const doc of products) {
@@ -475,15 +502,16 @@ async function scanPreview(jobId, deps, generation) {
       const flow = selectSellableFlow(doc);
       const remote = await readRemote(reading, normalizeGiniItemCode(doc.itemCode), flow.flow === "variant");
       const plan = assessOne(doc, context, remote);
+      const item = itemFromPlan(jobId, plan);
       try {
-        await GiniUnifiedSyncItem.create(itemFromPlan(jobId, plan));
+        await GiniUnifiedSyncItem.create(item);
       } catch (err) {
         if (err?.code !== 11000) throw err;
       }
       saved.add(productId);
-      const counts = countsOf(await GiniUnifiedSyncItem.find({ jobId }).select("action group counted verified giniProductId").lean());
+      totals = addCounts(totals, countsOf([item]));
       await GiniUnifiedSyncJob.updateOne({ _id: jobId, status: "scanning" }, {
-        $set: { ...counts, scanned: saved.size, cursorProductId: productId },
+        $set: { ...totals, scanned: saved.size, cursorProductId: productId },
       });
       if (deps.afterProduct) await deps.afterProduct({ productId, scanned: saved.size });
     }
@@ -537,6 +565,14 @@ export async function getGiniUnifiedSyncStatus(deps, query = {}) {
   };
 }
 
+async function changedPreviewIsRunning() {
+  const active = await mongoose.connection.collection("ginichangedpreviewjobs").findOne({
+    partner: "gini",
+    status: { $in: ["running", "rate_limited"] },
+  });
+  return Boolean(active);
+}
+
 export async function previewGiniUnifiedSync(deps = {}) {
   const active = await GiniUnifiedSyncJob.findOne({ partner: "gini", mode: "preview", status: "scanning" }).sort({ createdAt: -1 });
   if (active) {
@@ -544,6 +580,12 @@ export async function previewGiniUnifiedSync(deps = {}) {
     const job = await GiniUnifiedSyncJob.findById(active._id);
     const items = await GiniUnifiedSyncItem.find({ jobId: active._id }).sort({ sku: 1 }).lean();
     return previewPayload(job, items, deps);
+  }
+  if (await changedPreviewIsRunning()) {
+    throw new GiniUnifiedSyncError("Changed Preview is still running. The catalog preview was not started.", {
+      status: 409,
+      code: "changed_preview_running",
+    });
   }
   const total = Array.isArray(deps.products) ? deps.products.length : await Product.countDocuments();
   const job = await GiniUnifiedSyncJob.create({

@@ -317,6 +317,10 @@ export const api = {
     const qs = new URLSearchParams({ status, page: String(page) });
     return request(`/api/admin/platforms/gini/variant-sync?${qs}`);
   },
+  giniTwoColorBatch: (skus = null) => {
+    if (skus == null) return request("/api/admin/platforms/gini/variant-sync/two-color-batch");
+    return request(`/api/admin/platforms/gini/variant-sync/two-color-batch?skus=${encodeURIComponent(skus.join(","))}`);
+  },
   giniVariantApproveSkus: (body) =>
     request("/api/admin/platforms/gini/variant-sync/approve-skus", {
       method: "POST",
@@ -438,6 +442,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
+  giniChangedPreviewStatus: () => request("/api/admin/platforms/gini/sync-all/changed-preview"),
   giniChangedSyncStart: (body) =>
     request("/api/admin/platforms/gini/sync-all/changed-sync/start", {
       method: "POST",

@@ -314,6 +314,9 @@ export default function GiniSyncAll({ t }) {
   async function refresh() {
     const data = await api.giniSyncAllStatus();
     setStatus(data);
+    api.giniChangedPreviewStatus().then((payload) => {
+      if (payload?.jobId || payload?.status) setChangedPreview(payload);
+    }).catch(() => {});
     const page = unifiedPageRef.current;
     const group = unifiedGroupRef.current;
     api.giniUnifiedSyncStatus({ page, group }).then((payload) => {
@@ -367,7 +370,9 @@ export default function GiniSyncAll({ t }) {
       }
       setMessage(data?.message || t.giniSyncUpdated);
     } catch (err) {
-      setError(err.code ? `${err.code}: ${err.message}` : err.message);
+      if (err.code === "unified_preview_running") setError(t.giniChangedPreviewUnifiedBusy);
+      else if (err.code === "changed_preview_running") setError(t.giniUnifiedChangedBusy);
+      else setError(err.code ? `${err.code}: ${err.message}` : err.message);
     } finally {
       setBusy("");
       refresh().catch(() => {});
@@ -970,10 +975,25 @@ export default function GiniSyncAll({ t }) {
       </div>
 
       {changedPreview ? (
-        <div className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5" data-gini-changed-preview="true">
+        <div
+          className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5"
+          data-gini-changed-preview="true"
+          data-gini-changed-preview-status={changedPreview.status || ""}
+          data-gini-changed-progress={`${changedPreview.checked ?? 0}/${changedPreview.total ?? changedPreview.checked ?? 0}`}
+        >
           <p className="text-xs font-semibold tracking-wide text-brown/45 uppercase">{t.giniChangedPreviewTitle}</p>
           <p className="mt-2 text-sm text-brown/70">{t.giniChangedPreviewLocalNote}</p>
           <p className="mt-2 text-sm text-brown/60">{t.giniChangedPreviewReadOnly}</p>
+          {changedPreview.status === "running" ? <p className="mt-2 text-sm text-brown">{t.giniChangedPreviewRunning}</p> : null}
+          {changedPreview.status === "rate_limited" ? <p className="mt-2 text-sm text-amber-900">{t.giniChangedPreviewRateLimited}</p> : null}
+          {changedPreview.status === "failed" ? <p className="mt-2 text-sm text-red-700">{changedPreview.lastError || t.giniChangedPreviewFailed}</p> : null}
+          {changedPreview.total ? (
+            <p className="mt-2 text-sm font-semibold tabular-nums text-brown" data-gini-changed-checked-progress="true">
+              {String(t.giniChangedPreviewProgress || "{checked} / {total}")
+                .replace("{checked}", count(changedPreview.checked))
+                .replace("{total}", count(changedPreview.total))}
+            </p>
+          ) : null}
           <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             <Stat
               label={t.giniChangedPreviewChecked}

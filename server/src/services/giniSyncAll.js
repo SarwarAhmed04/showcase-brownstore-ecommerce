@@ -2,6 +2,8 @@ import crypto from "crypto";
 import mongoose from "mongoose";
 import { Commission } from "../models/Commission.js";
 import { GiniChangedPreviewSnapshot } from "../models/GiniChangedPreviewSnapshot.js";
+import { GiniChangedPreviewJob, GiniChangedPreviewProgress } from "../models/GiniChangedPreviewJob.js";
+import { GiniUnifiedSyncJob } from "../models/GiniUnifiedSyncJob.js";
 import { GiniProductUpdateAudit } from "../models/GiniProductUpdateAudit.js";
 import { GiniProductUpdateLock } from "../models/GiniProductUpdateLock.js";
 import { GiniSyncJob } from "../models/GiniSyncJob.js";
@@ -98,6 +100,9 @@ let beforeSend = null;
 let batchSizes = [];
 let skuIndexScans = 0;
 let remoteLookupCount = 0;
+let changedRunnerId = "";
+let changedRunnerGeneration = 0;
+let changedStartQueue = Promise.resolve();
 let reconcileCache = { key: "", at: 0, warnings: [] };
 const RECONCILE_CACHE_MS = 30000;
 
@@ -181,6 +186,8 @@ export function setGiniBulkBeforePreviewSeal(fn) {
 
 export function resetGiniBulkForTests() {
   activeRunner = null;
+  changedRunnerGeneration += 1;
+  changedRunnerId = "";
   paceOverride = 0;
   batchOverride = null;
   afterProduct = null;
@@ -2340,18 +2347,141 @@ export async function rebuildGiniChangedPayload(productId) {
   };
 }
 
+const CHANGED_PREVIEW_ACTIVE = ["running", "rate_limited"];
+
+export function abandonGiniChangedPreviewForTests() {
+  changedRunnerGeneration += 1;
+  changedRunnerId = "";
+}
+
+function changedPreviewPublicRow(row) {
+  return {
+    classification: row.classification,
+    code: row.code,
+    sku: row.sku,
+    name: row.name,
+    reason: row.reason,
+    giniProductId: row.giniProductId,
+    liveGiniProductId: row.liveGiniProductId,
+    changes: row.changes,
+    updateChanges: row.updateChanges,
+    updateEligible: row.updateEligible,
+    updateBlocker: row.updateBlocker,
+    identityMatched: row.identityMatched,
+    fieldsCompared: row.fieldsCompared,
+    images: row.images,
+    imageSelectionRequired: row.imageSelectionRequired === true,
+    imageReplacementBlocked: row.imageReplacementBlocked === true,
+    imageReplacementBlocker: row.imageReplacementBlocker || "",
+    provesRemoteChange: false,
+  };
+}
+
+function changedPreviewLists(rows) {
+  const changedProducts = rows.filter((row) => row.classification === "CHANGED").sort((left, right) => left.sku.localeCompare(right.sku));
+  const reconciliationProducts = rows.filter((row) => row.classification === "RECONCILIATION_NEEDED").sort((left, right) => left.sku.localeCompare(right.sku));
+  const blockedProducts = rows.filter((row) => row.classification === "BLOCKED").sort((left, right) => left.sku.localeCompare(right.sku));
+  return { changedProducts, reconciliationProducts, blockedProducts };
+}
+
+function changedPreviewCounts(rows) {
+  const lists = changedPreviewLists(rows);
+  return {
+    checked: rows.length,
+    changed: lists.changedProducts.length,
+    unchanged: rows.filter((row) => row.classification === "UNCHANGED").length,
+    reconciliationNeeded: lists.reconciliationProducts.length,
+    blocked: lists.blockedProducts.length,
+    imageVerificationNeeded: lists.changedProducts.filter((row) => row.images?.verificationNeeded === true).length,
+    ...lists,
+  };
+}
+
+function presentChangedPreview(job, rows = [], { includeRows = false } = {}) {
+  const counts = includeRows ? changedPreviewCounts(rows) : null;
+  const finished = job.status === "preview";
+  return {
+    jobId: String(job._id),
+    status: job.status,
+    readOnly: true,
+    dryRun: true,
+    sentToGini: 0,
+    writesEnabled: false,
+    ...changedUpdateContract(),
+    previewId: finished ? job.previewId || "" : "",
+    previewSignature: finished ? job.previewSignature || "" : "",
+    expiresAt: finished ? job.expiresAt || null : null,
+    total: Number(job.total) || 0,
+    checked: counts ? counts.checked : Number(job.checked) || 0,
+    changed: counts ? counts.changed : Number(job.changed) || 0,
+    unchanged: counts ? counts.unchanged : Number(job.unchanged) || 0,
+    reconciliationNeeded: counts ? counts.reconciliationNeeded : Number(job.reconciliationNeeded) || 0,
+    blocked: counts ? counts.blocked : Number(job.blocked) || 0,
+    imageVerificationNeeded: counts ? counts.imageVerificationNeeded : Number(job.imageVerificationNeeded) || 0,
+    changedProducts: includeRows ? counts.changedProducts.map(changedPreviewPublicRow) : [],
+    reconciliationProducts: includeRows ? counts.reconciliationProducts.map(changedPreviewPublicRow) : [],
+    blockedProducts: includeRows ? counts.blockedProducts.map(changedPreviewPublicRow) : [],
+    provesRemoteChange: false,
+    errorCode: job.errorCode || "",
+    lastError: job.lastError || "",
+    retryAt: job.retryAt || null,
+    message: job.message || (job.status === "running"
+      ? "Changed Preview is checking confirmed products. Nothing is sent to GINI."
+      : job.status === "rate_limited"
+        ? "GINI rate limited this preview. It will continue automatically. Nothing is sent."
+        : job.status === "failed"
+          ? "Changed Preview stopped before it finished. Nothing was sent."
+          : "Changed Preview finished. No GINI products were sent or updated."),
+  };
+}
+
+async function storedChangedRows(jobId) {
+  const docs = await GiniChangedPreviewProgress.find({ jobId }).sort({ ordinal: 1 }).lean();
+  return docs.map((doc) => doc.row);
+}
+
+function launchChangedPreview(jobId) {
+  const id = String(jobId);
+  if (changedRunnerId) return false;
+  const generation = ++changedRunnerGeneration;
+  changedRunnerId = id;
+  const scheduled = setImmediate(() => {
+    void scanChangedPreview(id, generation).finally(() => {
+      if (changedRunnerId === id && changedRunnerGeneration === generation) changedRunnerId = "";
+    });
+  });
+  if (typeof scheduled === "object" && scheduled.unref) scheduled.unref();
+  return true;
+}
+
+async function unifiedPreviewIsScanning() {
+  const active = await GiniUnifiedSyncJob.findOne({ partner: "gini", mode: "preview", status: "scanning" }).select("_id").lean();
+  return Boolean(active);
+}
+
 /**
- * Read-only preview of confirmed GINI sends.
- * Rebuilds the current payload, compares it with the saved hash, and checks the live id and SKU with GET.
- * It does not write send history, BrownStore products, category mappings, or GINI.
- * It stores a preview snapshot so a later one-product update can prove the preview is still the one the operator saw.
+ * Accept a read-only Changed Preview and return before the GINI reads finish.
+ * A scanning Unified Preview is left running and this start is refused.
+ * A Changed Preview that is already running is returned instead of being replaced.
  */
-export async function runGiniChangedPreview() {
-  const sends = await GiniSyncSendState.find({ partner: "gini" })
-    .select("productId sku skuKey giniProductId payloadHash createPayloadHash")
-    .lean();
-  if (!sends.length) {
-    return emptyChangedPreview("No confirmed GINI products to check. Nothing was sent or updated.");
+export function startGiniChangedPreview() {
+  const run = changedStartQueue.then(acceptChangedPreview, acceptChangedPreview);
+  changedStartQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+async function acceptChangedPreview() {
+  if (await unifiedPreviewIsScanning()) {
+    throw new GiniBulkError("A catalog preview is still scanning. Changed Preview was not started.", {
+      status: 409,
+      code: "unified_preview_running",
+    });
+  }
+  const active = await GiniChangedPreviewJob.findOne({ partner: "gini", status: { $in: CHANGED_PREVIEW_ACTIVE } }).sort({ createdAt: -1 });
+  if (active) {
+    const retryDue = active.status === "rate_limited" && (!active.retryAt || active.retryAt.getTime() <= Date.now());
+    if (active.status === "running" || retryDue) launchChangedPreview(active._id);
+    return presentChangedPreview(active);
   }
   const connection = await getGiniConnectionPublic();
   if (connection.secretUnreadable) {
@@ -2360,122 +2490,148 @@ export async function runGiniChangedPreview() {
   if (connection.status !== "connected") {
     throw new GiniBulkError("Connect GINI API first.", { status: 409, code: "connection_required" });
   }
-  const live = await fetchGiniCategoryTree();
-  if (live.connectionRequired) {
-    throw new GiniBulkError("Connect GINI API first.", { status: 409, code: "connection_required" });
+  const job = await GiniChangedPreviewJob.create({
+    partner: "gini",
+    status: "running",
+    readOnly: true,
+    dryRun: true,
+    sentToGini: 0,
+    writesEnabled: false,
+    message: "Changed Preview is checking confirmed products. Nothing is sent to GINI.",
+  });
+  launchChangedPreview(job._id);
+  return presentChangedPreview(job);
+}
+
+export async function getGiniChangedPreviewStatus() {
+  const job = await GiniChangedPreviewJob.findOne({ partner: "gini" }).sort({ createdAt: -1 });
+  if (!job) return { job: null, readOnly: true, dryRun: true, sentToGini: 0, status: "" };
+  const retryDue = job.status === "rate_limited" && (!job.retryAt || job.retryAt.getTime() <= Date.now());
+  if (job.status === "running" || retryDue) launchChangedPreview(job._id);
+  const fresh = await GiniChangedPreviewJob.findById(job._id);
+  const rows = fresh.status === "preview" ? await storedChangedRows(fresh._id) : [];
+  return presentChangedPreview(fresh, rows, { includeRows: fresh.status === "preview" });
+}
+
+export async function changedPreviewIsActive() {
+  const active = await GiniChangedPreviewJob.findOne({ partner: "gini", status: { $in: CHANGED_PREVIEW_ACTIVE } }).select("_id").lean();
+  return Boolean(active);
+}
+
+/**
+ * Read-only preview of confirmed GINI sends.
+ * The HTTP route returns as soon as the job is accepted. This helper waits so existing callers
+ * still receive the finished preview. It does not write send history, BrownStore products, category mappings, or GINI.
+ */
+export async function runGiniChangedPreview() {
+  const started = await startGiniChangedPreview();
+  if (started.status === "preview" || started.status === "failed") return started.status === "failed"
+    ? await rejectChangedPreview(started)
+    : started;
+  const deadline = Date.now() + 120000;
+  let current = started;
+  while (current.status === "running" || current.status === "rate_limited") {
+    if (Date.now() > deadline) throw new GiniBulkError("Changed Preview is still running.", { status: 409, code: "still_running" });
+    await sleep(20);
+    current = await getGiniChangedPreviewStatus();
   }
-  const [rules, eligibility, skuOwners, snapshots, protectedVariantSkuKeys] = await Promise.all([
-    Commission.find({ partner: "gini", isActive: { $ne: false } }).lean(),
-    loadEligibilityContext("gini"),
-    buildSkuOwnerIndex(),
-    loadConfirmedFieldSnapshots(sends),
-    loadProtectedVariantSkuKeys(),
-  ]);
-  const productIds = sends.map((row) => String(row.productId || "")).filter((id) => mongoose.isValidObjectId(id));
-  const products = productIds.length ? await Product.find({ _id: { $in: productIds } }).lean() : [];
-  const productsById = new Map(products.map((doc) => [String(doc._id), doc]));
-  const shared = {
-    rules,
-    eligibility,
-    categories: live.categories,
-    skuOwners,
-    mappingCache: new Map(),
-    lookupCache: new Map(),
-    apiDown: "",
-  };
-  const rows = [];
-  for (const saved of sends) {
-    const savedSku = normalizeGiniItemCode(saved.sku);
-    const savedId = String(saved.giniProductId || "");
-    const savedHash = String(saved.payloadHash || "");
-    const doc = productsById.get(String(saved.productId || "")) || null;
-    const resolved = doc ? toResolvedProduct(holdCatalogStock(doc, eligibility.catalogBlocks)) : null;
-    let plan = null;
-    let inactive = false;
-    let inactiveReasons = [];
-    if (doc && resolved) {
-      const priced = partnerPricePreview(doc, rules);
-      const skuKey = giniSkuKey(doc.itemCode);
-      const owners = skuKey ? skuOwners.get(skuKey) || [] : [];
-      const collectionId = productScopeIds(doc).collection || "";
-      let mapping = shared.mappingCache.get(collectionId);
-      if (!mapping) {
-        mapping = mappingFromTree(taxonomyValuesForProduct(doc, eligibility), live.categories);
-        shared.mappingCache.set(collectionId, mapping);
-      }
-      plan = buildGiniPlanFromParts({
-        doc,
-        resolved,
-        priced,
-        duplicateProductIds: owners,
-        mapping,
-        existing: null,
-        protectedVariantSku: protectedVariantSkuKeys.has(giniSkuKey(doc.itemCode)),
-      });
-      const decision = evaluatePlatformEligibility(doc, eligibility);
-      const reasons = (decision.reasons || []).filter((reason) => reason.code !== "taxonomy_config_missing");
-      inactive = resolved.isActive === false || reasons.length > 0;
-      if (resolved.isActive === false) inactiveReasons.push("product_inactive");
-      inactiveReasons.push(...reasons.map((reason) => reason.code));
+  if (current.status === "failed") return rejectChangedPreview(current);
+  return current;
+}
+
+function rejectChangedPreview(current) {
+  throw new GiniBulkError(current.lastError || current.message || "Changed Preview failed.", {
+    status: 409,
+    code: current.errorCode || "changed_preview_failed",
+  });
+}
+
+async function inspectChangedSend(saved, shared, snapshots) {
+  const savedSku = normalizeGiniItemCode(saved.sku);
+  const savedId = String(saved.giniProductId || "");
+  const savedHash = String(saved.payloadHash || "");
+  const doc = shared.productsById.get(String(saved.productId || "")) || null;
+  const resolved = doc ? toResolvedProduct(holdCatalogStock(doc, shared.eligibility.catalogBlocks)) : null;
+  let plan = null;
+  let inactive = false;
+  let inactiveReasons = [];
+  if (doc && resolved) {
+    const priced = partnerPricePreview(doc, shared.rules);
+    const skuKey = giniSkuKey(doc.itemCode);
+    const owners = skuKey ? shared.skuOwners.get(skuKey) || [] : [];
+    const collectionId = productScopeIds(doc).collection || "";
+    let mapping = shared.mappingCache.get(collectionId);
+    if (!mapping) {
+      mapping = mappingFromTree(taxonomyValuesForProduct(doc, shared.eligibility), shared.categories);
+      shared.mappingCache.set(collectionId, mapping);
     }
-    const found = await lookupForChangedPreview(savedSku, shared);
-    const currentHash = plan ? giniPayloadHash(plan.payloadPreview) : "";
-    const outcome = classifyGiniChangedPreview({
-      savedSku,
-      savedGiniProductId: savedId,
-      savedHash,
-      currentSku: plan?.sku || "",
-      currentHash,
-      planBlockers: plan?.blockers || [],
-      inactive,
-      inactiveReasons,
-      productFound: Boolean(doc && resolved && plan),
-      found,
+    plan = buildGiniPlanFromParts({
+      doc,
+      resolved,
+      priced,
+      duplicateProductIds: owners,
+      mapping,
+      existing: null,
+      protectedVariantSku: shared.protectedVariantSkuKeys.has(giniSkuKey(doc.itemCode)),
     });
-    const snapshot = snapshots.get(confirmedFieldSnapshotKey(saved.skuKey || savedSku, savedId, savedHash)) || null;
-    const changes =
-      outcome.classification === "CHANGED"
-        ? giniChangedFieldDiffs(
-            snapshot
-              ? { price: snapshot.giniPrice, quantity: snapshot.quantity, imageCount: snapshot.imageCount }
-              : null,
-            {
-              price: plan?.giniPrice ?? null,
-              quantity: plan?.quantity ?? null,
-              imageCount: plan?.imageCount ?? null,
-            }
-          )
-        : [];
-    const explained =
-      outcome.classification === "CHANGED"
-        ? explainGiniPriceQuantityChange({
-            savedHash,
-            currentPayload: plan?.payloadPreview,
-            savedPrice: snapshot?.giniPrice,
-            savedQuantity: snapshot?.quantity,
-          })
-        : { ok: false, code: "", changes: [], currentHash: currentHash };
-    const identityMatched = outcome.classification === "CHANGED" || outcome.classification === "UNCHANGED";
-    const imageIsolation =
-      outcome.classification === "CHANGED" && plan?.payloadPreview
-        ? giniImageReplacementIsolation({
-            savedHash,
-            currentPayload: plan.payloadPreview,
-            savedPrice: snapshot?.giniPrice,
-            savedQuantity: snapshot?.quantity,
-            savedImageUrls: null,
-          })
-        : { block: false, code: "" };
-    const images = assessGiniImageChange({
-      savedImageCount: snapshot ? snapshot.imageCount : null,
-      currentImageUrls: plan?.payloadPreview?.images || [],
-      savedImageUrls: null,
-      savedContentFingerprints: null,
-      currentContentFingerprints: null,
-      hashExplainedByPriceQuantity: explained.confirmFullHash === true,
-      liveImageUrls: identityMatched && Array.isArray(found?.images) ? found.images : null,
-    });
-    rows.push({
+    const decision = evaluatePlatformEligibility(doc, shared.eligibility);
+    const reasons = (decision.reasons || []).filter((reason) => reason.code !== "taxonomy_config_missing");
+    inactive = resolved.isActive === false || reasons.length > 0;
+    if (resolved.isActive === false) inactiveReasons.push("product_inactive");
+    inactiveReasons.push(...reasons.map((reason) => reason.code));
+  }
+  const found = await lookupForChangedPreview(savedSku, shared);
+  if (found?.failure === "rate_limited") return { rateLimited: true, retryAfter: found.retryAfter };
+  const currentHash = plan ? giniPayloadHash(plan.payloadPreview) : "";
+  const outcome = classifyGiniChangedPreview({
+    savedSku,
+    savedGiniProductId: savedId,
+    savedHash,
+    currentSku: plan?.sku || "",
+    currentHash,
+    planBlockers: plan?.blockers || [],
+    inactive,
+    inactiveReasons,
+    productFound: Boolean(doc && resolved && plan),
+    found,
+  });
+  const snapshot = snapshots.get(confirmedFieldSnapshotKey(saved.skuKey || savedSku, savedId, savedHash)) || null;
+  const changes = outcome.classification === "CHANGED"
+    ? giniChangedFieldDiffs(
+        snapshot ? { price: snapshot.giniPrice, quantity: snapshot.quantity, imageCount: snapshot.imageCount } : null,
+        { price: plan?.giniPrice ?? null, quantity: plan?.quantity ?? null, imageCount: plan?.imageCount ?? null }
+      )
+    : [];
+  const explained = outcome.classification === "CHANGED"
+    ? explainGiniPriceQuantityChange({
+        savedHash,
+        currentPayload: plan?.payloadPreview,
+        savedPrice: snapshot?.giniPrice,
+        savedQuantity: snapshot?.quantity,
+      })
+    : { ok: false, code: "", changes: [], currentHash };
+  const identityMatched = outcome.classification === "CHANGED" || outcome.classification === "UNCHANGED";
+  const imageIsolation = outcome.classification === "CHANGED" && plan?.payloadPreview
+    ? giniImageReplacementIsolation({
+        savedHash,
+        currentPayload: plan.payloadPreview,
+        savedPrice: snapshot?.giniPrice,
+        savedQuantity: snapshot?.quantity,
+        savedImageUrls: null,
+      })
+    : { block: false, code: "" };
+  const images = assessGiniImageChange({
+    savedImageCount: snapshot ? snapshot.imageCount : null,
+    currentImageUrls: plan?.payloadPreview?.images || [],
+    savedImageUrls: null,
+    savedContentFingerprints: null,
+    currentContentFingerprints: null,
+    hashExplainedByPriceQuantity: explained.confirmFullHash === true,
+    liveImageUrls: identityMatched && Array.isArray(found?.images) ? found.images : null,
+  });
+  return {
+    rateLimited: false,
+    row: {
       classification: outcome.classification,
       code: outcome.code,
       sku: savedSku,
@@ -2500,17 +2656,30 @@ export async function runGiniChangedPreview() {
       imageReplacementBlocked: imageIsolation.block === true,
       imageReplacementBlocker: imageIsolation.block ? imageIsolation.code : "",
       provesRemoteChange: false,
+    },
+  };
+}
+
+async function finishChangedPreview(jobId, rows) {
+  if (!rows.length) {
+    await GiniChangedPreviewJob.updateOne({ _id: jobId, status: { $in: CHANGED_PREVIEW_ACTIVE } }, {
+      $set: {
+        status: "preview",
+        total: 0,
+        checked: 0,
+        changed: 0,
+        unchanged: 0,
+        reconciliationNeeded: 0,
+        blocked: 0,
+        imageVerificationNeeded: 0,
+        lastError: "",
+        errorCode: "",
+        message: "No confirmed GINI products to check. Nothing was sent or updated.",
+      },
     });
+    return;
   }
-  const changedProducts = rows
-    .filter((row) => row.classification === "CHANGED")
-    .sort((left, right) => left.sku.localeCompare(right.sku));
-  const reconciliationProducts = rows
-    .filter((row) => row.classification === "RECONCILIATION_NEEDED")
-    .sort((left, right) => left.sku.localeCompare(right.sku));
-  const blockedProducts = rows
-    .filter((row) => row.classification === "BLOCKED")
-    .sort((left, right) => left.sku.localeCompare(right.sku));
+  const counts = changedPreviewCounts(rows);
   const previewSignature = giniChangedPreviewSignature(rows);
   const expiresAt = new Date(Date.now() + GINI_CHANGED_PREVIEW_TTL_MS);
   const savedPreview = await GiniChangedPreviewSnapshot.create({
@@ -2537,48 +2706,137 @@ export async function runGiniChangedPreview() {
       imageSelectionRequired: row.imageSelectionRequired === true,
     })),
   });
-  const present = (row) => ({
-    classification: row.classification,
-    code: row.code,
-    sku: row.sku,
-    name: row.name,
-    reason: row.reason,
-    giniProductId: row.giniProductId,
-    liveGiniProductId: row.liveGiniProductId,
-    changes: row.changes,
-    updateChanges: row.updateChanges,
-    updateEligible: row.updateEligible,
-    updateBlocker: row.updateBlocker,
-    identityMatched: row.identityMatched,
-    fieldsCompared: row.fieldsCompared,
-    images: row.images,
-    imageSelectionRequired: row.imageSelectionRequired === true,
-    imageReplacementBlocked: row.imageReplacementBlocked === true,
-    imageReplacementBlocker: row.imageReplacementBlocker || "",
-    provesRemoteChange: false,
+  await GiniChangedPreviewJob.updateOne({ _id: jobId, status: { $in: CHANGED_PREVIEW_ACTIVE } }, {
+    $set: {
+      status: "preview",
+      checked: counts.checked,
+      changed: counts.changed,
+      unchanged: counts.unchanged,
+      reconciliationNeeded: counts.reconciliationNeeded,
+      blocked: counts.blocked,
+      imageVerificationNeeded: counts.imageVerificationNeeded,
+      previewId: String(savedPreview._id),
+      previewSignature,
+      expiresAt,
+      lastError: "",
+      errorCode: "",
+      message: "Changed Preview finished. No GINI products were sent or updated.",
+    },
   });
-  return {
-    readOnly: true,
-    dryRun: true,
-    sentToGini: 0,
-    writesEnabled: giniBulkWritesEnabled(),
-    ...changedUpdateContract(),
-    previewId: String(savedPreview._id),
-    previewSignature,
-    expiresAt,
-    checked: rows.length,
-    changed: changedProducts.length,
-    unchanged: rows.filter((row) => row.classification === "UNCHANGED").length,
-    reconciliationNeeded: reconciliationProducts.length,
-    blocked: blockedProducts.length,
-    imageVerificationNeeded: changedProducts.filter((row) => row.images?.verificationNeeded === true).length,
-    changedProducts: changedProducts.map(present),
-    reconciliationProducts: reconciliationProducts.map(present),
-    blockedProducts: blockedProducts.map(present),
-    provesRemoteChange: false,
-    message: "Changed Preview finished. No GINI products were sent or updated.",
-  };
 }
+
+async function scanChangedPreview(jobId, generation) {
+  const current = () => changedRunnerGeneration === generation;
+  try {
+    if (!current()) return;
+    const job = await GiniChangedPreviewJob.findById(jobId);
+    if (!job || !CHANGED_PREVIEW_ACTIVE.includes(job.status)) return;
+    if (job.status === "rate_limited" && job.retryAt && job.retryAt.getTime() > Date.now()) return;
+    await GiniChangedPreviewJob.updateOne({ _id: jobId, status: { $in: CHANGED_PREVIEW_ACTIVE } }, {
+      $set: { status: "running", errorCode: "", lastError: "" },
+    });
+    const sends = await GiniSyncSendState.find({ partner: "gini" })
+      .select("productId sku skuKey giniProductId payloadHash createPayloadHash")
+      .lean();
+    if (!current()) return;
+    if (!sends.length) {
+      await finishChangedPreview(jobId, []);
+      return;
+    }
+    const live = await fetchGiniCategoryTree();
+    if (live.connectionRequired) {
+      await GiniChangedPreviewJob.updateOne({ _id: jobId, status: "running" }, {
+        $set: { status: "failed", errorCode: "connection_required", lastError: "Connect GINI API first.", message: "Changed Preview stopped before it finished. Nothing was sent." },
+      });
+      return;
+    }
+    const [rules, eligibility, skuOwners, snapshots, protectedVariantSkuKeys] = await Promise.all([
+      Commission.find({ partner: "gini", isActive: { $ne: false } }).lean(),
+      loadEligibilityContext("gini"),
+      buildSkuOwnerIndex(),
+      loadConfirmedFieldSnapshots(sends),
+      loadProtectedVariantSkuKeys(),
+    ]);
+    const productIds = sends.map((row) => String(row.productId || "")).filter((id) => mongoose.isValidObjectId(id));
+    const products = productIds.length ? await Product.find({ _id: { $in: productIds } }).lean() : [];
+    const shared = {
+      rules,
+      eligibility,
+      categories: live.categories,
+      skuOwners,
+      productsById: new Map(products.map((doc) => [String(doc._id), doc])),
+      mappingCache: new Map(),
+      lookupCache: new Map(),
+      apiDown: "",
+      protectedVariantSkuKeys,
+    };
+    await GiniChangedPreviewJob.updateOne({ _id: jobId, status: "running" }, { $set: { total: sends.length } });
+    let ordinal = await GiniChangedPreviewProgress.countDocuments({ jobId });
+    while (ordinal < sends.length) {
+      if (!current()) return;
+      const state = await GiniChangedPreviewJob.findById(jobId).select("status").lean();
+      if (!state || state.status !== "running") return;
+      const inspected = await inspectChangedSend(sends[ordinal], shared, snapshots);
+      if (!current()) return;
+      if (inspected.rateLimited) {
+        const seconds = Number(inspected.retryAfter);
+        const delay = Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds * 1000, 30000) : 1000;
+        await GiniChangedPreviewJob.updateOne({ _id: jobId, status: "running" }, {
+          $set: {
+            status: "rate_limited",
+            errorCode: "rate_limited",
+            lastError: "GINI rate limited this preview. It will continue automatically.",
+            retryAt: new Date(Date.now() + (delay || 50)),
+            message: "GINI rate limited this preview. It will continue automatically. Nothing is sent.",
+          },
+        });
+        return;
+      }
+      let inserted = true;
+      try {
+        await GiniChangedPreviewProgress.create({
+          jobId,
+          ordinal,
+          sku: inspected.row.sku,
+          classification: inspected.row.classification,
+          row: inspected.row,
+        });
+      } catch (err) {
+        if (err?.code !== 11000) throw err;
+        inserted = false;
+      }
+      ordinal += 1;
+      if (inserted) {
+        const one = changedPreviewCounts([inspected.row]);
+        await GiniChangedPreviewJob.updateOne({ _id: jobId, status: "running" }, {
+          $inc: {
+            checked: 1,
+            changed: one.changed,
+            unchanged: one.unchanged,
+            reconciliationNeeded: one.reconciliationNeeded,
+            blocked: one.blocked,
+            imageVerificationNeeded: one.imageVerificationNeeded,
+          },
+        });
+      }
+    }
+    if (!current()) return;
+    await finishChangedPreview(jobId, await storedChangedRows(jobId));
+  } catch (err) {
+    if (!current()) return;
+    const errorCode = String(err?.code || "changed_preview_failed").replace(/[^a-z0-9_]/gi, "").slice(0, 80) || "changed_preview_failed";
+    const lastError = String(err?.message || "Changed Preview failed.").replace(/\s+/g, " ").slice(0, 300);
+    await GiniChangedPreviewJob.updateOne({ _id: jobId, status: { $in: CHANGED_PREVIEW_ACTIVE } }, {
+      $set: {
+        status: "failed",
+        errorCode,
+        lastError,
+        message: "Changed Preview stopped before it finished. Nothing was sent.",
+      },
+    });
+  }
+}
+
 
 export async function getLatestGiniSyncJob() {
   await ensureGiniSyncRunner();

@@ -714,6 +714,12 @@ export const translations = {
     giniChangedPreviewImageChecks: "پشتڕاستکردنەوەی وێنە پێویستە",
     giniStartChangedSync: "دەستپێکردنی هاوکاتکردنی گۆڕاوەکان",
     giniRunChangedPreview: "پێشبینینی گۆڕاوەکان",
+    giniChangedPreviewRunning: "پێشبینینی گۆڕاوەکان بەرهەمە پشتڕاستکراوەکان دەپشکنێت. هیچ شتێک بۆ جینی نانێردرێت.",
+    giniChangedPreviewRateLimited: "جینی سنووری داواکاری گەیشت. پێشبینینەکە خۆی بەردەوام دەبێت. هیچ شتێک نانێردرێت.",
+    giniChangedPreviewFailed: "پێشبینینی گۆڕاوەکان پێش تەواوبوون وەستا. هیچ شتێک نەنێردرا.",
+    giniChangedPreviewProgress: "{checked} / {total}",
+    giniChangedPreviewUnifiedBusy: "پێشبینینی کاتالۆگ هێشتا دەپشکنێت. پێشبینینی گۆڕاوەکان دەستپێنەکرا.",
+    giniUnifiedChangedBusy: "پێشبینینی گۆڕاوەکان هێشتا بەردەوامە. پێشبینینی کاتالۆگ دەستپێنەکرا.",
     giniChangedSyncContractRequired:
       "دەستپێکردن ناچالاک دەمێنێت تا پێشبینین ئامادە بێت، یەک بەرهەمی شایستە هەڵبژێردرێت، ناسنامە و SKUی جینی بگونجێن، و دەروازەی نووسینی نوێکردنەوە لەسەر سێرڤەر چالاک بێت.",
     giniChangedSyncWritesOff:
@@ -2316,6 +2322,12 @@ export const translations = {
     giniChangedPreviewImageChecks: "Image verification needed",
     giniStartChangedSync: "Start Changed Sync",
     giniRunChangedPreview: "Changed Preview",
+    giniChangedPreviewRunning: "Changed Preview is checking confirmed products. Nothing is sent to GINI.",
+    giniChangedPreviewRateLimited: "GINI rate limited this preview. It will continue automatically. Nothing is sent.",
+    giniChangedPreviewFailed: "Changed Preview stopped before it finished. Nothing was sent.",
+    giniChangedPreviewProgress: "{checked} / {total}",
+    giniChangedPreviewUnifiedBusy: "A catalog preview is still scanning. Changed Preview was not started.",
+    giniUnifiedChangedBusy: "Changed Preview is still running. The catalog preview was not started.",
     giniChangedSyncContractRequired:
       "Start Changed Sync stays off until Changed Preview is current, one eligible product is selected, the live GINI id and SKU match, and the server update write gates are on.",
     giniChangedSyncWritesOff:
@@ -3918,6 +3930,12 @@ export const translations = {
     giniChangedPreviewImageChecks: "التحقق من الصور مطلوب",
     giniStartChangedSync: "بدء مزامنة التغييرات",
     giniRunChangedPreview: "معاينة التغييرات",
+    giniChangedPreviewRunning: "معاينة التغييرات تفحص المنتجات المؤكدة. لا يُرسل شيء إلى جيني.",
+    giniChangedPreviewRateLimited: "جيني حدّ الطلبات. ستكمل المعاينة تلقائيًا. لا يُرسل شيء.",
+    giniChangedPreviewFailed: "توقفت معاينة التغييرات قبل أن تنتهي. لم يُرسل شيء.",
+    giniChangedPreviewProgress: "{checked} / {total}",
+    giniChangedPreviewUnifiedBusy: "معاينة الكتالوج ما زالت تفحص. لم تبدأ معاينة التغييرات.",
+    giniUnifiedChangedBusy: "معاينة التغييرات ما زالت تعمل. لم تبدأ معاينة الكتالوج.",
     giniChangedSyncContractRequired:
       "يبقى البدء متوقفًا حتى تكتمل المعاينة، ويُختار منتج مؤهل واحد، ويتطابق معرف جيني ورمز SKU الحيّان، وتكون بوابات كتابة التحديث على الخادم مفعّلة.",
     giniChangedSyncWritesOff:
