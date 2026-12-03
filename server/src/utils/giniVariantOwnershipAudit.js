@@ -57,6 +57,11 @@ function candidateView(product, plan, role) {
       sku: String(row?.proposedSku || ""),
       stock: Number.isFinite(Number(row?.stock)) ? Number(row.stock) : null,
     })),
+    prices: combinations.map((row) => ({
+      color: String(row?.color || ""),
+      sku: String(row?.proposedSku || ""),
+      price: Number.isInteger(Number(row?.price)) ? Number(row.price) : null,
+    })),
     totalStock: combinations.reduce((sum, row) => sum + (Number.isFinite(Number(row?.stock)) ? Number(row.stock) : 0), 0),
     role,
     blockers: [...blockers],

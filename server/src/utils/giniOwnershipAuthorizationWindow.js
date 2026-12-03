@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLOSED_LOCK_LINES, FIRST_LIVE_AUDIT_FILE } from "./giniOwnershipFirstSaveProcedure.js";
+import { FOUR_PRODUCT_OWNERSHIP_SKUS } from "./giniOwnershipFourProductPilot.js";
+import { giniSkuKey } from "./giniSyncOnePlan.js";
 import {
   OWNERSHIP_SAVE_EXCLUDED,
   OWNERSHIP_SAVE_INDEXES_READY,
@@ -17,6 +19,8 @@ const SUPERVISOR_SCRIPT = fileURLToPath(new URL("../scripts/giniOwnershipWindowS
 
 const closedState = () => ({
   phase: "closed",
+  scope: "",
+  authorizedParentSku: "",
   expires: 0,
   sha: "",
   committedBytes: null,
@@ -34,9 +38,12 @@ let state = closedState();
 export function ownershipWindowSnapshot(now = Date.now()) {
   return {
     phase: state.phase,
+    scope: state.scope,
+    authorizedParentSku: state.authorizedParentSku,
     open: state.phase === "armed" && now <= state.expires,
     expiresAt: state.expires ? new Date(state.expires).toISOString() : "",
     consumed: state.consumed === true,
+    authorizes38104: state.scope === "pilot" && state.phase === "armed" && now <= state.expires,
   };
 }
 
@@ -45,7 +52,26 @@ export function ownershipWindowAllowsSave(now = Date.now()) {
 }
 
 export function ownershipWindowPermitsInsert(now = Date.now()) {
+  return state.scope === "pilot" && (state.phase === "armed" || state.phase === "inFlight") && now <= state.expires;
+}
+
+export function pilotWindowPermitsInsert(now = Date.now()) {
+  return ownershipWindowPermitsInsert(now);
+}
+
+export function fourProductWindowIsOpen(now = Date.now()) {
+  if (state.scope !== "four-product") return false;
+  if (state.phase === "closing") return true;
   return (state.phase === "armed" || state.phase === "inFlight") && now <= state.expires;
+}
+
+export function fourProductWindowAuthorizes(parentSku, now = Date.now()) {
+  if (!fourProductWindowIsOpen(now) || state.phase === "closing") return false;
+  const authorized = giniSkuKey(state.authorizedParentSku);
+  const requested = giniSkuKey(parentSku);
+  if (!authorized || authorized !== requested) return false;
+  if (authorized === giniSkuKey(OWNERSHIP_SAVE_PILOT.parentSku)) return false;
+  return FOUR_PRODUCT_OWNERSHIP_SKUS.some((sku) => giniSkuKey(sku) === authorized);
 }
 
 export function ownershipWindowBlockCode() {
@@ -160,6 +186,8 @@ export function armOwnershipWindow({
   state = {
     ...closedState(),
     phase: "armed",
+    scope: "pilot",
+    authorizedParentSku: "",
     expires: now + ttlMs,
     sha,
     committedBytes: committed.bytes,
@@ -194,6 +222,52 @@ export function armOwnershipWindow({
     armed: true,
     code: "window_armed",
     execute: false,
+    expiresAt: new Date(state.expires).toISOString(),
+    ttlMs,
+  };
+}
+
+export function armFourProductOwnershipWindow({
+  parentSku = "",
+  repoRoot,
+  sha,
+  env = {},
+  now = Date.now(),
+  ttlMs = OWNERSHIP_WINDOW_MS,
+  readCommit = readCommittedSourceLock,
+} = {}) {
+  if (state.consumed === true || state.phase === "armed" || state.phase === "inFlight" || state.phase === "closing") {
+    return { armed: false, code: "run_already_used", execute: false, authorizes38104: false };
+  }
+  const authorized = giniSkuKey(parentSku);
+  const members = FOUR_PRODUCT_OWNERSHIP_SKUS.map((sku) => giniSkuKey(sku));
+  if (!authorized || authorized === giniSkuKey(OWNERSHIP_SAVE_PILOT.parentSku) || !members.includes(authorized)) {
+    return { armed: false, code: "pilot_not_authorized", execute: false, authorizes38104: false };
+  }
+  const committed = readCommit(repoRoot, sha);
+  if (!committed.ok) return { armed: false, code: committed.code, execute: false, authorizes38104: false };
+  state = {
+    ...closedState(),
+    phase: "armed",
+    scope: "four-product",
+    authorizedParentSku: authorized,
+    expires: now + ttlMs,
+    sha,
+    committedBytes: committed.bytes,
+    repoRoot,
+    env,
+    signalFile: "",
+  };
+  state.timer = setTimeout(() => {
+    closeOwnershipWindow("timeout");
+  }, Math.max(0, ttlMs));
+  return {
+    armed: true,
+    code: "window_armed",
+    execute: false,
+    scope: "four-product",
+    authorizedParentSku: authorized,
+    authorizes38104: false,
     expiresAt: new Date(state.expires).toISOString(),
     ttlMs,
   };

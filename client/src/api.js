@@ -324,13 +324,14 @@ export const api = {
     }),
   giniVariantPilot: () => request("/api/admin/platforms/gini/variant-sync/pilot"),
   giniVariantChangedPreview: () => request("/api/admin/platforms/gini/variant-sync/changed-preview"),
-  giniVariantOwnershipGroups: ({ query = "", page = 1, pageSize = 10 } = {}) => {
+  giniVariantOwnershipGroups: ({ query = "", page = 1, pageSize = 10, signal } = {}) => {
     const qs = new URLSearchParams({ query, page: String(page), pageSize: String(pageSize) });
-    return request(`/api/admin/platforms/gini/variant-sync/ownership?${qs}`);
+    return request(`/api/admin/platforms/gini/variant-sync/ownership?${qs}`, { signal });
   },
-  giniVariantOwnershipPreview: (body) =>
+  giniVariantOwnershipPreview: (body, { signal } = {}) =>
     request("/api/admin/platforms/gini/variant-sync/ownership/preview", {
       method: "POST",
+      signal,
       body: JSON.stringify({
         parentSku: body?.parentSku,
         productId: body?.productId,

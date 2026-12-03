@@ -1,7 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../../api";
 import { imgUrl } from "../../../lib/img";
 import { OWNERSHIP_IMAGE_FALLBACK, ownershipImageSrc } from "./ownershipImage";
+import {
+  cancelTrackedRequest,
+  createOwnershipRequestTrack,
+  formatOwnershipPrices,
+  ownershipRequestWasCancelled,
+  ownershipSaveDisabledText,
+  ownershipSavePayload,
+  startTrackedRequest,
+  trackedRequestIsCurrent,
+} from "./ownershipSelection";
 
 const PREVIEW_TEXT = {
   approval_required: "Choose one product, then review that exact choice.",
@@ -80,25 +90,22 @@ export default function GiniOwnershipSelectionPanel() {
   const [appliedQuery, setAppliedQuery] = useState("");
   const [page, setPage] = useState(1);
   const [data, setData] = useState(null);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [listError, setListError] = useState("");
+  const [reviewErrors, setReviewErrors] = useState({});
+  const [listBusy, setListBusy] = useState(false);
+  const [reviewBusyKey, setReviewBusyKey] = useState("");
   const [choices, setChoices] = useState({});
   const [reviews, setReviews] = useState({});
+  const listTrack = useRef(createOwnershipRequestTrack());
+  const reviewTrack = useRef(createOwnershipRequestTrack());
 
   async function saveOwnership(groupKey, review) {
-    if (review?.saveAvailable !== true || !review.authorizationSnapshot?.id || !review.selected) return;
-    setBusy(true);
-    setError("");
+    const payload = ownershipSavePayload(review);
+    if (review?.saveAvailable !== true || !payload) return;
+    setReviewBusyKey(groupKey);
+    setReviewErrors((current) => ({ ...current, [groupKey]: "" }));
     try {
-      const saved = await api.giniVariantOwnershipSave({
-        parentSku: review.parentSku,
-        productId: review.selected.productId,
-        vendorId: review.selected.vendorId,
-        sourceItemId: review.selected.sourceItemId,
-        snapshotId: review.authorizationSnapshot.id,
-        confirm: true,
-        confirmOwnershipSave: true,
-      });
+      const saved = await api.giniVariantOwnershipSave(payload);
       setReviews((current) => ({
         ...current,
         [groupKey]: { ...review, saveAvailable: false, saveResult: saved, sentToGini: saved?.sentToGini ?? 0 },
@@ -110,30 +117,62 @@ export default function GiniOwnershipSelectionPanel() {
         windowClosed: err.windowClosed,
         databaseRechecked: err.databaseRechecked,
       });
-      setError(saveResult);
       setReviews((current) => ({
         ...current,
         [groupKey]: { ...review, saveAvailable: false, saveResult, sentToGini: 0 },
       }));
     } finally {
-      setBusy(false);
+      setReviewBusyKey((current) => (current === groupKey ? "" : current));
     }
   }
 
   async function load(nextPage = page, nextQuery = appliedQuery) {
-    setBusy(true);
-    setError("");
+    const { requestId, signal } = startTrackedRequest(listTrack.current, "list");
+    setListBusy(true);
+    setListError("");
     try {
-      setData(await api.giniVariantOwnershipGroups({ query: nextQuery, page: nextPage, pageSize: 10 }));
+      const next = await api.giniVariantOwnershipGroups({ query: nextQuery, page: nextPage, pageSize: 10, signal });
+      if (!trackedRequestIsCurrent(listTrack.current, "list", requestId)) return;
+      setData(next);
+      setPage(nextPage);
+      setAppliedQuery(nextQuery);
     } catch (err) {
-      setError(err.message || "Failed to load ownership groups");
+      if (ownershipRequestWasCancelled(err) || !trackedRequestIsCurrent(listTrack.current, "list", requestId)) return;
+      setListError(err.message || "Failed to load ownership groups");
     } finally {
-      setBusy(false);
+      if (trackedRequestIsCurrent(listTrack.current, "list", requestId)) setListBusy(false);
+    }
+  }
+
+  async function reviewSelection(group) {
+    const key = group.parentSkuKey;
+    const productId = choices[key];
+    if (!productId) return;
+    const { requestId, signal } = startTrackedRequest(reviewTrack.current, key);
+    setReviewBusyKey(key);
+    setReviewErrors((current) => ({ ...current, [key]: "" }));
+    try {
+      const preview = await api.giniVariantOwnershipPreview({
+        parentSku: group.parentSku,
+        productId,
+        confirm: true,
+      }, { signal });
+      if (!trackedRequestIsCurrent(reviewTrack.current, key, requestId)) return;
+      setReviews((current) => ({ ...current, [key]: preview }));
+    } catch (err) {
+      if (ownershipRequestWasCancelled(err) || !trackedRequestIsCurrent(reviewTrack.current, key, requestId)) return;
+      setReviewErrors((current) => ({ ...current, [key]: err.message || "Review failed" }));
+    } finally {
+      if (trackedRequestIsCurrent(reviewTrack.current, key, requestId)) {
+        setReviewBusyKey((current) => (current === key ? "" : current));
+      }
     }
   }
 
   useEffect(() => {
     load(1, "");
+    const track = listTrack.current;
+    return () => cancelTrackedRequest(track, "list");
   }, []);
 
   const groups = data?.groups || [];
@@ -171,16 +210,12 @@ export default function GiniOwnershipSelectionPanel() {
           placeholder="Search SKU, product name, or vendor"
           className="min-w-[16rem] flex-1 rounded-full border border-brown/15 bg-white px-4 py-2 text-sm text-brown"
         />
-        <button type="submit" disabled={busy} className="rounded-full bg-brown px-4 py-2 text-sm font-semibold text-cream disabled:bg-brown/30">
+        <button type="submit" disabled={listBusy} className="rounded-full bg-brown px-4 py-2 text-sm font-semibold text-cream disabled:bg-brown/30">
           Search
         </button>
       </form>
-      {error ? (
-        <div className="mt-3 text-sm text-red-700">
-          {typeof error === "string" ? <p>{error}</p> : <SaveResponseDetails response={error} />}
-        </div>
-      ) : null}
-      {busy && !data ? <p className="mt-3 text-sm text-brown/60">Loading ownership groups…</p> : null}
+      {listError ? <p className="mt-3 text-sm text-red-700">{listError}</p> : null}
+      {listBusy && !data ? <p className="mt-3 text-sm text-brown/60">Loading ownership groups…</p> : null}
       <div className="mt-4 space-y-4">
         {groups.map((group) => {
           const review = reviews[group.parentSkuKey];
@@ -218,10 +253,12 @@ export default function GiniOwnershipSelectionPanel() {
                           type="radio"
                           name={`owner-${group.parentSkuKey}`}
                           checked={chosen}
-                          disabled={locked || busy}
+                          disabled={locked || reviewBusyKey === group.parentSkuKey}
                           onChange={() => {
+                            cancelTrackedRequest(reviewTrack.current, group.parentSkuKey);
                             setChoices((current) => ({ ...current, [group.parentSkuKey]: candidate.productId }));
                             setReviews((current) => ({ ...current, [group.parentSkuKey]: null }));
+                            setReviewErrors((current) => ({ ...current, [group.parentSkuKey]: "" }));
                           }}
                         />
                       </div>
@@ -234,6 +271,7 @@ export default function GiniOwnershipSelectionPanel() {
                       <p className="mt-2 text-xs text-brown/70">BrownStore product {candidate.productId}</p>
                       <p className="text-xs text-brown/70">Source item {candidate.sourceItemId || "—"}</p>
                       <p className="mt-2 text-sm text-brown/80">Colors: {(candidate.colors || []).join(", ") || "—"}</p>
+                      <p className="text-sm text-brown/80">Price: {formatOwnershipPrices(candidate.prices)}</p>
                       <ul className="mt-1 space-y-1 text-sm text-brown/80">
                         {(candidate.stock || []).map((row) => (
                           <li key={`${candidate.productId}-${row.sku}-${row.color}`}>
@@ -251,29 +289,17 @@ export default function GiniOwnershipSelectionPanel() {
                 })}
               </div>
               {group.selectionOpen ? (
-                <button
-                  type="button"
-                  disabled={busy || !choices[group.parentSkuKey]}
-                  className="mt-3 rounded-full bg-brown px-4 py-2 text-sm font-semibold text-cream disabled:bg-brown/30"
-                  onClick={async () => {
-                    setBusy(true);
-                    setError("");
-                    try {
-                      const preview = await api.giniVariantOwnershipPreview({
-                        parentSku: group.parentSku,
-                        productId: choices[group.parentSkuKey],
-                        confirm: true,
-                      });
-                      setReviews((current) => ({ ...current, [group.parentSkuKey]: preview }));
-                    } catch (err) {
-                      setError(err.message || "Review failed");
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  Review selection
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={reviewBusyKey === group.parentSkuKey || !choices[group.parentSkuKey]}
+                    className="mt-3 rounded-full bg-brown px-4 py-2 text-sm font-semibold text-cream disabled:bg-brown/30"
+                    onClick={() => reviewSelection(group)}
+                  >
+                    Review selection
+                  </button>
+                  {reviewErrors[group.parentSkuKey] ? <p className="mt-3 text-sm text-red-700">{reviewErrors[group.parentSkuKey]}</p> : null}
+                </>
               ) : (
                 <p className="mt-3 text-sm text-brown/70">This group does not accept a new owner from this screen.</p>
               )}
@@ -318,17 +344,13 @@ export default function GiniOwnershipSelectionPanel() {
                       <p className="mt-1">This would record a BrownStore owner only. It does not send the product to GINI, approve variant SKUs, merge stock, or delete the other vendor.</p>
                       <button
                         type="button"
-                        disabled={busy || review.saveAvailable !== true}
+                        disabled={reviewBusyKey === group.parentSkuKey || review.saveAvailable !== true}
                         className="mt-3 rounded-full bg-brown px-4 py-2 text-sm font-semibold text-cream disabled:bg-brown/30"
                         onClick={() => saveOwnership(group.parentSkuKey, review)}
                       >
                         Save ownership
                       </button>
-                      {review.saveAvailable !== true ? (
-                        <p className="mt-2">Save ownership is off until the IT Lobby SKU 38104 gates, a fresh production snapshot, and your confirmation are all valid.</p>
-                      ) : (
-                        <p className="mt-2">Save ownership is available for this IT Lobby product until the authorization window closes.</p>
-                      )}
+                      <p className="mt-2">{ownershipSaveDisabledText(review)}</p>
                       <SaveResponseDetails response={review.saveResult} />
                     </div>
                   ) : null}
@@ -346,7 +368,7 @@ export default function GiniOwnershipSelectionPanel() {
         <div className="flex gap-2">
           <button
             type="button"
-            disabled={busy || (data?.page || 1) <= 1}
+            disabled={listBusy || (data?.page || 1) <= 1}
             className="rounded-full bg-white px-3 py-1.5 font-semibold text-brown ring-1 ring-brown/10 disabled:text-brown/30"
             onClick={() => {
               const next = Math.max(1, (data?.page || page) - 1);
@@ -358,7 +380,7 @@ export default function GiniOwnershipSelectionPanel() {
           </button>
           <button
             type="button"
-            disabled={busy || (data?.page || 1) >= pages}
+            disabled={listBusy || (data?.page || 1) >= pages}
             className="rounded-full bg-white px-3 py-1.5 font-semibold text-brown ring-1 ring-brown/10 disabled:text-brown/30"
             onClick={() => {
               const next = Math.min(pages, (data?.page || page) + 1);

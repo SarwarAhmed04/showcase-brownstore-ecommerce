@@ -15,10 +15,33 @@ import { giniCatalogText, giniSkuKey, normalizeGiniItemCode } from "../utils/gin
 import { explicitRemoteAttributeId } from "../utils/giniVariantTestContract.js";
 
 const CACHE_MS = 15000;
+const VARIANT_PRODUCT_SELECT = "ibsherId itemCode name description price variants category subCategory collectionName brand createdBy isActive";
 let cache = { at: 0, value: null };
+let fullCatalogInflight = null;
 
 export function clearVariantCatalogCache() {
   cache = { at: 0, value: null };
+}
+
+export function parentSkuItemCodes(parentSku) {
+  const raw = String(parentSku ?? "").trim();
+  const normalized = normalizeGiniItemCode(raw);
+  const key = giniSkuKey(raw);
+  return [...new Set([raw, normalized, key].filter(Boolean))];
+}
+
+export function scopeVariantCatalog(catalog, parentSku) {
+  const key = giniSkuKey(parentSku);
+  if (!catalog || !key) return catalog;
+  return {
+    ...catalog,
+    products: (catalog.products || []).filter((row) => giniSkuKey(row.parentSku) === key),
+    scopedParentSku: key,
+  };
+}
+
+function freshCatalog() {
+  return cache.value && Date.now() - cache.at < CACHE_MS ? cache.value : null;
 }
 
 function emptySummary() {
@@ -55,17 +78,7 @@ function addCounters(summary, row) {
   if (row.remoteParent?.giniProductId) summary.existingRemoteParent += 1;
 }
 
-export async function loadVariantCatalog({ force = false } = {}) {
-  if (!force && cache.value && Date.now() - cache.at < CACHE_MS) return cache.value;
-  const [rules, eligibility, identities, owners, contracts, operations, remoteParents] = await Promise.all([
-    Commission.find({ partner: "gini", isActive: { $ne: false } }).lean(),
-    loadEligibilityContext("gini"),
-    GiniVariantIdentity.find({}).lean(),
-    GiniVariantParentOwner.find({}).lean(),
-    GiniVariantAttributeContract.find({}).lean(),
-    GiniVariantOperation.find({}).lean(),
-    GiniVariantParentOwner.find({ status: "verified_remote" }).lean(),
-  ]);
+function classifyVariantDocuments(docs, { rules, eligibility, identities, owners, contracts, operations, remoteParents }) {
   const colorContract = contracts.find((row) => row.key === "color") || null;
   const sizeContract = contracts.find((row) => row.key === "size") || null;
   const identityByProduct = new Map();
@@ -78,11 +91,7 @@ export async function loadVariantCatalog({ force = false } = {}) {
   const remoteBySku = new Map(remoteParents.map((row) => [row.skuKey, row]));
   const skuOwners = new Map();
   const multi = [];
-  const cursor = Product.find({ "variants.1": { $exists: true } })
-    .select("ibsherId itemCode name description price variants category subCategory collectionName brand createdBy isActive")
-    .lean()
-    .cursor();
-  for await (const doc of cursor) {
+  for (const doc of docs) {
     const key = giniSkuKey(doc.itemCode);
     if (!key) continue;
     if (!skuOwners.has(key)) skuOwners.set(key, []);
@@ -136,9 +145,65 @@ export async function loadVariantCatalog({ force = false } = {}) {
   }
   const summary = emptySummary();
   for (const row of rows) addCounters(summary, row);
-  const value = { summary, products: rows, conflicts, writesEnabled: giniVariantSyncWritesEnabled(), canSend: false };
+  return { summary, products: rows, conflicts, writesEnabled: giniVariantSyncWritesEnabled(), canSend: false };
+}
+
+async function variantCatalogContext() {
+  const [rules, eligibility, contracts] = await Promise.all([
+    Commission.find({ partner: "gini", isActive: { $ne: false } }).lean(),
+    loadEligibilityContext("gini"),
+    GiniVariantAttributeContract.find({}).lean(),
+  ]);
+  return { rules, eligibility, contracts };
+}
+
+async function loadFullVariantCatalog() {
+  const [{ rules, eligibility, contracts }, identities, owners, operations, remoteParents] = await Promise.all([
+    variantCatalogContext(),
+    GiniVariantIdentity.find({}).lean(),
+    GiniVariantParentOwner.find({}).lean(),
+    GiniVariantOperation.find({}).lean(),
+    GiniVariantParentOwner.find({ status: "verified_remote" }).lean(),
+  ]);
+  const docs = [];
+  const cursor = Product.find({ "variants.1": { $exists: true } }).select(VARIANT_PRODUCT_SELECT).lean().cursor();
+  for await (const doc of cursor) docs.push(doc);
+  const value = classifyVariantDocuments(docs, { rules, eligibility, identities, owners, contracts, operations, remoteParents });
   cache = { at: Date.now(), value };
   return value;
+}
+
+async function loadParentSkuVariantCatalog(parentSku) {
+  const key = giniSkuKey(parentSku);
+  const codes = parentSkuItemCodes(parentSku);
+  const [{ rules, eligibility, contracts }, docs] = await Promise.all([
+    variantCatalogContext(),
+    Product.find({ "variants.1": { $exists: true }, itemCode: { $in: codes } })
+      .collation({ locale: "en", strength: 2 })
+      .select(VARIANT_PRODUCT_SELECT)
+      .lean(),
+  ]);
+  const ids = docs.map((doc) => String(doc._id));
+  const [identities, owners, operations, remoteParents] = await Promise.all([
+    ids.length ? GiniVariantIdentity.find({ productId: { $in: ids } }).lean() : [],
+    GiniVariantParentOwner.find({ $or: [{ skuKey: key }, { parentSku: { $in: codes } }] }).lean(),
+    ids.length ? GiniVariantOperation.find({ productId: { $in: ids } }).lean() : [],
+    GiniVariantParentOwner.find({ skuKey: key, status: "verified_remote" }).lean(),
+  ]);
+  return classifyVariantDocuments(docs, { rules, eligibility, identities, owners, contracts, operations, remoteParents });
+}
+
+export async function loadVariantCatalog({ force = false, parentSku = "" } = {}) {
+  const key = giniSkuKey(parentSku);
+  const fresh = !force ? freshCatalog() : null;
+  if (fresh) return key ? scopeVariantCatalog(fresh, key) : fresh;
+  if (key) return loadParentSkuVariantCatalog(parentSku);
+  if (!force && fullCatalogInflight) return fullCatalogInflight;
+  const run = loadFullVariantCatalog().finally(() => {
+    if (fullCatalogInflight === run) fullCatalogInflight = null;
+  });
+  if (!force) fullCatalogInflight = run;
+  return run;
 }
 
 export async function variantCatalogPage({ status = "", page = 1, pageSize = 20 } = {}) {
