@@ -10,6 +10,12 @@
  *
  *   node src/scripts/giniUnifiedPreviewGroupRepair.js --job-id <24-hex-id>
  *
+ * Confirmed READY rows can be repaired without deciding duplicate-SKU ownership.
+ * This mode is also a dry run until --execute is added. The full repair remains
+ * the default and still refuses unresolved BLOCKED duplicates.
+ *
+ *   node src/scripts/giniUnifiedPreviewGroupRepair.js --job-id <24-hex-id> --scope confirmed-ready
+ *
  * A later execute also needs the production confirmation flags and a backup
  * path outside this repository. Do not add --execute until the dry run prints
  * ok true, wouldChange 25700, and every safety check pass.
@@ -43,7 +49,7 @@ function scriptIsMain() {
 async function main() {
   const parsed = parseRepairArgs(process.argv.slice(2));
   if (parsed.help) {
-    console.log("Dry run by default. Pass --execute only after every safety check passes. This command does not call GINI.");
+    console.log("Dry run by default. Pass --execute only after every safety check passes. --scope confirmed-ready repairs only confirmed READY rows. This command does not call GINI.");
     return;
   }
   if (parsed.error) {
@@ -80,6 +86,7 @@ async function main() {
         target,
         serverRoot: SERVER_ROOT,
         productionIdentity: true,
+        scope: parsed.scope,
       });
     console.log(JSON.stringify(result, null, 2));
     if (!result.ok) process.exitCode = 2;

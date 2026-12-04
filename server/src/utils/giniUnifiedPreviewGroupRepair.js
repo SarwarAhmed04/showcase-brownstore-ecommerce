@@ -184,12 +184,14 @@ export function planGroupRepair(items, owners = []) {
   let excludedGroupFills = 0;
   let unexpectedChanges = 0;
   let preservedBlockedMissing = 0;
+  const ambiguousProductIds = new Set();
   for (const item of items || []) {
     const skuKey = skuKeyOf(item);
     const resolution = resolveCounted(item, skuKey ? rowsBySku.get(skuKey) || [] : []);
     if (resolution.status === "ambiguous") {
       countedAmbiguous += 1;
       lanes.undecided += 1;
+      ambiguousProductIds.add(String(item?.productId || ""));
       continue;
     }
     if (resolution.status === "legacy") countedMissing += 1;
@@ -251,6 +253,7 @@ export function planGroupRepair(items, owners = []) {
     preservedBlockedMissing,
     wouldChange: changes.length,
     changes,
+    ambiguousProductIds,
   };
 }
 
@@ -367,6 +370,62 @@ export function evaluateRepairPlan(job, plan, { production = true, expected = nu
   return { ok: checks.every((entry) => entry.pass), checks };
 }
 
+/**
+ * Separate gate for --scope confirmed-ready. It does not change evaluateRepairPlan.
+ * Missing groups on unresolved BLOCKED rows stay in the blocked lane through the recount.
+ */
+export function evaluateConfirmedReadyScope(job, plan, recounted, { execute = false, scanningJobs = 0, initialShape = true } = {}) {
+  const checks = [];
+  const changes = plan?.changes || [];
+  const ids = changes.map((change) => change.productId);
+  const readyChange = (change) => READY.has(change.action)
+    && change.previousGroup === null
+    && (change.nextGroup === "regular" || change.nextGroup === "variants")
+    && change.action !== "BLOCKED"
+    && Array.isArray(change.updateKeys)
+    && change.updateKeys.length === 1
+    && change.updateKeys[0] === "group";
+  const split = plan?.confirmedGroupChanges?.regular === COMPLETED_PREVIEW.confirmedGroupChanges.regular
+    && plan?.confirmedGroupChanges?.variants === COMPLETED_PREVIEW.confirmedGroupChanges.variants
+    && plan?.confirmedGroupChanges?.vendors === 0;
+  const exactTargets = plan?.wouldChange === COMPLETED_PREVIEW.confirmedMissingGroup && split && changes.every(readyChange);
+  const alreadyRepaired = plan?.wouldChange === 0;
+  const partialResume = !initialShape && plan?.wouldChange > 0 && plan?.wouldChange < COMPLETED_PREVIEW.confirmedMissingGroup && changes.every(readyChange);
+  const lanes = {
+    regular: recounted?.groupCounts?.regular?.total,
+    variants: recounted?.groupCounts?.variants?.total,
+    vendors: recounted?.groupCounts?.vendors?.total,
+    blocked: recounted?.groupCounts?.blocked?.total,
+    excluded: recounted?.excluded,
+  };
+  check(checks, "status_preview", job?.status === "preview", job?.status || "");
+  check(checks, "mode_preview", job?.mode === "preview", job?.mode || "");
+  check(checks, "partner_gini", job?.partner === "gini");
+  check(checks, "writes_disabled", job?.writesEnabled !== true && job?.productionWritesEnabled !== true);
+  check(checks, "scanned", Number(job?.scanned) === COMPLETED_PREVIEW.scanned && plan?.items === COMPLETED_PREVIEW.scanned);
+  check(checks, "total", Number(job?.total) === COMPLETED_PREVIEW.total);
+  check(checks, "preview_total", Number(job?.previewTotal) === COMPLETED_PREVIEW.previewTotal);
+  check(checks, "excluded", Number(job?.excluded) === COMPLETED_PREVIEW.excluded);
+  check(checks, "create_zero", Number(job?.create) === 0);
+  check(checks, "update_total", Number(job?.update) === COMPLETED_PREVIEW.update);
+  check(checks, "unchanged_total", Number(job?.unchanged) === COMPLETED_PREVIEW.unchanged);
+  check(checks, "blocked_action_total", Number(job?.blocked) === COMPLETED_PREVIEW.blocked);
+  check(checks, "no_scanning_job", !execute || scanningJobs === 0, String(scanningJobs));
+  check(checks, "confirmed_ready_exact", exactTargets || alreadyRepaired || partialResume, String(plan?.wouldChange ?? ""));
+  check(checks, "targets_missing_group", changes.every((change) => change.previousGroup === null));
+  check(checks, "targets_regular_or_variants", changes.every((change) => change.nextGroup === "regular" || change.nextGroup === "variants"));
+  check(checks, "blocked_actions_not_written", changes.every((change) => change.action !== "BLOCKED"));
+  check(checks, "duplicate_target_product_ids", new Set(ids).size === ids.length, String(ids.length - new Set(ids).size));
+  check(checks, "ambiguous_not_in_writes", changes.every((change) => !plan?.ambiguousProductIds?.has(change.productId)));
+  check(checks, "group_only_updates", changes.every((change) => change.updateKeys?.length === 1 && change.updateKeys[0] === "group"));
+  check(checks, "action_totals_unchanged", recounted?.create === Number(job?.create) && recounted?.update === Number(job?.update) && recounted?.unchanged === Number(job?.unchanged) && recounted?.blocked === Number(job?.blocked));
+  check(checks, "canonical_total", recounted?.previewTotal === COMPLETED_PREVIEW.previewTotal, String(recounted?.previewTotal ?? ""));
+  check(checks, "excluded_total", recounted?.excluded === COMPLETED_PREVIEW.excluded, String(recounted?.excluded ?? ""));
+  check(checks, "blocked_action_recount", recounted?.blocked === COMPLETED_PREVIEW.blocked, String(recounted?.blocked ?? ""));
+  check(checks, "group_totals", sameLanes(lanes, COMPLETED_PREVIEW.lanes));
+  return { ok: checks.every((entry) => entry.pass), checks };
+}
+
 export function backupPathAllowed(file, serverRoot) {
   if (typeof file !== "string" || !path.isAbsolute(file) || !file.toLowerCase().endsWith(".json")) return false;
   if (file.toLowerCase().includes(".env")) return false;
@@ -385,6 +444,7 @@ export function parseRepairArgs(argv) {
     allowLoopback: false,
     jobId: "",
     backup: "",
+    scope: "",
     help: false,
     error: "",
   };
@@ -398,6 +458,10 @@ export function parseRepairArgs(argv) {
     else if (arg === "--help" || arg === "-h") parsed.help = true;
     else if (arg === "--job-id") parsed.jobId = String(args[++index] || "");
     else if (arg === "--backup") parsed.backup = String(args[++index] || "");
+    else if (arg === "--scope") {
+      parsed.scope = String(args[++index] || "");
+      if (parsed.scope !== "confirmed-ready") parsed.error = parsed.error || "unknown_scope";
+    }
     else parsed.error = "unknown_argument";
   }
   if (parsed.help) return parsed;
@@ -559,12 +623,13 @@ function addResumeChecks(decision, job, plan, saved, rows, { production, expecte
   if (!fingerprintOk || saved.changes?.length !== expectedCount || !remainingKnown || drifted !== 0) decision.ok = false;
 }
 
-function backupDocument(job, plan, token) {
+function backupDocument(job, plan, token, scope = "") {
   return {
     kind: "gini-unified-preview-group-repair",
     version: 1,
     jobId: String(job._id),
     lockToken: token,
+    ...(scope ? { scope } : {}),
     createdAt: new Date().toISOString(),
     fingerprint: fingerprintOf(job),
     previousGroupCounts: job.groupCounts || {},
@@ -627,6 +692,8 @@ export async function repairUnifiedPreviewGroups(db, options = {}) {
   const owners = await readOwners(db, names);
   const rows = await readItems(items, job._id);
   const plan = planGroupRepair(rows, owners);
+  const scope = options.scope === "confirmed-ready" ? "confirmed-ready" : "";
+  if (options.scope && !scope) return refusal("unknown_scope");
   const existingLock = job.groupRepairLock?.token || "";
   let savedBackup = null;
   if (existingLock) {
@@ -637,16 +704,28 @@ export async function repairUnifiedPreviewGroups(db, options = {}) {
       return refusal("backup_mismatch");
     }
     savedBackup.file = backupFile;
+    if (Boolean(scope) !== (savedBackup.scope === "confirmed-ready")) return refusal("backup_mismatch");
+    if (scope) {
+      const backupChanges = savedBackup.changes || [];
+      const regular = backupChanges.filter((change) => change.nextGroup === "regular").length;
+      const variants = backupChanges.filter((change) => change.nextGroup === "variants").length;
+      const readyOnly = backupChanges.every((change) => READY.has(change.action) && (change.nextGroup === "regular" || change.nextGroup === "variants"));
+      if (backupChanges.length !== COMPLETED_PREVIEW.confirmedMissingGroup || regular !== COMPLETED_PREVIEW.confirmedGroupChanges.regular || variants !== COMPLETED_PREVIEW.confirmedGroupChanges.variants || !readyOnly) {
+        return refusal("backup_mismatch");
+      }
+    }
   }
-  const decision = evaluateRepairPlan(job, plan, {
-    production,
-    expected: options.expected,
-    execute,
-    scanningJobs,
-    initialShape: !existingLock,
-  });
-  if (savedBackup) addResumeChecks(decision, job, plan, savedBackup, rows, { production, expected: options.expected });
   const recounted = groupCountsFor(rows, plan.changes);
+  const decision = scope
+    ? evaluateConfirmedReadyScope(job, plan, recounted, { execute, scanningJobs, initialShape: !existingLock })
+    : evaluateRepairPlan(job, plan, {
+      production,
+      expected: options.expected,
+      execute,
+      scanningJobs,
+      initialShape: !existingLock,
+    });
+  if (savedBackup) addResumeChecks(decision, job, plan, savedBackup, rows, { production, expected: options.expected });
   const actionCountersHold = recounted.create === Number(job.create)
     && recounted.update === Number(job.update)
     && recounted.unchanged === Number(job.unchanged)
@@ -656,11 +735,12 @@ export async function repairUnifiedPreviewGroups(db, options = {}) {
   check(decision.checks, "action_counters_hold", actionCountersHold);
   if (!actionCountersHold) decision.ok = false;
   const summary = publicPlan(plan, recounted);
+  const resultScope = scope || "full";
   if (!decision.ok) {
-    return { ok: false, reason: "safety_checks_failed", execute, writesIssued: 0, databaseWrites: false, scanningJobs, checks: decision.checks, plan: summary };
+    return { ok: false, reason: "safety_checks_failed", scope: resultScope, execute, writesIssued: 0, databaseWrites: false, scanningJobs, checks: decision.checks, plan: summary };
   }
   if (!execute) {
-    return { ok: true, reason: "dry_run", execute: false, writesIssued: 0, databaseWrites: false, scanningJobs, checks: decision.checks, plan: summary };
+    return { ok: true, reason: "dry_run", scope: resultScope, execute: false, writesIssued: 0, databaseWrites: false, scanningJobs, checks: decision.checks, plan: summary };
   }
   if (!backupPathAllowed(options.backup, options.serverRoot)) {
     return refusal("backup_path_rejected", { checks: decision.checks, plan: summary });
@@ -670,7 +750,7 @@ export async function repairUnifiedPreviewGroups(db, options = {}) {
   if (resume && savedBackup.file !== options.backup) fs.renameSync(savedBackup.file, options.backup);
   const sameBadges = JSON.stringify(job.groupCounts || {}) === JSON.stringify(recounted.groupCounts);
   if (!resume && plan.wouldChange === 0 && sameBadges) {
-    return { ok: true, reason: "already_repaired", execute: true, writesIssued: 0, databaseWrites: false, scanningJobs, checks: decision.checks, plan: summary };
+    return { ok: true, reason: "already_repaired", scope: resultScope, execute: true, writesIssued: 0, databaseWrites: false, scanningJobs, checks: decision.checks, plan: summary };
   }
   if (!resume && fs.existsSync(options.backup)) {
     return refusal("backup_exists", { checks: decision.checks, plan: summary });
@@ -678,7 +758,7 @@ export async function repairUnifiedPreviewGroups(db, options = {}) {
   let lockWrites = 0;
   if (!resume) {
     token = randomUUID();
-    if (plan.wouldChange > 0) writeJson(`${options.backup}.${token}.tmp`, backupDocument(job, plan, token));
+    if (plan.wouldChange > 0) writeJson(`${options.backup}.${token}.tmp`, backupDocument(job, plan, token, scope));
     const locked = await jobs.findOneAndUpdate(
       { ...jobFilter(job), groupRepairLock: { $exists: false } },
       { $set: { groupRepairLock: { token, startedAt: new Date().toISOString() } } },
@@ -749,6 +829,7 @@ export async function repairUnifiedPreviewGroups(db, options = {}) {
   return {
     ok: true,
     reason: resume ? "resumed" : "repaired",
+    scope: resultScope,
     execute: true,
     writesIssued: lockWrites + applied.itemGroupsWritten + 1,
     databaseWrites: true,

@@ -12,6 +12,7 @@ import { getGiniUnifiedSyncStatus } from "./services/giniUnifiedSync.js";
 import {
   COMPLETED_PREVIEW,
   backupPathAllowed,
+  evaluateConfirmedReadyScope,
   evaluateRepairPlan,
   groupOnlyUpdate,
   parseRepairArgs,
@@ -270,6 +271,55 @@ test("legacy missing counted is resolved from saved rows and ambiguous rows fail
   assert.equal(decision.checks.filter((entry) => entry.id !== "counted_present" && entry.id !== "undecided_zero" && entry.id !== "lanes" && entry.id !== "actions_match_job").every((entry) => entry.pass), true);
 });
 
+function withAmbiguousBlockedDuplicates(rows) {
+  return rows.map((entry) => {
+    const match = /^b-(\d+)$/.exec(entry.productId);
+    const index = match ? Number(match[1]) : -1;
+    if (index < 0 || index >= 2851 || Object.prototype.hasOwnProperty.call(entry, "group")) return entry;
+    const cluster = index < 2848 ? Math.floor(index / 2) : 1424;
+    return {
+      ...entry,
+      sku: `LEGACY-DUP-${cluster}`,
+      skuKey: `legacy-dup-${cluster}`,
+      reasons: ["duplicate_brownstore_sku"],
+    };
+  });
+}
+
+test("confirmed-ready scope repairs only the 25700 ready rows and leaves ambiguous duplicates unchanged", () => {
+  const rows = withAmbiguousBlockedDuplicates(auditedRows());
+  assert.equal(rows.length, 49588);
+  const plan = planGroupRepair(rows, [{ skuKey: "dup-0", productId: "someone-else", status: "approved" }]);
+  const job = productionJob(new ObjectId());
+  const full = evaluateRepairPlan(job, plan, { production: true, execute: false, scanningJobs: 0 });
+  assert.equal(full.ok, false);
+  for (const id of ["undecided_zero", "counted_present", "lanes", "actions_match_job"]) {
+    assert.equal(full.checks.find((entry) => entry.id === id).pass, false, id);
+  }
+  assert.equal(plan.wouldChange, 25700);
+  assert.equal(plan.countedAmbiguous, 2851);
+  assert.equal(plan.preservedBlockedMissing, 17060);
+  assert.equal(plan.confirmedGroupChanges.regular, 25697);
+  assert.equal(plan.confirmedGroupChanges.variants, 3);
+  assert.equal(plan.confirmedGroupChanges.vendors, 0);
+  assert.equal(plan.changes.every((change) => change.action !== "BLOCKED" && change.previousGroup === null), true);
+  assert.equal(plan.changes.some((change) => plan.ambiguousProductIds.has(change.productId)), false);
+  const recounted = groupCountsFor(rows, plan.changes);
+  const scoped = evaluateConfirmedReadyScope(job, plan, recounted, { execute: false, scanningJobs: 0, initialShape: true });
+  assert.equal(scoped.ok, true, JSON.stringify(scoped.checks.filter((entry) => !entry.pass)));
+  assert.equal(recounted.previewTotal, 49534);
+  assert.equal(recounted.excluded, 54);
+  assert.equal(recounted.blocked, 23833);
+  assert.equal(recounted.create, 0);
+  assert.equal(recounted.update, 3602);
+  assert.equal(recounted.unchanged, 22099);
+  assert.equal(recounted.groupCounts.regular.total, 25698);
+  assert.equal(recounted.groupCounts.variants.total, 3);
+  assert.equal(recounted.groupCounts.vendors.total, 0);
+  assert.equal(recounted.groupCounts.blocked.total, 23833);
+  assert.equal(recounted.groupCounts.blocked.blocked, 23833);
+});
+
 test("the command defaults to a dry run and does not name a GINI call", () => {
   const jobId = new ObjectId().toHexString();
   const parsed = parseRepairArgs(["--job-id", jobId]);
@@ -279,6 +329,10 @@ test("the command defaults to a dry run and does not name a GINI call", () => {
   assert.equal(parseRepairArgs(["--job-id", jobId, "--execute"]).error, "confirmation_required");
   assert.equal(parseRepairArgs(["--job-id", jobId, "--execute", "--confirm-production"]).error, "backup_required");
   assert.equal(parseRepairArgs(["--job-id", jobId, "--force"]).error, "unknown_argument");
+  assert.equal(parseRepairArgs(["--job-id", jobId, "--scope", "confirmed-ready"]).execute, false);
+  assert.equal(parseRepairArgs(["--job-id", jobId, "--scope", "confirmed-ready"]).scope, "confirmed-ready");
+  assert.equal(parseRepairArgs(["--job-id", jobId, "--scope", "confirmed-ready", "--execute"]).error, "confirmation_required");
+  assert.equal(parseRepairArgs(["--job-id", jobId, "--scope", "other"]).error, "unknown_scope");
   assert.equal(backupPathAllowed(path.join(SERVER_ROOT, "group-repair.json"), SERVER_ROOT), false);
   const source = [
     fs.readFileSync(new URL("./utils/giniUnifiedPreviewGroupRepair.js", import.meta.url), "utf8"),
@@ -531,6 +585,123 @@ test("dry run, concurrency, interruption, rollback, and status refresh stay on s
     assert.equal(variantPage.job.rows[0].giniProductId, "g-v1");
     assert.deepEqual(await products.findOne({ _id: product._id }), product);
     assert.equal((await owners.findOne({ _id: owner._id })).approvalNote, "do not copy");
+  } finally {
+    for (const file of backups) {
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+      if (fs.existsSync(`${file}.tmp`)) fs.unlinkSync(`${file}.tmp`);
+    }
+    if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
+    await memory.stop();
+  }
+});
+
+test("confirmed-ready scope writes only ready groups on the legacy production shape", { timeout: 180000 }, async () => {
+  const memory = await MongoMemoryServer.create();
+  const backups = [];
+  try {
+    await mongoose.connect(memory.getUri(), { dbName: "brownstore" });
+    const db = mongoose.connection.db;
+    const jobId = new ObjectId();
+    const rows = withAmbiguousBlockedDuplicates(auditedRows());
+    const jobs = db.collection("giniunifiedsyncjobs");
+    const items = db.collection("giniunifiedsyncitems");
+    await jobs.insertOne(productionJob(jobId));
+    for (let index = 0; index < rows.length; index += 5000) {
+      await items.insertMany(rows.slice(index, index + 5000).map((entry) => ({ ...entry, jobId })), { ordered: false });
+    }
+    const backup = path.join(os.tmpdir(), `gini-group-repair-scope-${randomUUID()}.json`);
+    backups.push(backup);
+    const base = {
+      jobId: String(jobId),
+      productionIdentity: true,
+      serverRoot: SERVER_ROOT,
+      confirmProduction: true,
+      allowLoopback: true,
+      target: { loopback: true, database: "brownstore" },
+      backup,
+    };
+    const fullDry = await repairUnifiedPreviewGroups(db, { ...base, execute: false });
+    assert.equal(fullDry.ok, false);
+    assert.equal(fullDry.reason, "safety_checks_failed");
+    assert.equal(fullDry.scope, "full");
+    assert.equal(fullDry.writesIssued, 0);
+    const fullExecute = await repairUnifiedPreviewGroups(db, { ...base, execute: true });
+    assert.equal(fullExecute.ok, false);
+    assert.equal(fullExecute.reason, "safety_checks_failed");
+    assert.equal(fullExecute.writesIssued, 0);
+    assert.equal((await jobs.findOne({ _id: jobId })).groupRepairLock, undefined);
+    const scopedDry = await repairUnifiedPreviewGroups(db, { ...base, execute: false, scope: "confirmed-ready" });
+    assert.equal(scopedDry.ok, true, JSON.stringify((scopedDry.checks || []).filter((entry) => !entry.pass)));
+    assert.equal(scopedDry.reason, "dry_run");
+    assert.equal(scopedDry.scope, "confirmed-ready");
+    assert.equal(scopedDry.writesIssued, 0);
+    assert.equal(scopedDry.databaseWrites, false);
+    assert.equal(scopedDry.plan.wouldChange, 25700);
+    assert.equal(scopedDry.plan.confirmedGroupChanges.regular, 25697);
+    assert.equal(scopedDry.plan.confirmedGroupChanges.variants, 3);
+    assert.equal(scopedDry.plan.countedAmbiguous, 2851);
+    assert.equal(scopedDry.plan.uiLanesAfterRepair.canonical, 49534);
+    assert.equal(scopedDry.plan.uiLanesAfterRepair.excluded, 54);
+    assert.equal(scopedDry.plan.uiLanesAfterRepair.blockedAction, 23833);
+    assert.equal(scopedDry.plan.uiLanesAfterRepair.regular, 25698);
+    assert.equal(scopedDry.plan.uiLanesAfterRepair.variants, 3);
+    assert.equal(scopedDry.plan.uiLanesAfterRepair.blocked, 23833);
+    assert.equal((await items.findOne({ jobId, productId: "u-0" })).group, undefined);
+    assert.equal(Object.prototype.hasOwnProperty.call(await items.findOne({ jobId, productId: "b-0" }), "counted"), false);
+    assert.equal((await items.findOne({ jobId, productId: "b-0" })).group, undefined);
+    const interrupted = await repairUnifiedPreviewGroups(db, { ...base, execute: true, scope: "confirmed-ready", maxChanges: 2 });
+    assert.equal(interrupted.ok, false);
+    assert.equal(interrupted.reason, "interrupted");
+    assert.equal(interrupted.itemGroupsWritten, 2);
+    assert.equal((await items.findOne({ jobId, productId: "b-0" })).group, undefined);
+    assert.ok((await jobs.findOne({ _id: jobId })).groupRepairLock?.token);
+    const resumed = await repairUnifiedPreviewGroups(db, { ...base, execute: true, scope: "confirmed-ready" });
+    assert.equal(resumed.ok, true, JSON.stringify(resumed));
+    assert.equal(resumed.reason, "resumed");
+    assert.equal(resumed.itemGroupsWritten, 25698);
+    const finished = await jobs.findOne({ _id: jobId });
+    assert.equal(finished.groupRepairLock, undefined);
+    assert.equal(finished.blocked, 23833);
+    assert.equal(finished.create, 0);
+    assert.equal(finished.update, 3602);
+    assert.equal(finished.unchanged, 22099);
+    assert.equal(finished.previewTotal, 49534);
+    assert.equal(finished.excluded, 54);
+    assert.equal(finished.groupCounts.regular.total, 25698);
+    assert.equal(finished.groupCounts.variants.total, 3);
+    assert.equal(finished.groupCounts.vendors.total, 0);
+    assert.equal(finished.groupCounts.blocked.total, 23833);
+    assert.equal(finished.groupCounts.blocked.blocked, 23833);
+    const ready = await items.findOne({ jobId, productId: "u-0" });
+    const ambiguous = await items.findOne({ jobId, productId: "b-0" });
+    const storedBlocked = await items.findOne({ jobId, productId: "b-19911" });
+    const excluded = await items.findOne({ jobId, productId: "e-0" });
+    const variant = await items.findOne({ jobId, productId: "v-0" });
+    assert.equal(ready.group, "regular");
+    assert.equal(Object.prototype.hasOwnProperty.call(ready, "counted"), false);
+    assert.equal(ready.skuKey, "sku-u-0");
+    assert.equal(variant.group, "variants");
+    assert.equal(ambiguous.group, undefined);
+    assert.equal(Object.prototype.hasOwnProperty.call(ambiguous, "counted"), false);
+    assert.equal(ambiguous.action, "BLOCKED");
+    assert.equal(ambiguous.skuKey, "legacy-dup-0");
+    assert.equal(storedBlocked.group, "blocked");
+    assert.equal(storedBlocked.counted, true);
+    assert.equal(excluded.group, "excluded");
+    assert.equal(excluded.counted, false);
+    assert.equal(await items.countDocuments({ jobId, group: "regular" }), 25698);
+    assert.equal(await items.countDocuments({ jobId, group: "variants" }), 3);
+    assert.equal(await items.countDocuments({ jobId, action: "BLOCKED", group: "blocked" }), 3922);
+    const repeat = await repairUnifiedPreviewGroups(db, { ...base, execute: true, scope: "confirmed-ready" });
+    assert.equal(repeat.ok, true, JSON.stringify(repeat));
+    assert.equal(repeat.reason, "already_repaired");
+    assert.equal(repeat.writesIssued, 0);
+    const rolled = await rollbackUnifiedPreviewGroups(db, { ...base, execute: true, scope: "confirmed-ready" });
+    assert.equal(rolled.ok, true, JSON.stringify(rolled));
+    assert.equal((await items.findOne({ jobId, productId: "u-0" })).group, undefined);
+    assert.equal((await items.findOne({ jobId, productId: "b-0" })).group, undefined);
+    assert.equal((await items.findOne({ jobId, productId: "e-0" })).counted, false);
+    assert.equal((await jobs.findOne({ _id: jobId })).blocked, 23833);
   } finally {
     for (const file of backups) {
       if (fs.existsSync(file)) fs.unlinkSync(file);
