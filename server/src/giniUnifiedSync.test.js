@@ -487,9 +487,23 @@ test("an API restart resumes the same scanning preview instead of leaving it stu
   const hold = new Promise((resolve) => {
     release = resolve;
   });
+  let releaseSecondLookup = () => {};
+  const secondLookup = new Promise((resolve) => {
+    releaseSecondLookup = resolve;
+  });
   let held = false;
+  let firstSku = "";
+  const read = perform;
   const options = {
     ...deps(),
+    async perform(request) {
+      const sku = searchSku(request) || skuFromPath(request.path || "");
+      if (sku) {
+        if (!firstSku) firstSku = sku;
+        else if (giniSkuKey(sku) !== giniSkuKey(firstSku)) await secondLookup;
+      }
+      return read(request);
+    },
     async afterProduct() {
       if (!held) {
         held = true;
@@ -508,9 +522,20 @@ test("an API restart resumes the same scanning preview instead of leaving it stu
   assert.equal(mid.job.id, started.job.id);
   assert.equal(mid.job.status, "scanning");
   abandonGiniUnifiedPreviewForTests();
+  const parkedItems = await GiniUnifiedSyncItem.find({ jobId: started.job.id }).select("sku productId").lean();
   const parked = await GiniUnifiedSyncJob.findById(started.job.id).lean();
   assert.equal(parked.status, "scanning");
   assert.equal(parked.scanned, 1);
+  assert.equal(parkedItems.length, 1);
+  const savedSku = parkedItems[0].sku;
+  const unsavedSku = savedSku === "NEW-SIMPLE" ? "UPD-SIMPLE" : "NEW-SIMPLE";
+  const getsFor = (list, sku) => list.filter((call) => call.method === "GET" && mentionsSku(call, sku)).length;
+  const oneLookup = (sku) => (sku === "NEW-SIMPLE" ? 2 : 1);
+  assert.equal(giniSkuKey(firstSku), giniSkuKey(savedSku));
+  assert.equal(getsFor(calls, savedSku), oneLookup(savedSku));
+  assert.equal(getsFor(calls, unsavedSku), 0);
+  const callsAtRestart = calls.length;
+  releaseSecondLookup();
   const reconnected = await getGiniUnifiedSyncStatus(options);
   assert.equal(reconnected.job.id, started.job.id);
   assert.equal(reconnected.job.status, "scanning");
@@ -527,9 +552,17 @@ test("an API restart resumes the same scanning preview instead of leaving it stu
   assert.equal(done.job.scanned, 2);
   assert.equal(done.job.create, 1);
   assert.equal(done.job.update, 1);
-  assert.equal(await GiniUnifiedSyncItem.countDocuments({ jobId: started.job.id }), 2);
+  const finishedItems = await GiniUnifiedSyncItem.find({ jobId: started.job.id }).select("sku productId").lean();
+  assert.equal(finishedItems.length, 2);
+  assert.equal(new Set(finishedItems.map((row) => String(row.productId))).size, 2);
   assert.equal(calls.some((call) => call.method !== "GET"), false);
-  assert.equal(calls.filter((call) => call.method === "GET" && mentionsSku(call, "NEW-SIMPLE")).length, 2);
+  const resumed = calls.slice(callsAtRestart);
+  const resumedLookups = getsFor(resumed, unsavedSku) / oneLookup(unsavedSku);
+  assert.equal(getsFor(resumed, savedSku), 0);
+  assert.equal(getsFor(calls, savedSku), oneLookup(savedSku));
+  assert.equal(Number.isInteger(resumedLookups), true);
+  assert.equal(resumedLookups >= 1, true);
+  assert.equal(resumedLookups <= 2, true);
 });
 
 test("a preview scan records a terminal error without sending", async () => {

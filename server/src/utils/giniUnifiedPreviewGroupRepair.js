@@ -131,6 +131,7 @@ export function planGroupRepair(items, owners = []) {
   let blockedGroupFills = 0;
   let excludedGroupFills = 0;
   let unexpectedChanges = 0;
+  let preservedBlockedMissing = 0;
   for (const item of items || []) {
     const skuKey = skuKeyOf(item);
     const nextGroup = reconstructGroup(item, skuKey ? copies.get(skuKey) || 0 : 0, skuKey ? ownerBySku.get(skuKey) : null);
@@ -142,7 +143,10 @@ export function planGroupRepair(items, owners = []) {
     else if (item?.counted !== false && item?.action === "BLOCKED") actionTotals.blocked += 1;
     const previousGroup = storedGroup(item?.group);
     if (previousGroup === null && READY.has(item?.action)) confirmedMissingGroup += 1;
-    if (previousGroup === nextGroup) continue;
+    // A missing group is already the blocked lane. Writing "blocked" would touch rows that stay BLOCKED.
+    const missingBlockedLane = previousGroup === null && nextGroup === "blocked" && item?.action === "BLOCKED" && item?.counted !== false;
+    if (missingBlockedLane) preservedBlockedMissing += 1;
+    if (previousGroup === nextGroup || missingBlockedLane) continue;
     const change = {
       productId: String(item?.productId || ""),
       previousGroup,
@@ -179,6 +183,7 @@ export function planGroupRepair(items, owners = []) {
     blockedGroupFills,
     excludedGroupFills,
     unexpectedChanges,
+    preservedBlockedMissing,
     wouldChange: changes.length,
     changes,
   };
@@ -272,6 +277,7 @@ export function evaluateRepairPlan(job, plan, { production = true, expected = nu
   check(checks, "blocked_actions_stay_blocked", plan.blockedRetargeted === 0, String(plan.blockedRetargeted));
   check(checks, "ready_lanes_not_rewritten", plan.readyLaneRewrites === 0, String(plan.readyLaneRewrites));
   check(checks, "unexpected_changes", plan.unexpectedChanges === 0, String(plan.unexpectedChanges));
+  check(checks, "blocked_rows_not_written", plan.changes.every((change) => change.action !== "BLOCKED"));
   check(checks, "group_only_updates", plan.changes.every((change) => change.updateKeys.length === 1 && change.updateKeys[0] === "group"));
   check(checks, "lanes", sameLanes(plan.lanes, lanes));
   check(checks, "actions_match_job", plan.actionTotals.create === Number(job?.create) && plan.actionTotals.update === Number(job?.update) && plan.actionTotals.unchanged === Number(job?.unchanged) && plan.actionTotals.blocked === Number(job?.blocked));
@@ -426,6 +432,7 @@ function publicPlan(plan, recounted) {
     blockedGroupFills: plan.blockedGroupFills,
     excludedGroupFills: plan.excludedGroupFills,
     unexpectedChanges: plan.unexpectedChanges,
+    preservedBlockedMissing: plan.preservedBlockedMissing,
     lanes: {
       regular: plan.lanes.regular,
       variants: plan.lanes.variants,

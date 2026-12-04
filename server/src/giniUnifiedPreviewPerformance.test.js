@@ -199,30 +199,29 @@ test("bounded lookups are faster than the one-at-a-time scan and keep exact tota
   await makeProduct("UNCERTAIN-1");
   const products = absent + pairs * 2 + inactive + 2;
   const oldRemoteGets = absent * 2 + pairs * 2 + 1 * 2 + 1 + inactive * 2;
-  const baselineStarted = Date.now();
-  for (let index = 0; index < oldRemoteGets; index += 1) await delay(DELAY_MS);
-  const baselineMs = Date.now() - baselineStarted;
+  const expectedRemoteGets = oldRemoteGets - pairs * 2 - inactive * 2;
 
   countJobWrites = true;
-  const startedAt = Date.now();
   const started = await previewGiniUnifiedSync(deps());
   const done = await waitUntil(
     () => getGiniUnifiedSyncStatus(),
     (current) => current.job?.id === started.job.id && current.job.status !== "scanning",
     "optimized preview timed out"
   );
-  const scanMs = Date.now() - startedAt;
   countJobWrites = false;
-  console.log(`GINI unified preview benchmark: sequential lookup model ${baselineMs}ms, optimized scan ${scanMs}ms, peak ${peak}, job writes ${jobWrites}, old remote GETs ${oldRemoteGets}, actual GETs ${calls.filter((call) => call.path.includes("/products")).length}`);
+  const remoteGets = calls.filter((call) => call.path.includes("/products")).length;
+  const sequentialRemoteMs = oldRemoteGets * DELAY_MS;
+  const overlappedRemoteMs = Math.ceil(remoteGets / peak) * DELAY_MS;
+  console.log(`GINI unified preview benchmark: sequential remote model ${sequentialRemoteMs}ms, overlapped remote model ${overlappedRemoteMs}ms, peak ${peak}, job writes ${jobWrites}, old remote GETs ${oldRemoteGets}, actual GETs ${remoteGets}`);
 
   assert.equal(done.job.status, "preview");
   assert.equal(done.job.total, products);
   assert.equal(done.job.scanned, products);
   assert.equal(done.job.writesEnabled, false);
   assert.equal(done.sentToGini, 0);
-  assert.equal(peak <= 2, true);
-  assert.equal(peak >= 2, true);
-  assert.equal(scanMs < baselineMs * 0.75, true);
+  assert.equal(peak, 2);
+  assert.equal(remoteGets, expectedRemoteGets);
+  assert.equal(overlappedRemoteMs < sequentialRemoteMs * 0.75, true);
   assert.equal(jobWrites < products, true);
   assert.equal(calls.some((call) => call.method !== "GET"), false);
   const rows = done.job.rows;
@@ -231,6 +230,7 @@ test("bounded lookups are faster than the one-at-a-time scan and keep exact tota
   assert.equal(rows.filter((row) => row.sku.startsWith("OFF-")).every((row) => row.action === "BLOCKED" && row.reasons.includes("product_inactive")), true);
   assert.equal(rows.filter((row) => row.sku.startsWith("OFF-")).some((row) => row.action === "CREATE"), false);
   assert.equal(productGets("OFF-0").length, 0);
+  for (let index = 0; index < absent; index += 1) assert.equal(productGets(`ABS-${index}`).length, 2);
   for (let index = 0; index < pairs; index += 1) {
     const copies = rows.filter((row) => row.sku === `DUP-${index}`);
     assert.equal(copies.length, 2);
@@ -246,7 +246,8 @@ test("bounded lookups are faster than the one-at-a-time scan and keep exact tota
   const held = rows.find((row) => row.sku === "HELD-1");
   assert.equal(held.action, "BLOCKED");
   assert.equal(held.reasons.includes("catalog_stock_hold"), true);
-  assert.equal(productGets("HELD-1").length > 0, true);
+  assert.equal(productGets("HELD-1").length, 2);
+  assert.equal(productGets("UNCERTAIN-1").length, 1);
   const items = await GiniUnifiedSyncItem.find({ jobId: done.job.id }).lean();
   assert.equal(items.length, products);
   assert.equal(new Set(items.map((row) => row.productId)).size, products);

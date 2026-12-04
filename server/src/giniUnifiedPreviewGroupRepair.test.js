@@ -15,6 +15,7 @@ import {
   evaluateRepairPlan,
   groupOnlyUpdate,
   parseRepairArgs,
+  groupCountsFor,
   planGroupRepair,
   reconstructGroup,
   repairUnifiedPreviewGroups,
@@ -23,7 +24,7 @@ import {
 
 const SERVER_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SMALL_EXPECTED = Object.freeze({
-  lanes: Object.freeze({ regular: 3, variants: 1, vendors: 0, blocked: 1, excluded: 1 }),
+  lanes: Object.freeze({ regular: 3, variants: 1, vendors: 0, blocked: 2, excluded: 1 }),
   wouldChange: 3,
 });
 
@@ -97,7 +98,7 @@ function auditedRows() {
       action: "BLOCKED",
       flow: "blocked",
       counted: true,
-      group: "blocked",
+      ...(index < 19911 ? {} : { group: "blocked" }),
       sku: `SKU-B-${index}`,
       skuKey: `sku-b-${index}`,
       giniProductId: index % 2 === 0 ? "" : `gini-b-${index}`,
@@ -167,7 +168,17 @@ test("reconstruction keeps blocked actions blocked and matches the audited lanes
   assert.equal(decision.ok, true, JSON.stringify(decision.checks.filter((entry) => !entry.pass)));
   assert.equal(plan.wouldChange, 25700);
   assert.equal(plan.confirmedMissingGroup, 25700);
+  assert.equal(plan.preservedBlockedMissing, 19911);
+  assert.equal(plan.blockedGroupFills, 0);
+  assert.equal(plan.changes.some((change) => change.action === "BLOCKED"), false);
   assert.deepEqual(plan.confirmedGroupChanges, { regular: 25697, variants: 3, vendors: 0 });
+  const counted = groupCountsFor(rows, plan.changes);
+  assert.equal(counted.groupCounts.regular.total, 25698);
+  assert.equal(counted.groupCounts.variants.total, 3);
+  assert.equal(counted.groupCounts.vendors.total, 0);
+  assert.equal(counted.groupCounts.blocked.total, 23833);
+  assert.equal(counted.excluded, 54);
+  assert.equal(counted.create, 0);
   assert.equal(plan.lanes.regular, 25698);
   assert.equal(plan.lanes.variants, 3);
   assert.equal(plan.lanes.vendors, 0);
@@ -238,6 +249,8 @@ test("dry run, concurrency, interruption, rollback, and status refresh stay on s
     assert.equal(dry.writesIssued, 0);
     assert.equal(dry.databaseWrites, false);
     assert.equal(dry.plan.wouldChange, 25700);
+    assert.equal(dry.plan.preservedBlockedMissing, 19911);
+    assert.equal(dry.plan.blockedGroupFills, 0);
     assert.equal(dry.plan.confirmedGroupChanges.regular, 25697);
     assert.equal(dry.plan.confirmedGroupChanges.variants, 3);
     assert.equal(dry.plan.uiLanesAfterRepair.regular, 25698);
@@ -251,6 +264,8 @@ test("dry run, concurrency, interruption, rollback, and status refresh stay on s
     assert.equal(dry.plan.uiLanesAfterRepair.blockedAction, 23833);
     assert.deepEqual(await jobs.findOne({ _id: productionId }), beforeJob);
     assert.deepEqual(await items.findOne({ jobId: productionId, productId: "u-0" }), beforeItem);
+    assert.equal((await items.findOne({ jobId: productionId, productId: "b-0" })).group, undefined);
+    assert.equal((await items.findOne({ jobId: productionId, productId: "b-19911" })).group, "blocked");
     assert.deepEqual(await products.findOne({ _id: product._id }), product);
     assert.deepEqual(await owners.findOne({ _id: owner._id }), owner);
 
@@ -279,6 +294,7 @@ test("dry run, concurrency, interruption, rollback, and status refresh stay on s
         row({ productId: "r3", action: "UNCHANGED", flow: "simple", counted: true, group: "regular", sku: "R3", skuKey: "r3", giniProductId: "g-r3", verified: true }),
         row({ productId: "v1", action: "UNCHANGED", flow: "variant", counted: true, sku: "V1", skuKey: "v1", giniProductId: "g-v1", children: [{ sku: "V1-C" }] }),
         row({ productId: "b1", action: "BLOCKED", flow: "blocked", counted: true, group: "blocked", sku: "B1", skuKey: "b1", giniProductId: "", reasons: ["lookup_uncertain"] }),
+        row({ productId: "b-missing", action: "BLOCKED", flow: "blocked", counted: true, sku: "B-MISSING", skuKey: "b-missing", giniProductId: "g-blocked-kept", reasons: ["lookup_uncertain"] }),
         row({ productId: "e1", action: "BLOCKED", flow: "simple", counted: false, group: "excluded", sku: "R1", skuKey: "r1", giniProductId: "" }),
       ].map((entry) => ({ ...entry, jobId: id }));
       await items.insertMany(docs);
@@ -287,14 +303,14 @@ test("dry run, concurrency, interruption, rollback, and status refresh stay on s
         partner: "gini",
         status: "preview",
         mode: "preview",
-        scanned: 6,
-        total: 6,
-        previewTotal: 5,
+        scanned: 7,
+        total: 7,
+        previewTotal: 6,
         excluded: 1,
         create: 0,
         update: 1,
         unchanged: 3,
-        blocked: 1,
+        blocked: 2,
         writesEnabled: false,
         productionWritesEnabled: false,
         createdAt,
@@ -302,7 +318,7 @@ test("dry run, concurrency, interruption, rollback, and status refresh stay on s
           regular: { total: 1, ready: 0, new: 0, changed: 0, unchanged: 1, blocked: 0, verified: 1 },
           variants: { total: 0, ready: 0, new: 0, changed: 0, unchanged: 0, blocked: 0, verified: 0 },
           vendors: { total: 0, ready: 0, new: 0, changed: 0, unchanged: 0, blocked: 0, verified: 0 },
-          blocked: { total: 4, ready: 0, new: 0, changed: 1, unchanged: 1, blocked: 1, verified: 0 },
+          blocked: { total: 5, ready: 0, new: 0, changed: 1, unchanged: 1, blocked: 2, verified: 0 },
         },
       });
       return id;
@@ -337,13 +353,16 @@ test("dry run, concurrency, interruption, rollback, and status refresh stay on s
       repairUnifiedPreviewGroups(db, repairOptions(concurrentId, secondBackup)),
     ]);
     const itemWrites = raced.reduce((sum, result) => sum + (result.itemGroupsWritten || 0), 0);
-    assert.equal(itemWrites, 3, JSON.stringify(raced.map((result) => result.reason)));
-    assert.equal(raced.every((result) => result.ok || result.reason === "lock_not_acquired"), true);
+    assert.equal(itemWrites, 3, JSON.stringify(raced.map((result) => ({ reason: result.reason, writes: result.itemGroupsWritten || 0, ok: result.ok }))));
+    assert.equal(raced.every((result) => result.ok || result.reason === "lock_not_acquired" || result.reason === "repair_lock_held"), true, JSON.stringify(raced.map((result) => result.reason)));
+    assert.equal(raced.every((result) => (result.itemGroupsWritten || 0) === 0 || result.ok), true);
     assert.equal(await items.countDocuments({ jobId: concurrentId, action: "CREATE" }), 0);
     assert.equal(await items.countDocuments({ jobId: concurrentId, action: "UPDATE" }), 1);
     assert.equal(await items.countDocuments({ jobId: concurrentId, group: "regular" }), 3);
     assert.equal(await items.countDocuments({ jobId: concurrentId, group: "variants" }), 1);
     assert.equal(await items.countDocuments({ jobId: concurrentId, group: "vendors" }), 0);
+    assert.equal((await items.findOne({ jobId: concurrentId, productId: "b-missing" })).group, undefined);
+    assert.equal((await items.findOne({ jobId: concurrentId, productId: "b-missing" })).giniProductId, "g-blocked-kept");
     const repeat = await repairUnifiedPreviewGroups(db, repairOptions(concurrentId, backupFile()));
     assert.equal(repeat.ok, true);
     assert.equal(repeat.reason, "already_repaired");
@@ -415,13 +434,14 @@ test("dry run, concurrency, interruption, rollback, and status refresh stay on s
     assert.equal(status.job.create, 0);
     assert.equal(status.job.update, 1);
     assert.equal(status.job.unchanged, 3);
-    assert.equal(status.job.blocked, 1);
+    assert.equal(status.job.blocked, 2);
     assert.equal(status.job.groupCounts.regular.total, 3);
     assert.equal(status.job.groupCounts.variants.total, 1);
     assert.equal(status.job.groupCounts.vendors.total, 0);
-    assert.equal(status.job.groupCounts.blocked.total, 1);
+    assert.equal(status.job.groupCounts.blocked.total, 2);
     assert.equal(status.job.excluded, 1);
-    assert.equal(status.job.previewTotal, 5);
+    assert.equal(status.job.previewTotal, 6);
+    assert.equal((await items.findOne({ jobId: rollbackId, productId: "b-missing" })).group, undefined);
     assert.equal(status.job.rowCount, 3);
     assert.equal(status.job.rows.every((entry) => entry.group === "regular" && entry.action !== "BLOCKED"), true);
     const variantPage = await getGiniUnifiedSyncStatus(undefined, { page: 1, group: "variants" });
