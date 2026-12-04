@@ -43,6 +43,7 @@ const ITEM_PROJECTION = Object.freeze({
   flow: 1,
   group: 1,
   counted: 1,
+  reasons: 1,
   verified: 1,
   giniProductId: 1,
 });
@@ -65,12 +66,54 @@ function storedGroup(value) {
   return String(value);
 }
 
+const EXCLUSION_REASON = "duplicate_parent_not_counted";
+
+function hasReason(row, code) {
+  return Array.isArray(row?.reasons) && row.reasons.includes(code);
+}
+
+/** Explicit saved evidence that this copy is outside the canonical total. */
+function exclusionMarker(row) {
+  return row?.counted === false || storedGroup(row?.group) === "excluded" || hasReason(row, EXCLUSION_REASON);
+}
+
+function countedSignalsConflict(row) {
+  const counted = row?.counted;
+  const group = storedGroup(row?.group);
+  const ready = READY.has(row?.action);
+  const marked = group === "excluded" || hasReason(row, EXCLUSION_REASON);
+  if (counted !== undefined && counted !== null && counted !== true && counted !== false) return true;
+  if (counted === true && marked) return true;
+  if (counted === false && (ready || group === "regular" || group === "variants" || group === "vendors")) return true;
+  if ((counted === undefined || counted === null) && ready && marked) return true;
+  return false;
+}
+
+/**
+ * Rows saved before counted existed omit the field. A missing value is canonical
+ * only when a ready action, a stored lane, a unique SKU, or one remaining sibling
+ * decides it. Conflicting or duplicate legacy rows stay unresolved.
+ */
+export function resolveCounted(row, siblings = []) {
+  if (countedSignalsConflict(row)) return { status: "ambiguous", counted: null };
+  if (row?.counted === true || row?.counted === false) return { status: "stored", counted: row.counted };
+  if (exclusionMarker(row)) return { status: "legacy", counted: false };
+  if (READY.has(row?.action)) return { status: "legacy", counted: true };
+  const group = storedGroup(row?.group);
+  if (group === "regular" || group === "variants" || group === "vendors" || group === "blocked") return { status: "legacy", counted: true };
+  const copies = Array.isArray(siblings) ? siblings.length : 0;
+  if (!skuKeyOf(row) || copies <= 1) return { status: "legacy", counted: true };
+  const kept = siblings.filter((sibling) => !exclusionMarker(sibling));
+  if (kept.length === 1 && String(kept[0]?.productId || "") === String(row?.productId || "")) return { status: "legacy", counted: true };
+  return { status: "ambiguous", counted: null };
+}
+
 /**
  * The read-only audit rule. counted false is excluded before action is considered.
  * A BLOCKED action stays blocked. Vendors require a duplicate SKU and an approved owner.
  */
 export function reconstructGroup(row, copies, owner) {
-  if (row?.counted === false) return "excluded";
+  if (row?.counted === false || (row?.counted !== true && exclusionMarker(row))) return "excluded";
   if (!READY.has(row?.action)) return row?.action === "BLOCKED" ? "blocked" : "undecided";
   const skuKey = skuKeyOf(row);
   if (!skuKey) return "undecided";
@@ -111,11 +154,17 @@ export function planGroupRepair(items, owners = []) {
     if (skuKey && !ownerBySku.has(skuKey)) ownerBySku.set(skuKey, owner);
   }
   const copies = new Map();
+  const rowsBySku = new Map();
   const productIds = new Set();
   let duplicateProductIds = 0;
   for (const item of items || []) {
     const skuKey = skuKeyOf(item);
-    if (skuKey) copies.set(skuKey, (copies.get(skuKey) || 0) + 1);
+    if (skuKey) {
+      copies.set(skuKey, (copies.get(skuKey) || 0) + 1);
+      const list = rowsBySku.get(skuKey) || [];
+      list.push(item);
+      rowsBySku.set(skuKey, list);
+    }
     const productId = String(item?.productId || "");
     if (productIds.has(productId)) duplicateProductIds += 1;
     productIds.add(productId);
@@ -126,6 +175,9 @@ export function planGroupRepair(items, owners = []) {
   const changes = [];
   let confirmedMissingGroup = 0;
   let countedMissing = 0;
+  let countedAmbiguous = 0;
+  let resolvedCanonical = 0;
+  let resolvedExcluded = 0;
   let blockedRetargeted = 0;
   let readyLaneRewrites = 0;
   let blockedGroupFills = 0;
@@ -134,17 +186,27 @@ export function planGroupRepair(items, owners = []) {
   let preservedBlockedMissing = 0;
   for (const item of items || []) {
     const skuKey = skuKeyOf(item);
-    const nextGroup = reconstructGroup(item, skuKey ? copies.get(skuKey) || 0 : 0, skuKey ? ownerBySku.get(skuKey) : null);
+    const resolution = resolveCounted(item, skuKey ? rowsBySku.get(skuKey) || [] : []);
+    if (resolution.status === "ambiguous") {
+      countedAmbiguous += 1;
+      lanes.undecided += 1;
+      continue;
+    }
+    if (resolution.status === "legacy") countedMissing += 1;
+    if (resolution.counted === false) resolvedExcluded += 1;
+    else resolvedCanonical += 1;
+    const nextGroup = resolution.counted === false
+      ? "excluded"
+      : reconstructGroup(item, skuKey ? copies.get(skuKey) || 0 : 0, skuKey ? ownerBySku.get(skuKey) : null);
     lanes[nextGroup] += 1;
-    if (item?.counted === undefined || item?.counted === null) countedMissing += 1;
-    if (item?.counted !== false && item?.action === "CREATE") actionTotals.create += 1;
-    else if (item?.counted !== false && item?.action === "UPDATE") actionTotals.update += 1;
-    else if (item?.counted !== false && item?.action === "UNCHANGED") actionTotals.unchanged += 1;
-    else if (item?.counted !== false && item?.action === "BLOCKED") actionTotals.blocked += 1;
+    if (resolution.counted !== false && item?.action === "CREATE") actionTotals.create += 1;
+    else if (resolution.counted !== false && item?.action === "UPDATE") actionTotals.update += 1;
+    else if (resolution.counted !== false && item?.action === "UNCHANGED") actionTotals.unchanged += 1;
+    else if (resolution.counted !== false && item?.action === "BLOCKED") actionTotals.blocked += 1;
     const previousGroup = storedGroup(item?.group);
     if (previousGroup === null && READY.has(item?.action)) confirmedMissingGroup += 1;
     // A missing group is already the blocked lane. Writing "blocked" would touch rows that stay BLOCKED.
-    const missingBlockedLane = previousGroup === null && nextGroup === "blocked" && item?.action === "BLOCKED" && item?.counted !== false;
+    const missingBlockedLane = previousGroup === null && nextGroup === "blocked" && item?.action === "BLOCKED" && resolution.counted !== false;
     if (missingBlockedLane) preservedBlockedMissing += 1;
     if (previousGroup === nextGroup || missingBlockedLane) continue;
     const change = {
@@ -177,6 +239,9 @@ export function planGroupRepair(items, owners = []) {
     confirmedMissingGroup,
     confirmedGroupChanges,
     countedMissing,
+    countedAmbiguous,
+    resolvedCanonical,
+    resolvedExcluded,
     duplicateProductIds,
     blockedRetargeted,
     readyLaneRewrites,
@@ -279,6 +344,7 @@ export function evaluateRepairPlan(job, plan, { production = true, expected = nu
   check(checks, "unexpected_changes", plan.unexpectedChanges === 0, String(plan.unexpectedChanges));
   check(checks, "blocked_rows_not_written", plan.changes.every((change) => change.action !== "BLOCKED"));
   check(checks, "group_only_updates", plan.changes.every((change) => change.updateKeys.length === 1 && change.updateKeys[0] === "group"));
+  check(checks, "counted_present", plan.countedAmbiguous === 0 && (!production || (plan.resolvedCanonical === COMPLETED_PREVIEW.previewTotal && plan.resolvedExcluded === COMPLETED_PREVIEW.excluded)), plan.countedAmbiguous > 0 ? String(plan.countedAmbiguous) : `${plan.resolvedCanonical}:${plan.resolvedExcluded}`);
   check(checks, "lanes", sameLanes(plan.lanes, lanes));
   check(checks, "actions_match_job", plan.actionTotals.create === Number(job?.create) && plan.actionTotals.update === Number(job?.update) && plan.actionTotals.unchanged === Number(job?.unchanged) && plan.actionTotals.blocked === Number(job?.blocked));
   if (production) {
@@ -287,7 +353,6 @@ export function evaluateRepairPlan(job, plan, { production = true, expected = nu
     check(checks, "preview_total", Number(job?.previewTotal) === COMPLETED_PREVIEW.previewTotal);
     check(checks, "excluded", Number(job?.excluded) === COMPLETED_PREVIEW.excluded);
     check(checks, "create_zero", Number(job?.create) === 0 && plan.actionTotals.create === 0);
-    check(checks, "counted_present", plan.countedMissing === 0, String(plan.countedMissing));
     if (initialShape) {
       check(checks, "confirmed_missing_group", plan.confirmedMissingGroup === COMPLETED_PREVIEW.confirmedMissingGroup, String(plan.confirmedMissingGroup));
       check(checks, "confirmed_regular_changes", plan.confirmedGroupChanges.regular === COMPLETED_PREVIEW.confirmedGroupChanges.regular, String(plan.confirmedGroupChanges.regular));
@@ -378,17 +443,26 @@ function jobFilter(job) {
   };
 }
 
+function countedMatch(counted) {
+  if (counted === true || counted === false) return { counted };
+  return { $or: [{ counted: { $exists: false } }, { counted: null }] };
+}
+
+function sameCounted(left, right) {
+  const normalize = (value) => (value === undefined || value === null ? null : value);
+  return normalize(left) === normalize(right);
+}
+
 function itemFilter(jobId, change) {
   const filter = {
     jobId,
     productId: change.productId,
     action: change.action,
     flow: change.flow,
-    counted: change.counted,
     sku: change.sku,
     skuKey: change.skuKey,
   };
-  const identity = [];
+  const identity = [countedMatch(change.counted)];
   if (change.remoteId === "") identity.push({ $or: [{ giniProductId: "" }, { giniProductId: null }, { giniProductId: { $exists: false } }] });
   else identity.push({ giniProductId: change.remoteId });
   if (change.previousGroup === null) identity.push({ $or: [{ group: { $exists: false } }, { group: null }, { group: "" }] });
@@ -401,7 +475,7 @@ function identityIntact(current, change) {
   if (!current) return false;
   return current.action === change.action
     && (current.flow || "") === change.flow
-    && current.counted === change.counted
+    && sameCounted(current.counted, change.counted)
     && (current.sku === undefined || current.sku === null ? "" : String(current.sku)) === change.sku
     && skuKeyOf(current) === change.skuKey
     && remoteIdOf(current.giniProductId) === change.remoteId;
@@ -433,6 +507,10 @@ function publicPlan(plan, recounted) {
     excludedGroupFills: plan.excludedGroupFills,
     unexpectedChanges: plan.unexpectedChanges,
     preservedBlockedMissing: plan.preservedBlockedMissing,
+    countedMissing: plan.countedMissing,
+    countedAmbiguous: plan.countedAmbiguous,
+    resolvedCanonical: plan.resolvedCanonical,
+    resolvedExcluded: plan.resolvedExcluded,
     lanes: {
       regular: plan.lanes.regular,
       variants: plan.lanes.variants,
@@ -704,7 +782,7 @@ export async function rollbackUnifiedPreviewGroups(db, options = {}) {
   const conflicts = [];
   for (const change of saved.changes || []) {
     const current = currentRows.get(change.productId);
-    if (!current || current.action !== change.action || (current.flow || "") !== change.flow || current.counted !== change.counted) {
+    if (!current || current.action !== change.action || (current.flow || "") !== change.flow || !sameCounted(current.counted, change.counted)) {
       conflicts.push(change.productId);
       continue;
     }
@@ -728,8 +806,8 @@ export async function rollbackUnifiedPreviewGroups(db, options = {}) {
       productId: change.productId,
       action: change.action,
       flow: change.flow,
-      counted: change.counted,
       group: change.nextGroup,
+      $and: [countedMatch(change.counted)],
     };
     const update = change.previousGroup === null ? { $unset: { group: "" } } : groupOnlyUpdate(change.previousGroup);
     const result = await items.updateOne(filter, update, { upsert: false });

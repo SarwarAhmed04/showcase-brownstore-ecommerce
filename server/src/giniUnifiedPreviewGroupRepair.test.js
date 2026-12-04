@@ -18,6 +18,7 @@ import {
   groupCountsFor,
   planGroupRepair,
   reconstructGroup,
+  resolveCounted,
   repairUnifiedPreviewGroups,
   rollbackUnifiedPreviewGroups,
 } from "./utils/giniUnifiedPreviewGroupRepair.js";
@@ -34,10 +35,10 @@ function row(fields) {
     skuKey: fields.skuKey,
     action: fields.action,
     flow: fields.flow,
-    counted: fields.counted,
     verified: fields.verified === true,
     giniProductId: fields.giniProductId,
     productId: fields.productId,
+    ...(Object.prototype.hasOwnProperty.call(fields, "counted") ? { counted: fields.counted } : {}),
     ...(fields.group ? { group: fields.group } : {}),
     ...(fields.reasons ? { reasons: fields.reasons } : {}),
     ...(fields.children ? { children: fields.children } : {}),
@@ -52,7 +53,6 @@ function auditedRows() {
       productId: `u-${index}`,
       action: "UPDATE",
       flow: "simple",
-      counted: true,
       sku: `SKU-U-${index}`,
       skuKey: `sku-u-${index}`,
       giniProductId: `gini-u-${index}`,
@@ -63,7 +63,6 @@ function auditedRows() {
       productId: `v-${index}`,
       action: "UNCHANGED",
       flow: "variant",
-      counted: true,
       sku: `SKU-V-${index}`,
       skuKey: `sku-v-${index}`,
       giniProductId: `gini-v-${index}`,
@@ -75,7 +74,6 @@ function auditedRows() {
       productId: `n-${index}`,
       action: "UNCHANGED",
       flow: "simple",
-      counted: true,
       sku: index < 54 ? `DUP-${index}` : `SKU-N-${index}`,
       skuKey: index < 54 ? `dup-${index}` : `sku-n-${index}`,
       giniProductId: `gini-n-${index}`,
@@ -97,8 +95,7 @@ function auditedRows() {
       productId: `b-${index}`,
       action: "BLOCKED",
       flow: "blocked",
-      counted: true,
-      ...(index < 19911 ? {} : { group: "blocked" }),
+      ...(index < 19911 ? {} : { counted: true, group: "blocked" }),
       sku: `SKU-B-${index}`,
       skuKey: `sku-b-${index}`,
       giniProductId: index % 2 === 0 ? "" : `gini-b-${index}`,
@@ -168,6 +165,10 @@ test("reconstruction keeps blocked actions blocked and matches the audited lanes
   assert.equal(decision.ok, true, JSON.stringify(decision.checks.filter((entry) => !entry.pass)));
   assert.equal(plan.wouldChange, 25700);
   assert.equal(plan.confirmedMissingGroup, 25700);
+  assert.equal(plan.countedMissing, 45611);
+  assert.equal(plan.countedAmbiguous, 0);
+  assert.equal(plan.resolvedCanonical, 49534);
+  assert.equal(plan.resolvedExcluded, 54);
   assert.equal(plan.preservedBlockedMissing, 19911);
   assert.equal(plan.blockedGroupFills, 0);
   assert.equal(plan.changes.some((change) => change.action === "BLOCKED"), false);
@@ -186,6 +187,11 @@ test("reconstruction keeps blocked actions blocked and matches the audited lanes
   assert.equal(plan.lanes.excluded, 54);
   assert.equal(plan.actionTotals.create, 0);
   assert.equal(plan.blockedRetargeted, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(rows.find((entry) => entry.productId === "u-0"), "counted"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(rows.find((entry) => entry.productId === "b-0"), "counted"), false);
+  assert.equal(rows.find((entry) => entry.productId === "b-19911").counted, true);
+  assert.equal(rows.find((entry) => entry.productId === "e-0").counted, false);
+  assert.equal(plan.changes.every((change) => change.updateKeys.length === 1 && change.updateKeys[0] === "group"), true);
 
   const vendorPlan = planGroupRepair([
     { productId: "owner", action: "UPDATE", flow: "simple", counted: true, skuKey: "shared", sku: "SHARED", giniProductId: "9" },
@@ -193,6 +199,75 @@ test("reconstruction keeps blocked actions blocked and matches the audited lanes
   ], [{ skuKey: "shared", productId: "owner", status: "approved" }]);
   assert.equal(vendorPlan.lanes.vendors, 1);
   assert.equal(evaluateRepairPlan(productionJob(new ObjectId()), vendorPlan, { production: true }).ok, false);
+});
+
+test("legacy missing counted is resolved from saved rows and ambiguous rows fail closed", () => {
+  const legacyExcluded = {
+    productId: "copy",
+    action: "BLOCKED",
+    flow: "simple",
+    group: "excluded",
+    sku: "SHARED",
+    skuKey: "shared",
+    reasons: ["duplicate_parent_not_counted"],
+  };
+  const legacyCanonical = { productId: "owner", action: "UNCHANGED", flow: "simple", sku: "SHARED", skuKey: "shared" };
+  const uniqueBlocked = { productId: "held", action: "BLOCKED", flow: "blocked", sku: "HELD", skuKey: "held" };
+  const resolved = planGroupRepair([legacyCanonical, legacyExcluded, uniqueBlocked]);
+  assert.equal(resolved.countedMissing, 3);
+  assert.equal(resolved.countedAmbiguous, 0);
+  assert.equal(resolved.resolvedCanonical, 2);
+  assert.equal(resolved.resolvedExcluded, 1);
+  assert.equal(resolved.lanes.regular, 1);
+  assert.equal(resolved.lanes.blocked, 1);
+  assert.equal(resolved.lanes.excluded, 1);
+  assert.equal(resolved.wouldChange, 1);
+  assert.equal(resolved.changes[0].productId, "owner");
+  assert.equal(resolved.changes[0].updateKeys.join(","), "group");
+  assert.equal(Object.prototype.hasOwnProperty.call(resolved.changes[0], "counted"), true);
+  assert.equal(resolved.changes[0].counted, undefined);
+  assert.deepEqual(resolveCounted(legacyExcluded, [legacyCanonical, legacyExcluded]), { status: "legacy", counted: false });
+  assert.deepEqual(resolveCounted(uniqueBlocked, [uniqueBlocked]), { status: "legacy", counted: true });
+
+  const ambiguous = planGroupRepair([
+    { productId: "a", action: "BLOCKED", flow: "blocked", sku: "SAME", skuKey: "same" },
+    { productId: "b", action: "BLOCKED", flow: "blocked", sku: "SAME", skuKey: "same" },
+  ]);
+  assert.equal(ambiguous.countedAmbiguous, 2);
+  assert.equal(ambiguous.wouldChange, 0);
+  assert.equal(ambiguous.undecided, 2);
+  assert.equal(evaluateRepairPlan({ status: "preview", mode: "preview", partner: "gini", writesEnabled: false, create: 0, update: 0, unchanged: 0, blocked: 0 }, ambiguous, {
+    production: false,
+    expected: { lanes: { regular: 0, variants: 0, vendors: 0, blocked: 0, excluded: 0 } },
+  }).checks.find((entry) => entry.id === "counted_present").pass, false);
+
+  const conflict = planGroupRepair([
+    { productId: "c", action: "UPDATE", flow: "simple", sku: "C", skuKey: "c", reasons: ["duplicate_parent_not_counted"] },
+  ]);
+  assert.equal(conflict.countedAmbiguous, 1);
+  assert.equal(conflict.wouldChange, 0);
+  const invalid = planGroupRepair([
+    { productId: "d", action: "BLOCKED", flow: "blocked", sku: "D", skuKey: "d", counted: "yes" },
+  ]);
+  assert.equal(invalid.countedAmbiguous, 1);
+  assert.equal(invalid.wouldChange, 0);
+  const storedConflict = planGroupRepair([
+    { productId: "e", action: "BLOCKED", flow: "blocked", sku: "E", skuKey: "e", counted: true, group: "excluded" },
+  ]);
+  assert.equal(storedConflict.countedAmbiguous, 1);
+  assert.equal(storedConflict.changes.some((change) => change.updateKeys.includes("counted")), false);
+
+  const rows = auditedRows();
+  rows.find((entry) => entry.productId === "b-0").skuKey = "shared-blocked";
+  rows.find((entry) => entry.productId === "b-1").skuKey = "shared-blocked";
+  const production = planGroupRepair(rows, [{ skuKey: "dup-0", productId: "someone-else", status: "approved" }]);
+  const decision = evaluateRepairPlan(productionJob(new ObjectId()), production, { production: true, execute: false, scanningJobs: 0 });
+  assert.equal(production.countedAmbiguous, 2);
+  assert.equal(production.wouldChange, 25700);
+  assert.equal(decision.ok, false);
+  assert.equal(decision.checks.find((entry) => entry.id === "counted_present").pass, false);
+  assert.equal(decision.checks.find((entry) => entry.id === "counted_present").detail, "2");
+  assert.equal(decision.checks.filter((entry) => entry.id !== "counted_present" && entry.id !== "undecided_zero" && entry.id !== "lanes" && entry.id !== "actions_match_job").every((entry) => entry.pass), true);
 });
 
 test("the command defaults to a dry run and does not name a GINI call", () => {
@@ -249,6 +324,10 @@ test("dry run, concurrency, interruption, rollback, and status refresh stay on s
     assert.equal(dry.writesIssued, 0);
     assert.equal(dry.databaseWrites, false);
     assert.equal(dry.plan.wouldChange, 25700);
+    assert.equal(dry.plan.countedMissing, 45611);
+    assert.equal(dry.plan.countedAmbiguous, 0);
+    assert.equal(dry.plan.resolvedCanonical, 49534);
+    assert.equal(dry.plan.resolvedExcluded, 54);
     assert.equal(dry.plan.preservedBlockedMissing, 19911);
     assert.equal(dry.plan.blockedGroupFills, 0);
     assert.equal(dry.plan.confirmedGroupChanges.regular, 25697);
@@ -265,6 +344,9 @@ test("dry run, concurrency, interruption, rollback, and status refresh stay on s
     assert.deepEqual(await jobs.findOne({ _id: productionId }), beforeJob);
     assert.deepEqual(await items.findOne({ jobId: productionId, productId: "u-0" }), beforeItem);
     assert.equal((await items.findOne({ jobId: productionId, productId: "b-0" })).group, undefined);
+    assert.equal(Object.prototype.hasOwnProperty.call(await items.findOne({ jobId: productionId, productId: "u-0" }), "counted"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(await items.findOne({ jobId: productionId, productId: "b-0" }), "counted"), false);
+    assert.equal((await items.findOne({ jobId: productionId, productId: "e-0" })).counted, false);
     assert.equal((await items.findOne({ jobId: productionId, productId: "b-19911" })).group, "blocked");
     assert.deepEqual(await products.findOne({ _id: product._id }), product);
     assert.deepEqual(await owners.findOne({ _id: owner._id }), owner);
