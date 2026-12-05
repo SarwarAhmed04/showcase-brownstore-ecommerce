@@ -8,7 +8,9 @@
  *
  * Reads one product, its confirmed send, its create result, and its update
  * audits. Rebuilds the current payload with the production plan. Sends one GET
- * for SKU 1035-BLUE. No preview, no catalog scan, and no MongoDB or GINI write.
+ * for SKU 1035-BLUE. The category tree is not loaded, so mapping validation is
+ * not_checked. Saved category ids are still used for the payload hash.
+ * No preview, no catalog scan, and no MongoDB or GINI write.
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,7 +28,7 @@ import { loadEligibilityContext, taxonomyValuesForProduct } from "../utils/platf
 import { toResolvedProduct } from "../utils/productView.js";
 import { giniProductUpdatePath } from "../utils/giniProductUpdateContract.js";
 import { explainGiniPriceQuantityChange } from "../utils/giniProductUpdateContract.js";
-import { buildGiniPlanFromParts, giniPayloadHash, mappingFromTree } from "../utils/giniSyncEvaluate.js";
+import { buildGiniPlanFromParts, giniPayloadHash } from "../utils/giniSyncEvaluate.js";
 import { giniSkuKey, normalizeGiniItemCode } from "../utils/giniSyncOnePlan.js";
 import { createGetOnlyPerform } from "./giniSingleSkuVerification.js";
 
@@ -48,6 +50,31 @@ const COMPARED_FIELDS = Object.freeze([
   "is_visible",
   "images",
 ]);
+
+function numericId(value) {
+  const text = String(value ?? "").trim();
+  if (/^\d+$/.test(text)) return Number(text);
+  return text;
+}
+
+/**
+ * The diagnostic does not load the live category tree, so it cannot decide
+ * invalid_mapping. Saved ids stay in the payload exactly as the empty-tree
+ * result would have copied them, without that blocker.
+ */
+export function mappingWithoutCategoryTree(saved) {
+  const categoryId = String(saved?.categoryId || "").trim();
+  const subcategoryId = String(saved?.subcategoryId || "").trim();
+  if (!categoryId && !subcategoryId) {
+    return { status: "not_checked", blockers: [], category: null, subcategory: null };
+  }
+  return {
+    status: "not_checked",
+    blockers: [],
+    category: { id: numericId(categoryId), name: "" },
+    subcategory: { id: numericId(subcategoryId), name: "" },
+  };
+}
 
 export function parseHashDiagnosticArgs(argv) {
   const result = { confirmProduction: false, help: false, error: "" };
@@ -271,15 +298,16 @@ async function loadEvidence() {
   ]);
   const ownerIds = owners.filter((row) => giniSkuKey(row.itemCode) === skuKey).map((row) => String(row._id));
   const resolved = product ? toResolvedProduct(holdCatalogStock(product, eligibility.catalogBlocks)) : null;
+  const mapping = mappingWithoutCategoryTree(taxonomyValuesForProduct(product, eligibility));
   const plan = product ? buildGiniPlanFromParts({
     doc: product,
     resolved,
     priced: partnerPricePreview(product, rules),
     duplicateProductIds: ownerIds.length ? ownerIds : [String(product._id)],
-    mapping: mappingFromTree(taxonomyValuesForProduct(product, eligibility), []),
+    mapping,
     existing: null,
   }) : null;
-  return { product, sends, creates, audits, plan };
+  return { product, sends, creates, audits, plan, mappingValidation: mapping.status };
 }
 
 async function main() {
@@ -344,7 +372,8 @@ async function main() {
       giniProductId: HASH_DIAGNOSTIC_TARGET.giniProductId,
       live: { state: live.state, giniProductId: live.giniProductId, sku: live.sku, price: live.price, quantity: live.quantity },
       gates: writeGateSnapshot(process.env),
-      planBlockers: evidence.plan?.blockers || [],
+      mappingValidation: evidence.mappingValidation,
+      planBlockers: (evidence.plan?.blockers || []).filter((code) => code !== "invalid_mapping"),
       ...diagnosis,
     };
     process.stdout.write(`${sanitizeText(JSON.stringify(output, null, 2))}\n`);

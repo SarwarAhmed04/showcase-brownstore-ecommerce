@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
-import { giniPayloadHash } from "./utils/giniSyncEvaluate.js";
+import { giniPayloadHash, mappingFromTree } from "./utils/giniSyncEvaluate.js";
 import { giniProductUpdatePath } from "./utils/giniProductUpdateContract.js";
 import { createGetOnlyPerform } from "./scripts/giniSingleSkuVerification.js";
 import {
   HASH_DIAGNOSTIC_TARGET,
   compareNonPriceFields,
   diagnosePayloadHash,
+  mappingWithoutCategoryTree,
   parseHashDiagnosticArgs,
   liveIdentityMatches,
   readDiagnosticProduct,
@@ -48,6 +49,30 @@ function audit(preserved) {
     changes: [{ field: "price", old: 2250, new: 2500 }],
   };
 }
+
+test("an unloaded category tree is not_checked and the saved ids stay in the hash", () => {
+  const saved = { categoryId: "7", subcategoryId: "70" };
+  const mapping = mappingWithoutCategoryTree(saved);
+  const emptyTree = mappingFromTree(saved, []);
+  assert.equal(mapping.status, "not_checked");
+  assert.deepEqual(mapping.blockers, []);
+  assert.equal(emptyTree.blockers.includes("invalid_mapping"), true);
+  assert.equal(mapping.category.id, emptyTree.category.id);
+  assert.equal(mapping.subcategory.id, emptyTree.subcategory.id);
+  const current = payload({ category_id: mapping.category.id, subcategory_id: mapping.subcategory.id });
+  const preserved = giniPayloadHash(payload({ price: TARGET.restoredPrice, category_id: 7, subcategory_id: 70 }));
+  assert.equal(giniPayloadHash(restorePriceQuantity(current, TARGET.restoredPrice, TARGET.quantity)), preserved);
+  assert.notEqual(giniPayloadHash(payload({ category_id: null, subcategory_id: null })), preserved);
+  assert.equal(mappingWithoutCategoryTree(null).status, "not_checked");
+  assert.equal(mappingWithoutCategoryTree(null).category, null);
+  const source = fs.readFileSync(new URL("./scripts/giniPayloadHashDiagnostic.js", import.meta.url), "utf8");
+  assert.equal(source.includes("mappingFromTree"), false);
+  assert.equal(source.includes("fetchGiniCategoryTree"), false);
+  assert.equal(source.includes("/api/v2.0/third-party/categories"), false);
+  assert.equal(source.includes("updateOne"), false);
+  assert.equal(source.includes("deleteMany"), false);
+  assert.equal(source.includes("performGiniJsonRequest"), false);
+});
 
 test("a live id or SKU mismatch is not accepted", () => {
   assert.equal(liveIdentityMatches({ state: "found", giniProductId: TARGET.giniProductId, sku: TARGET.sku }), true);
