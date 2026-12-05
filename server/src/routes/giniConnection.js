@@ -14,6 +14,7 @@ import {
   pauseGiniSyncAll,
   resumeGiniSyncAll,
   startGiniChangedPreview,
+  startGiniSingleSkuChangedPreview,
   reconcileStoredGiniPreview,
   runGiniSuccessorPreview,
   runGiniSyncPreview,
@@ -263,6 +264,19 @@ giniConnectionRouter.post("/platforms/gini/sync-all/changed-preview", async (_re
     res.json(assertNoSecretLeak(await startGiniChangedPreview(), ""));
   } catch (err) {
     fail(res, err, "Failed to preview GINI changes");
+  }
+});
+
+giniConnectionRouter.post("/platforms/gini/sync-all/changed-preview/single", async (req, res) => {
+  try {
+    const body = req.body || {};
+    res.json(assertNoSecretLeak(await startGiniSingleSkuChangedPreview({
+      sku: body.sku,
+      productId: body.productId,
+      giniProductId: body.giniProductId,
+    }), ""));
+  } catch (err) {
+    fail(res, err, "Failed to preview the single GINI change");
   }
 });
 

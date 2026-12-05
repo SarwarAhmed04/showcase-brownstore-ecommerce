@@ -2660,6 +2660,73 @@ async function inspectChangedSend(saved, shared, snapshots) {
   };
 }
 
+export const SINGLE_SKU_CHANGED_PREVIEW = Object.freeze({
+  sku: "1035-BLUE",
+  productId: "6adcf9b39dedbaa3dd56914a",
+  giniProductId: "602394",
+  confirmedPrice: 2250,
+  plannedPrice: 2500,
+  quantity: 20,
+});
+
+export function assertSingleSkuChangedPreviewTarget({ sku = "", productId = "", giniProductId = "" } = {}) {
+  const target = SINGLE_SKU_CHANGED_PREVIEW;
+  if (normalizeGiniItemCode(sku) !== target.sku) return "sku_not_allowed";
+  if (String(productId || "") !== target.productId) return "product_not_allowed";
+  if (String(giniProductId || "") !== target.giniProductId) return "gini_product_not_allowed";
+  return "";
+}
+
+function changedPreviewStoredRow(row) {
+  return {
+    sku: row.sku || "",
+    skuKey: row.skuKey || "",
+    productId: row.productId || "",
+    classification: row.classification || "",
+    code: row.code || "",
+    giniProductId: row.giniProductId || "",
+    liveGiniProductId: row.liveGiniProductId || "",
+    savedHash: row.savedHash || "",
+    currentHash: row.currentHash || "",
+    changes: row.changes || [],
+    updateChanges: row.updateChanges || [],
+    updateEligible: row.updateEligible === true,
+    updateBlocker: row.updateBlocker || "",
+    identityMatched: row.identityMatched === true,
+    remoteImages: row.remoteImages || [],
+    sourceImages: row.sourceImages || [],
+    imageSelectionRequired: row.imageSelectionRequired === true,
+  };
+}
+
+export function singleSkuChangedPreviewDecision(row, confirmed = null) {
+  const target = SINGLE_SKU_CHANGED_PREVIEW;
+  if (!row) return { ok: false, reason: "preview_row_missing" };
+  if (giniSkuKey(row.sku) !== giniSkuKey(target.sku)) return { ok: false, reason: "sku_mismatch" };
+  if (String(row.productId || "") !== target.productId) return { ok: false, reason: "product_mismatch" };
+  if (String(row.giniProductId || "") !== target.giniProductId) return { ok: false, reason: "gini_id_mismatch" };
+  if (row.classification !== "CHANGED") return { ok: false, reason: row.code || "not_changed" };
+  if (row.identityMatched !== true) return { ok: false, reason: "identity_not_matched" };
+  if (row.updateEligible !== true) return { ok: false, reason: row.updateBlocker || "not_update_eligible" };
+  const updates = Array.isArray(row.updateChanges) ? row.updateChanges : [];
+  const price = updates.find((item) => item?.field === "price");
+  if (updates.length !== 1 || !price || updates.some((item) => item?.field === "quantity")) {
+    return { ok: false, reason: "not_price_only" };
+  }
+  if (Number(price.old) !== target.confirmedPrice || Number(price.new) !== target.plannedPrice) {
+    return { ok: false, reason: "price_values_mismatch" };
+  }
+  if (Number(confirmed?.quantity) !== target.quantity) return { ok: false, reason: "quantity_not_confirmed" };
+  if ((row.changes || []).some((item) => item?.field === "quantity")) return { ok: false, reason: "quantity_changed" };
+  return { ok: true, reason: "" };
+}
+
+export function changedPreviewSnapshotUsable(snapshot, now = Date.now()) {
+  if (!snapshot?.expiresAt || !snapshot.signature || !Array.isArray(snapshot.rows)) return false;
+  if (new Date(snapshot.expiresAt).getTime() <= now) return false;
+  return giniChangedPreviewSignature(snapshot.rows) === snapshot.signature;
+}
+
 async function finishChangedPreview(jobId, rows) {
   if (!rows.length) {
     await GiniChangedPreviewJob.updateOne({ _id: jobId, status: { $in: CHANGED_PREVIEW_ACTIVE } }, {
@@ -2686,25 +2753,7 @@ async function finishChangedPreview(jobId, rows) {
     partner: "gini",
     signature: previewSignature,
     expiresAt,
-    rows: rows.map((row) => ({
-      sku: row.sku,
-      skuKey: row.skuKey,
-      productId: row.productId,
-      classification: row.classification,
-      code: row.code,
-      giniProductId: row.giniProductId,
-      liveGiniProductId: row.liveGiniProductId,
-      savedHash: row.savedHash,
-      currentHash: row.currentHash,
-      changes: row.changes,
-      updateChanges: row.updateChanges,
-      updateEligible: row.updateEligible,
-      updateBlocker: row.updateBlocker,
-      identityMatched: row.identityMatched,
-      remoteImages: row.remoteImages || [],
-      sourceImages: row.sourceImages || [],
-      imageSelectionRequired: row.imageSelectionRequired === true,
-    })),
+    rows: rows.map(changedPreviewStoredRow),
   });
   await GiniChangedPreviewJob.updateOne({ _id: jobId, status: { $in: CHANGED_PREVIEW_ACTIVE } }, {
     $set: {
@@ -2723,6 +2772,142 @@ async function finishChangedPreview(jobId, rows) {
       message: "Changed Preview finished. No GINI products were sent or updated.",
     },
   });
+}
+
+function singleSkuPreviewResult(snapshot, row) {
+  const target = SINGLE_SKU_CHANGED_PREVIEW;
+  return {
+    ok: true,
+    readOnly: true,
+    dryRun: true,
+    sentToGini: 0,
+    giniWrites: 0,
+    writesEnabled: false,
+    updateWritesEnabled: giniUpdateWritesEnabled(),
+    sendAuthorized: false,
+    scope: "single",
+    previewId: String(snapshot._id),
+    previewSignature: snapshot.signature,
+    expiresAt: snapshot.expiresAt,
+    sku: target.sku,
+    productId: target.productId,
+    giniProductId: target.giniProductId,
+    classification: row.classification,
+    updateEligible: true,
+    identityMatched: true,
+    updateChanges: row.updateChanges,
+    quantity: target.quantity,
+    provesRemoteChange: false,
+    message: "Single-SKU Changed Preview finished. No GINI product was sent or updated.",
+  };
+}
+
+/**
+ * Read-only GINI check for the one pilot SKU.
+ * It writes one Changed Preview snapshot and does not replace another preview job.
+ */
+export async function startGiniSingleSkuChangedPreview({ sku = "", productId = "", giniProductId = "" } = {}) {
+  const targetError = assertSingleSkuChangedPreviewTarget({ sku, productId, giniProductId });
+  if (targetError) {
+    throw new GiniBulkError("This Changed Preview accepts only SKU 1035-BLUE.", { status: 409, code: targetError });
+  }
+  if (await changedPreviewIsActive()) {
+    throw new GiniBulkError("A Changed Preview is already running. The single-SKU preview was not started.", {
+      status: 409,
+      code: "changed_preview_active",
+    });
+  }
+  const target = SINGLE_SKU_CHANGED_PREVIEW;
+  const skuKey = giniSkuKey(target.sku);
+  const sends = await GiniSyncSendState.find({
+    partner: "gini",
+    $or: [{ skuKey }, { productId: target.productId }, { giniProductId: target.giniProductId }],
+  })
+    .select("productId sku skuKey giniProductId payloadHash createPayloadHash")
+    .lean();
+  if (!sends.length) {
+    throw new GiniBulkError("The confirmed GINI send for this SKU was not found.", { status: 409, code: "no_confirmed_send" });
+  }
+  if (sends.length !== 1) {
+    throw new GiniBulkError("More than one confirmed send matches this SKU. Nothing was previewed.", {
+      status: 409,
+      code: "duplicate_send",
+    });
+  }
+  const send = sends[0];
+  const sendMatches = giniSkuKey(send.sku) === skuKey
+    && String(send.productId || "") === target.productId
+    && String(send.giniProductId || "") === target.giniProductId
+    && Boolean(send.payloadHash);
+  if (!sendMatches) {
+    throw new GiniBulkError("The confirmed send does not match this SKU, product, and GINI id.", {
+      status: 409,
+      code: "send_mismatch",
+    });
+  }
+  const product = mongoose.isValidObjectId(target.productId) ? await Product.findById(target.productId).lean() : null;
+  if (!product || giniSkuKey(product.itemCode) !== skuKey) {
+    throw new GiniBulkError("The BrownStore product for this SKU was not found.", { status: 409, code: "product_not_found" });
+  }
+  const connection = await getGiniConnectionPublic();
+  if (connection.secretUnreadable) {
+    throw new GiniBulkError(GINI_SECRET_UNREADABLE_MESSAGE, { status: 409, code: "secret_unreadable" });
+  }
+  if (connection.status !== "connected") {
+    throw new GiniBulkError("Connect GINI API first.", { status: 409, code: "connection_required" });
+  }
+  const live = await fetchGiniCategoryTree();
+  if (live.connectionRequired) {
+    throw new GiniBulkError("Connect GINI API first.", { status: 409, code: "connection_required" });
+  }
+  const [rules, eligibility, owners, snapshots, protectedVariantSkuKeys] = await Promise.all([
+    Commission.find({ partner: "gini", isActive: { $ne: false } }).lean(),
+    loadEligibilityContext("gini"),
+    loadFreshSkuOwnerIds(target.sku),
+    loadConfirmedFieldSnapshots([send]),
+    loadProtectedVariantSkuKeys(),
+  ]);
+  const shared = {
+    rules,
+    eligibility,
+    categories: live.categories || [],
+    skuOwners: new Map([[skuKey, owners]]),
+    productsById: new Map([[String(product._id), product]]),
+    mappingCache: new Map(),
+    lookupCache: new Map(),
+    apiDown: "",
+    protectedVariantSkuKeys,
+  };
+  const inspected = await inspectChangedSend(send, shared, snapshots);
+  if (inspected.rateLimited) {
+    throw new GiniBulkError("GINI rate limited the single-SKU preview. Nothing was saved.", {
+      status: 429,
+      code: "rate_limited",
+    });
+  }
+  const confirmed = snapshots.get(confirmedFieldSnapshotKey(send.skuKey || send.sku, send.giniProductId, send.payloadHash)) || null;
+  const decision = singleSkuChangedPreviewDecision(inspected.row, confirmed);
+  if (!decision.ok) {
+    throw new GiniBulkError("This single-SKU Changed Preview is not an eligible price-only update.", {
+      status: 409,
+      code: decision.reason,
+    });
+  }
+  const storedRows = [changedPreviewStoredRow(inspected.row)];
+  const signature = giniChangedPreviewSignature(storedRows);
+  const expiresAt = new Date(Date.now() + GINI_CHANGED_PREVIEW_TTL_MS);
+  const saved = await GiniChangedPreviewSnapshot.create({
+    partner: "gini",
+    signature,
+    expiresAt,
+    rows: storedRows,
+  });
+  const fresh = await GiniChangedPreviewSnapshot.findById(saved._id).lean();
+  if (!changedPreviewSnapshotUsable(fresh) || fresh.rows.length !== 1) {
+    await GiniChangedPreviewSnapshot.deleteOne({ _id: saved._id });
+    throw new GiniBulkError("The single-SKU preview snapshot was not intact.", { status: 409, code: "preview_not_intact" });
+  }
+  return singleSkuPreviewResult(fresh, fresh.rows[0]);
 }
 
 async function scanChangedPreview(jobId, generation) {
