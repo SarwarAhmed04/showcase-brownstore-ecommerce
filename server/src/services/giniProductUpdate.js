@@ -20,7 +20,9 @@ import {
   explainGiniPriceQuantityChange,
   giniChangedPreviewSignature,
   giniPartialUpdateBody,
+  giniPilotUpdateViolation,
   giniProductUpdatePath,
+  GINI_PILOT_UPDATE,
   GINI_PRODUCT_UPDATE_CONTENT_TYPE,
   GINI_PRODUCT_UPDATE_METHOD,
   sameUpdateChanges,
@@ -38,6 +40,7 @@ const ACTIVE_CREATE = ["preview_running", "running", "paused", "auth_failed", "r
 const OPEN_AUDIT = ["pending", "uncertain", "rate_limited"];
 
 let beforeSend = null;
+let pilotLock = true;
 
 export class GiniUpdateError extends Error {
   constructor(message, { status = 400, code = "gini_update_error" } = {}) {
@@ -56,8 +59,17 @@ export function setGiniUpdateBeforeSend(fn) {
   beforeSend = typeof fn === "function" ? fn : null;
 }
 
+export function giniPilotLockEnabled() {
+  return pilotLock;
+}
+
+export function setGiniPilotLockForTests(enabled) {
+  pilotLock = enabled !== false;
+}
+
 export function resetGiniUpdateForTests() {
   beforeSend = null;
+  pilotLock = true;
 }
 
 function safeText(value) {
@@ -419,6 +431,9 @@ async function executeUpdate(job) {
     return resultOf(current, { ok: false, code: "paused", message: "The GINI update is paused. Nothing was sent." });
   }
   const prepared = await loadPrepared(current);
+  if (pilotLock && normalizeGiniItemCode(prepared.sku) !== GINI_PILOT_UPDATE.sku) {
+    fail("This pilot can update only SKU 1035-BLUE.", "pilot_sku_not_allowed", 409);
+  }
   const imageHold = await GiniProductUpdateAudit.findOne({
     partner: "gini",
     skuKey: prepared.skuKey,
@@ -460,7 +475,7 @@ async function executeUpdate(job) {
     const live = await readLiveProduct(prepared.sku);
     if (live.state === "auth") fail(live.message || "GINI rejected the reconciliation lookup.", "auth_failed", 401);
     if (live.state === "rate_limited") fail(live.message || "GINI rate limited the reconciliation lookup.", "rate_limited", 429);
-    const settled = await settleOpenAudit(pending, live, { allowContinue: true });
+    const settled = await settleOpenAudit(pending, live, { allowContinue: !pilotLock });
     if (settled.done) {
       const finished = await markJob(current._id, {
         status: settled.ok ? "completed" : "uncertain",
@@ -482,6 +497,31 @@ async function executeUpdate(job) {
           ? "The earlier update was confirmed from the live GINI product. No second PUT was sent."
           : "The earlier update could not be confirmed. No second PUT was sent.",
       });
+    }
+  }
+
+  if (pilotLock) {
+    const liveNow = await readLiveProduct(prepared.sku);
+    const violation = giniPilotUpdateViolation({
+      sku: prepared.sku,
+      productId: String(prepared.doc._id),
+      giniProductId: prepared.giniProductId,
+      changes: prepared.explained.changes,
+      rawBody: prepared.rawBody,
+      live: liveNow,
+    });
+    if (violation) fail("The live GINI product does not match this pilot price update. Nothing was sent.", violation, 409);
+    const claimedPreview = await GiniChangedPreviewSnapshot.updateOne(
+      {
+        _id: current.previewId,
+        partner: "gini",
+        signature: current.previewSignature,
+        pilotUpdateClaimedAt: null,
+      },
+      { $set: { pilotUpdateClaimedAt: new Date() } }
+    );
+    if (!claimedPreview.matchedCount) {
+      fail("This signed preview was already used. No second PUT was sent.", "pilot_preview_used", 409);
     }
   }
 
@@ -742,6 +782,9 @@ export async function startGiniChangedSync({
   }
   if (!Array.isArray(expectedChanges) || !expectedChanges.length) {
     fail("Confirm the exact changed fields before updating.", "confirm_required", 400);
+  }
+  if (pilotLock && normalized !== GINI_PILOT_UPDATE.sku) {
+    fail("This pilot can update only SKU 1035-BLUE.", "pilot_sku_not_allowed", 409);
   }
   const skuKey = giniSkuKey(normalized);
   const job = await GiniProductUpdateJob.create({

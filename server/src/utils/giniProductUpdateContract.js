@@ -35,6 +35,15 @@ export const GINI_PUT_DOCUMENTED_FIELDS = Object.freeze([
   "delete_images",
 ]);
 export const GINI_CHANGED_SYNC_FIELDS = Object.freeze(["price", "quantity"]);
+export const GINI_PILOT_UPDATE = Object.freeze({
+  sku: "1035-BLUE",
+  productId: "6adcf9b39dedbaa3dd56914a",
+  giniProductId: "602394",
+  confirmedPrice: 2250,
+  plannedPrice: 2500,
+  quantity: 20,
+});
+export const GINI_PILOT_UPDATE_BODY = '{"price":2500}';
 export const GINI_IMAGE_LIMIT = 10;
 export const GINI_IMAGE_REPLACEMENT_METHOD = "POST";
 export const GINI_IMAGE_FORM_METHOD = "PUT";
@@ -107,6 +116,23 @@ export function explainGiniPriceQuantityChange({ savedHash, currentPayload, save
     previousHash,
     confirmFullHash: hashExplained,
   };
+}
+
+export function giniPilotUpdateViolation({ sku, productId, giniProductId, changes, rawBody, live } = {}) {
+  const target = GINI_PILOT_UPDATE;
+  if (normalizeGiniItemCode(sku) !== target.sku) return "pilot_sku_not_allowed";
+  if (String(productId || "") !== target.productId) return "pilot_product_not_allowed";
+  if (String(giniProductId || "") !== target.giniProductId) return "pilot_gini_id_not_allowed";
+  if (!sameUpdateChanges(changes, [{ field: "price", old: target.confirmedPrice, new: target.plannedPrice }])) {
+    return "pilot_change_rejected";
+  }
+  if (String(rawBody || "") !== GINI_PILOT_UPDATE_BODY) return "pilot_body_rejected";
+  if (!live || live.state !== "found") return "pilot_live_unverified";
+  if (String(live.giniProductId || "") !== target.giniProductId) return "pilot_live_id_mismatch";
+  if (normalizeGiniItemCode(live.sku) !== target.sku) return "pilot_live_sku_mismatch";
+  if (live.priceKnown !== true || Number(live.price) !== target.confirmedPrice) return "pilot_live_price_mismatch";
+  if (live.quantityKnown !== true || Number(live.quantity) !== target.quantity) return "pilot_live_quantity_mismatch";
+  return "";
 }
 
 export function sameUpdateChanges(left, right) {

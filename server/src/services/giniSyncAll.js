@@ -37,6 +37,7 @@ import {
   giniPartialUpdateBody,
   giniProductUpdatePath,
   GINI_CHANGED_PREVIEW_TTL_MS,
+  GINI_PILOT_UPDATE,
   GINI_PRODUCT_UPDATE_CONTENT_TYPE,
   GINI_PRODUCT_UPDATE_METHOD,
 } from "../utils/giniProductUpdateContract.js";
@@ -2660,14 +2661,7 @@ async function inspectChangedSend(saved, shared, snapshots) {
   };
 }
 
-export const SINGLE_SKU_CHANGED_PREVIEW = Object.freeze({
-  sku: "1035-BLUE",
-  productId: "6adcf9b39dedbaa3dd56914a",
-  giniProductId: "602394",
-  confirmedPrice: 2250,
-  plannedPrice: 2500,
-  quantity: 20,
-});
+export const SINGLE_SKU_CHANGED_PREVIEW = GINI_PILOT_UPDATE;
 
 export function assertSingleSkuChangedPreviewTarget({ sku = "", productId = "", giniProductId = "" } = {}) {
   const target = SINGLE_SKU_CHANGED_PREVIEW;

@@ -42,6 +42,7 @@ import {
   pauseGiniChangedSync,
   resetGiniUpdateForTests,
   resumeGiniChangedSync,
+  setGiniPilotLockForTests,
   setGiniUpdateBeforeSend,
   startGiniChangedSync,
   stopGiniChangedSync,
@@ -496,6 +497,7 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
 
   beforeEach(async () => {
     resetGiniUpdateForTests();
+    setGiniPilotLockForTests(false);
     disableUpdateWrites();
     delete process.env.GINI_BULK_WRITES_ENABLED;
     delete process.env.GINI_ALLOW_LIVE_BULK_WRITES;

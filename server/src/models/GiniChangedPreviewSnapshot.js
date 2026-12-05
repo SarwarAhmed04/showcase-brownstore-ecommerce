@@ -37,6 +37,7 @@ const giniChangedPreviewSnapshotSchema = new mongoose.Schema(
     partner: { type: String, required: true, default: "gini", index: true },
     signature: { type: String, required: true },
     expiresAt: { type: Date, required: true },
+    pilotUpdateClaimedAt: { type: Date, default: null },
     rows: { type: [rowSchema], default: () => [] },
   },
   { timestamps: true }

@@ -33,7 +33,7 @@ import {
   giniImageWritesEnabled,
 } from "./utils/giniProductUpdateContract.js";
 import { runGiniChangedPreview } from "./services/giniSyncAll.js";
-import { startGiniChangedSync } from "./services/giniProductUpdate.js";
+import { setGiniPilotLockForTests, startGiniChangedSync } from "./services/giniProductUpdate.js";
 import {
   buildGiniImageReplacementForm,
   reconcileGiniImageReplacement,
@@ -474,6 +474,7 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
   });
 
   after(async () => {
+    setGiniPilotLockForTests(true);
     disableImageWrites();
     delete process.env.GINI_UPDATE_WRITES_ENABLED;
     delete process.env.GINI_ALLOW_LIVE_UPDATE_WRITES;
@@ -486,6 +487,7 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
   });
 
   beforeEach(async () => {
+    setGiniPilotLockForTests(false);
     disableImageWrites();
     delete process.env.GINI_UPDATE_WRITES_ENABLED;
     delete process.env.GINI_ALLOW_LIVE_UPDATE_WRITES;
