@@ -110,20 +110,27 @@ export async function loadConfirmedFieldSnapshots(sends) {
       .lean(),
   ]);
   for (const send of list) {
-    const currentHash = String(send.payloadHash || "");
-    const matching = rows.filter((row) => sameProduct(row, send) && CREATE_CLASSIFICATIONS.has(row.classification) && String(row.payloadHash || "") === currentHash);
-    const exact = earliest(matching);
-    const baseline = exact || createBaseline(rows, send);
-    if (!baseline) continue;
-    const relatedAudits = audits.filter(
-      (audit) => String(audit.giniProductId || "") === String(send.giniProductId || "") && String(audit.skuKey || "") === String(send.skuKey || "")
-    );
-    const applicable = exact ? relatedAudits.filter((audit) => audit.confirmsPayloadHash === false) : relatedAudits;
-    const snapshot = applyConfirmedAudits(baseline, applicable);
+    const snapshot = confirmedFieldsFromRecords(send, rows, audits);
     if (!snapshot) continue;
-    snapshots.set(confirmedFieldSnapshotKey(send.skuKey || send.sku, send.giniProductId, currentHash), snapshot);
+    snapshots.set(confirmedFieldSnapshotKey(send.skuKey || send.sku, send.giniProductId, send.payloadHash), snapshot);
   }
   return snapshots;
+}
+
+/** Confirmed price and quantity from create rows and audits already loaded for one send. */
+export function confirmedFieldsFromRecords(send, creates, audits) {
+  if (!send?.giniProductId || !send?.payloadHash) return null;
+  const currentHash = String(send.payloadHash || "");
+  const rows = Array.isArray(creates) ? creates : [];
+  const matching = rows.filter((row) => sameProduct(row, send) && CREATE_CLASSIFICATIONS.has(row.classification) && String(row.payloadHash || "") === currentHash);
+  const exact = earliest(matching);
+  const baseline = exact || createBaseline(rows, send);
+  if (!baseline) return null;
+  const relatedAudits = (Array.isArray(audits) ? audits : []).filter(
+    (audit) => String(audit.giniProductId || "") === String(send.giniProductId || "") && String(audit.skuKey || "") === String(send.skuKey || "")
+  );
+  const applicable = exact ? relatedAudits.filter((audit) => audit.confirmsPayloadHash === false) : relatedAudits;
+  return applyConfirmedAudits(baseline, applicable);
 }
 
 export async function confirmedFieldsForSend(send) {
