@@ -34,6 +34,35 @@ export const SINGLE_SKU_TARGET = Object.freeze({
   quantity: 20,
 });
 
+/** Fields resolveBrownStorePrice and winningCommission read. sellingPrice is derived and is not a source. */
+export const PRODUCT_READ_PROJECTION = Object.freeze({
+  itemCode: 1,
+  isActive: 1,
+  price: 1,
+  discountPrice: 1,
+  ibsherDiscountPrice: 1,
+  overrides: 1,
+  variants: 1,
+  brand: 1,
+  category: 1,
+  subCategory: 1,
+  collectionName: 1,
+  createdBy: 1,
+  name: 1,
+  description: 1,
+});
+
+function integerPrice(value) {
+  if (typeof value !== "number" || !Number.isInteger(value)) return null;
+  return value;
+}
+
+/** Same partner price as Unified Preview. A missing price stays null and is never reported as 0. */
+export function recomputedGiniPrice(product, rules) {
+  if (!product) return null;
+  return integerPrice(partnerPricePreview(product, rules)?.price);
+}
+
 const WRITE_GATES = Object.freeze([
   "GINI_BULK_WRITES_ENABLED",
   "GINI_ALLOW_LIVE_BULK_WRITES",
@@ -231,6 +260,7 @@ export function assessSingleSkuVerification({
     if (lane.previousPrice !== target.confirmedPrice || lane.nextPrice !== target.plannedPrice) block(blockers, "price_values_mismatch");
     if (lane.previousQuantity !== target.quantity || lane.nextQuantity !== target.quantity) block(blockers, "quantity_values_mismatch");
   }
+  if (recomputed && recomputed.price == null) block(blockers, "recomputed_price_unavailable");
   if (recomputed?.price != null && recomputed.price !== target.plannedPrice) block(blockers, "recomputed_price_mismatch");
   if (recomputed?.quantity != null && recomputed.quantity !== target.quantity) block(blockers, "recomputed_quantity_mismatch");
 
@@ -369,7 +399,7 @@ async function loadEvidence(db) {
   const jobs = readCollection(db, "ginisyncjobs");
   const commissions = readCollection(db, "commissions");
   const [product, previewItem, sendRows, ownerRows, parent, image, createRows, fieldAudits, rules, activeCreate, snapshot] = await Promise.all([
-    products.findOne({ _id: productId }, { projection: { itemCode: 1, isActive: 1, sellingPrice: 1, variants: 1, brand: 1, name: 1, description: 1 }, maxTimeMS: QUERY_MS }),
+    products.findOne({ _id: productId }, { projection: PRODUCT_READ_PROJECTION, maxTimeMS: QUERY_MS }),
     items.findOne({ jobId, productId: target.productId }, { projection: { productId: 1, sku: 1, skuKey: 1, flow: 1, group: 1, counted: 1, action: 1, giniProductId: 1, price: 1, quantity: 1, children: 1 }, maxTimeMS: QUERY_MS }),
     sends.find({ $or: [{ skuKey }, { productId: target.productId }, { giniProductId: target.giniProductId }] }, { projection: { productId: 1, sku: 1, skuKey: 1, giniProductId: 1, payloadHash: 1, createPayloadHash: 1, jobId: 1 }, maxTimeMS: QUERY_MS }).toArray(),
     products.find({ itemCode: { $regex: `^${target.sku.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" } }, { projection: { _id: 1, itemCode: 1 }, maxTimeMS: QUERY_MS }).toArray(),
@@ -404,7 +434,7 @@ async function loadEvidence(db) {
       variants: product.variants || [],
     } : null,
     recomputed: product ? {
-      price: Number.isInteger(Number(priced?.price)) ? Number(priced.price) : null,
+      price: recomputedGiniPrice(product, rules),
       quantity: Number.isInteger(Number(resolved?.stock)) ? Number(resolved.stock) : null,
       simple: simple?.simple === true,
       inactive: resolved?.isActive === false,

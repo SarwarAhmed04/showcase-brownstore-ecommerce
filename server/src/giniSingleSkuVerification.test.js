@@ -4,11 +4,13 @@ import test from "node:test";
 import { isGiniHistoricalHoldSku } from "./utils/giniHistoricalHold.js";
 import { giniProductUpdatePath } from "./utils/giniProductUpdateContract.js";
 import {
+  PRODUCT_READ_PROJECTION,
   SINGLE_SKU_TARGET,
   assessSingleSkuVerification,
   createGetOnlyPerform,
   parseSingleSkuArgs,
   readSingleGiniProduct,
+  recomputedGiniPrice,
 } from "./scripts/giniSingleSkuVerification.js";
 
 const SCRIPT_PATH = new URL("./scripts/giniSingleSkuVerification.js", import.meta.url);
@@ -187,6 +189,43 @@ test("unchanged local fields and a non-regular preview row do not qualify", () =
   assert.equal(noSend.requirements.confirmedSend, false);
   assert.equal(noSend.blockers.includes("no_confirmed_send"), true);
   assert.equal(noSend.refused, true);
+});
+
+test("a missing regular price stays unresolved and a different recomputed price still mismatches", () => {
+  assert.equal(PRODUCT_READ_PROJECTION.price, 1);
+  assert.equal(PRODUCT_READ_PROJECTION.overrides, 1);
+  assert.equal(PRODUCT_READ_PROJECTION.ibsherDiscountPrice, 1);
+  assert.equal(PRODUCT_READ_PROJECTION.createdBy, 1);
+  assert.equal(Object.hasOwn(PRODUCT_READ_PROJECTION, "sellingPrice"), false);
+  const stored = {
+    _id: TARGET.productId,
+    itemCode: TARGET.sku,
+    price: 2500,
+    discountPrice: 1800,
+    variants: [{ sku: TARGET.sku, price: 2500, sizes: [{ stockQuantity: 20 }] }],
+  };
+  assert.equal(recomputedGiniPrice(stored, []), 2500);
+  const omittedRegularPrice = { ...stored, sellingPrice: 2500 };
+  delete omittedRegularPrice.price;
+  assert.equal(recomputedGiniPrice(omittedRegularPrice, []), null);
+  const overridden = { ...stored, price: 3000, overrides: { price: 2500 } };
+  assert.equal(recomputedGiniPrice(overridden, []), 2500);
+  const commissioned = recomputedGiniPrice(
+    { ...stored, price: 2000, category: { _id: "cat-1" } },
+    [{ partner: "gini", isActive: true, scope: "category", targetId: "cat-1", percentage: 25 }]
+  );
+  assert.equal(commissioned, 2500);
+  const unavailable = assessSingleSkuVerification(evidence({
+    recomputed: { price: null, quantity: 20, simple: true, inactive: false },
+  }));
+  assert.equal(unavailable.blockers.includes("recomputed_price_unavailable"), true);
+  assert.equal(unavailable.blockers.includes("recomputed_price_mismatch"), false);
+  assert.equal(unavailable.ok, false);
+  const zero = assessSingleSkuVerification(evidence({
+    recomputed: { price: 0, quantity: 20, simple: true, inactive: false },
+  }));
+  assert.equal(zero.blockers.includes("recomputed_price_mismatch"), true);
+  assert.equal(zero.ok, false);
 });
 
 test("the GINI reader allows one exact GET and refuses another method or path", async () => {
