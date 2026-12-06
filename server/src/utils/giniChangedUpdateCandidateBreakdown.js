@@ -4,6 +4,10 @@
  */
 const UPDATE_CANDIDATES = new Set(["local_price", "local_quantity", "local_price_and_quantity"]);
 
+export function isLocalUpdateCandidate(row) {
+  return UPDATE_CANDIDATES.has(row?.candidate);
+}
+
 export function emptyCandidateBreakdown() {
   return {
     totalCandidates: 0,
@@ -34,7 +38,7 @@ function uniqueCodes(blockers) {
 
 /** Count one classified row only when it is a local price or quantity candidate. */
 export function accumulateCandidateBreakdown(state, row) {
-  if (!state || !row || !UPDATE_CANDIDATES.has(row.candidate)) return state;
+  if (!state || !isLocalUpdateCandidate(row)) return state;
   state.totalCandidates += 1;
   if (row.candidate === "local_price") state.priceOnly += 1;
   else if (row.candidate === "local_quantity") state.quantityOnly += 1;
