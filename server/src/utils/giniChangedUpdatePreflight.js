@@ -220,6 +220,7 @@ function assertForwardBatch(sends, afterId) {
 /**
  * Counts one _id batch at a time. Callers must page sends with `_id > afterId`,
  * sorted ascending, and must not return more than `batchSize` rows.
+ * `onRow` runs only after a row is counted. A callback error is not an inspection error.
  */
 export async function runChangedUpdatePreflight({
   readSendBatch,
@@ -231,6 +232,7 @@ export async function runChangedUpdatePreflight({
   eligibility = null,
   protectedVariantSkuKeys = new Set(),
   classify = classifyLocalChangedUpdate,
+  onRow = null,
   batchSize = PREFLIGHT_BATCH_SIZE,
 } = {}) {
   if (!Number.isInteger(batchSize) || batchSize < PREFLIGHT_BATCH_MIN || batchSize > PREFLIGHT_BATCH_MAX) {
@@ -264,8 +266,9 @@ export async function runChangedUpdatePreflight({
     counts.totalConfirmedSends += sends.length;
     for (const send of sends) {
       counts.identityUnverified += 1;
+      let row = null;
       try {
-        accumulatePreflightRow(counts, classify({
+        row = classify({
           send,
           product: byId.get(String(send?.productId || "")) || null,
           creates,
@@ -274,10 +277,13 @@ export async function runChangedUpdatePreflight({
           eligibility,
           ownerRows,
           protectedVariantSkuKeys,
-        }));
+        });
+        accumulatePreflightRow(counts, row);
       } catch {
         counts.inspectionErrors += 1;
+        row = null;
       }
+      if (row && onRow) onRow(row);
     }
     afterId = sends[sends.length - 1]._id;
     if (sends.length < batchSize) break;
