@@ -37,7 +37,7 @@ function wholeNumber(value) {
   return Number.isInteger(number) ? number : null;
 }
 
-function passesLocalSampleGates(row, owners, parentOwner, unreadable) {
+export function passesLocalSampleGates(row, owners, parentOwner, unreadable) {
   if (!isLocalUpdateCandidate(row) || row.duplicateOwnership === "duplicate" || row.locallyBlocked === true) return false;
   if (row.multiColor === true || row.oneColor !== true) return false;
   if (!row.productId || !row.skuKey || !row.giniProductId || !row.categoryId || !row.subcategoryId) return false;
