@@ -47,6 +47,7 @@ export function createOwnerIndex(wantedKeys, validId = null) {
     owners: new Map(),
     unreadable: new Set(),
     validId: typeof validId === "function" ? validId : null,
+    keepItemCodes: false,
     complete: false,
   };
 }
@@ -75,7 +76,11 @@ export function observeNormalizedOwner(index, doc) {
     owners = [];
     index.owners.set(key, owners);
   }
-  if (!owners.some((owner) => owner.id === id)) owners.push({ id, vendorId: vendorIdFromProduct(doc) });
+  if (!owners.some((owner) => owner.id === id)) {
+    const owner = { id, vendorId: vendorIdFromProduct(doc) };
+    if (index.keepItemCodes) owner.itemCode = String(doc?.itemCode ?? "");
+    owners.push(owner);
+  }
   return index;
 }
 
@@ -198,6 +203,42 @@ export function accumulateOwnershipVerification(state, row, owners = [], parentO
     if (row.locallyBlocked !== true) state.candidatesPassingLocalChecksAndUniqueOwnership += 1;
   } else state.ownershipStillUnresolved += 1;
   return state;
+}
+
+/** The one newly discovered same-vendor duplicate, or null when this row is any other outcome. */
+export function newlyDiscoveredSameVendorDuplicate(row, owners = [], parentOwner = null, options = {}) {
+  if (!isLocalUpdateCandidate(row) || row.duplicateOwnership === "duplicate") return null;
+  if (normalizedOwnershipDecision(row, owners, parentOwner, options) !== "duplicate") return null;
+  if (vendorShape(owners) !== "same_vendor") return null;
+  const byId = new Map();
+  for (const owner of owners || []) {
+    const id = String(owner?.id || "");
+    if (!id || byId.has(id)) continue;
+    byId.set(id, String(owner?.itemCode ?? ""));
+  }
+  const productIds = [...byId.keys()].sort();
+  return {
+    skuKey: String(row.skuKey || ""),
+    itemCodes: productIds.map((id) => byId.get(id)),
+    productIds,
+    sameVendor: true,
+  };
+}
+
+export function sameVendorDuplicateDiagnostic(matches) {
+  const rows = (matches || []).filter(Boolean);
+  const match = rows.length === 1 ? rows[0] : null;
+  const itemCodes = match?.itemCodes || [];
+  if (!match?.skuKey || match.sameVendor !== true || match.productIds?.length < 2 || itemCodes.length !== match.productIds.length || itemCodes.some((code) => !code)) {
+    return { ok: false, reason: "same_vendor_duplicate_count", matches: rows.length };
+  }
+  return {
+    ok: true,
+    normalizedSku: match.skuKey,
+    itemCodes,
+    productIds: match.productIds,
+    sameVendor: true,
+  };
 }
 
 export function ownershipVerificationReport(state) {

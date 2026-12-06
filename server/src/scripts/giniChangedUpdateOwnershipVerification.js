@@ -32,25 +32,29 @@ import {
   classifyOwnershipCandidate,
   createOwnerIndex,
   emptyOwnershipVerification,
+  newlyDiscoveredSameVendorDuplicate,
   observeNormalizedOwner,
   ownershipVerificationReport,
   parentOwnerIndex,
+  sameVendorDuplicateDiagnostic,
 } from "../utils/giniChangedUpdateOwnershipVerification.js";
 import { createPreflightReaders } from "./giniChangedUpdatePreflight.js";
 
 export function parseOwnershipVerificationArgs(argv) {
-  const result = { confirmProduction: false, help: false, error: "" };
+  const result = { confirmProduction: false, help: false, sameVendorDuplicate: false, error: "" };
   for (const arg of argv) {
     if (arg === "--help" || arg === "-h") result.help = true;
     else if (arg === "--confirm-production") result.confirmProduction = true;
+    else if (arg === "--same-vendor-duplicate") result.sameVendorDuplicate = true;
     else if (arg === "--execute" || arg.startsWith("--execute=")) result.error = "execute_refused";
     else result.error = result.error || "unknown_argument";
   }
   return result;
 }
 
-async function streamOwnerIndex(wantedKeys) {
+async function streamOwnerIndex(wantedKeys, { keepItemCodes = false } = {}) {
   const index = createOwnerIndex(wantedKeys, (id) => mongoose.isValidObjectId(id));
+  index.keepItemCodes = keepItemCodes === true;
   if (!index.wanted.size) {
     index.complete = true;
     return index;
@@ -128,21 +132,47 @@ async function main() {
         });
       },
     });
-    const index = await streamOwnerIndex(candidates.map((row) => row.skuKey));
+    const index = await streamOwnerIndex(candidates.map((row) => row.skuKey), {
+      keepItemCodes: parsed.sameVendorDuplicate,
+    });
     const parents = parentOwnerIndex(await GiniVariantParentOwner.find({})
       .select("skuKey parentSku productId vendorId status")
       .lean());
     const ownership = emptyOwnershipVerification();
+    const sameVendorMatches = [];
     for (const row of candidates) {
-      accumulateOwnershipVerification(
-        ownership,
-        row,
-        index.owners.get(row.skuKey) || [],
-        parents.get(row.skuKey) || null,
-        { unreadable: index.unreadable.has(row.skuKey) },
-      );
+      const owners = index.owners.get(row.skuKey) || [];
+      const parentOwner = parents.get(row.skuKey) || null;
+      const options = { unreadable: index.unreadable.has(row.skuKey) };
+      accumulateOwnershipVerification(ownership, row, owners, parentOwner, options);
+      if (parsed.sameVendorDuplicate) {
+        const match = newlyDiscoveredSameVendorDuplicate(row, owners, parentOwner, options);
+        if (match) sameVendorMatches.push(match);
+      }
     }
     candidates.length = 0;
+    if (parsed.sameVendorDuplicate) {
+      const diagnostic = sameVendorDuplicateDiagnostic(sameVendorMatches);
+      if (!diagnostic.ok) {
+        process.stdout.write(`${sanitizeText(JSON.stringify({
+          readOnly: true,
+          writesIssued: 0,
+          giniRequests: 0,
+          updateAuthorization: false,
+          reason: diagnostic.reason,
+          matches: diagnostic.matches,
+        }, null, 2))}\n`);
+        process.exitCode = 2;
+        return;
+      }
+      process.stdout.write(`${sanitizeText(JSON.stringify({
+        normalizedSku: diagnostic.normalizedSku,
+        itemCodes: diagnostic.itemCodes,
+        productIds: diagnostic.productIds,
+        sameVendor: diagnostic.sameVendor,
+      }, null, 2))}\n`);
+      return;
+    }
     process.stdout.write(`${sanitizeText(JSON.stringify({
       ...ownershipVerificationReport(ownership),
       writesIssued: 0,

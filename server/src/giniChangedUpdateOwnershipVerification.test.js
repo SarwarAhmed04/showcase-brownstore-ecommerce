@@ -12,9 +12,11 @@ import {
   createOwnerIndex,
   emptyOwnershipVerification,
   isMultiColorVariant,
+  newlyDiscoveredSameVendorDuplicate,
   observeNormalizedOwner,
   ownershipVerificationReport,
   parentOwnerIndex,
+  sameVendorDuplicateDiagnostic,
 } from "./utils/giniChangedUpdateOwnershipVerification.js";
 import { parseOwnershipVerificationArgs } from "./scripts/giniChangedUpdateOwnershipVerification.js";
 
@@ -327,6 +329,63 @@ test("missing, repeated, and malformed ids cannot become verified unique ownersh
   assert.throws(() => assertOwnerScanComplete(open), (error) => error.code === "owner_scan_incomplete");
   open.complete = true;
   assert.doesNotThrow(() => assertOwnerScanComplete(open));
+});
+
+test("the same-vendor diagnostic reports one newly discovered duplicate and fails closed otherwise", () => {
+  const doc = product({ _id: "b-product", itemCode: "SKU-77", createdBy: { _id: "vendor-1" } });
+  const other = product({ _id: "a-product", itemCode: " sku-77 ", createdBy: { _id: "vendor-1" } });
+  const row = rowFor(doc, { price: 2250, ownerRows: [{ _id: doc._id, itemCode: doc.itemCode }] });
+  assert.equal(row.duplicateOwnership, "unresolved");
+  const index = createOwnerIndex([row.skuKey]);
+  index.keepItemCodes = true;
+  observeNormalizedOwner(index, doc);
+  observeNormalizedOwner(index, other);
+  observeNormalizedOwner(index, { ...doc });
+  const owners = index.owners.get(row.skuKey);
+  assert.equal(owners.length, 2);
+  assert.equal(owners.some((owner) => Object.prototype.hasOwnProperty.call(owner, "itemCode")), true);
+  const plain = createOwnerIndex([row.skuKey]);
+  observeNormalizedOwner(plain, doc);
+  assert.equal(Object.prototype.hasOwnProperty.call(plain.owners.get(row.skuKey)[0], "itemCode"), false);
+
+  const state = emptyOwnershipVerification();
+  accumulateOwnershipVerification(state, row, owners);
+  const match = newlyDiscoveredSameVendorDuplicate(row, owners);
+  const report = ownershipVerificationReport(state);
+  const diagnostic = sameVendorDuplicateDiagnostic([match]);
+  assert.equal(report.mutuallyExclusive.newlyDiscoveredDuplicates, 1);
+  assert.equal(report.mutuallyExclusive.alreadyProvenDuplicates, 0);
+  assert.equal(report.overlapping.sameVendorDuplicateItemCodes, 1);
+  assert.equal(JSON.stringify(report).includes("normalizedSku"), false);
+  assert.deepEqual(diagnostic, {
+    ok: true,
+    normalizedSku: "sku-77",
+    itemCodes: [" sku-77 ", "SKU-77"],
+    productIds: ["a-product", "b-product"],
+    sameVendor: true,
+  });
+
+  const proven = rowFor(product({ _id: "dup-a", itemCode: "DUP-A" }), {
+    price: 2250,
+    ownerRows: [
+      { _id: "dup-a", itemCode: "DUP-A" },
+      { _id: "dup-b", itemCode: "dup-a" },
+    ],
+  });
+  assert.equal(newlyDiscoveredSameVendorDuplicate(proven, ownersOf([
+    product({ _id: "dup-a", itemCode: "DUP-A", createdBy: "vendor-1" }),
+    product({ _id: "dup-b", itemCode: "dup-a", createdBy: "vendor-1" }),
+  ])), null);
+  const multi = rowFor(product({ _id: "mix-a", itemCode: "MIX-A" }), { price: 2250 });
+  assert.equal(newlyDiscoveredSameVendorDuplicate(multi, ownersOf([
+    product({ _id: "mix-a", itemCode: "MIX-A", createdBy: "vendor-1" }),
+    product({ _id: "mix-b", itemCode: "mix-a", createdBy: "vendor-2" }),
+  ])), null);
+  assert.equal(sameVendorDuplicateDiagnostic([]).ok, false);
+  assert.equal(sameVendorDuplicateDiagnostic([match, match]).reason, "same_vendor_duplicate_count");
+  assert.equal(sameVendorDuplicateDiagnostic([match, match]).matches, 2);
+  assert.equal(parseOwnershipVerificationArgs(["--confirm-production", "--same-vendor-duplicate"]).sameVendorDuplicate, true);
+  assert.equal(parseOwnershipVerificationArgs(["--confirm-production"]).sameVendorDuplicate, false);
 });
 
 test("the ownership script cannot write, call GINI, or run a regex per SKU", () => {
