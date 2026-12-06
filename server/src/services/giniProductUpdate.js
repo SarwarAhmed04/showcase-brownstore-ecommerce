@@ -20,6 +20,7 @@ import {
   explainGiniPriceQuantityChange,
   giniChangedPreviewSignature,
   giniPartialUpdateBody,
+  giniBlockedPilotReplay,
   giniHistoricalPilotReplay,
   giniLiveCategoryFields,
   giniPilotUpdateViolation,
@@ -487,6 +488,9 @@ async function executeUpdate(job) {
   if (pilotLock && giniHistoricalPilotReplay(prepared.sku)) {
     fail("The completed pilot SKU 1035-BLUE cannot be updated again.", "historical_pilot_replay_refused", 409);
   }
+  if (pilotLock && giniBlockedPilotReplay(prepared.sku)) {
+    fail("The blocked pilot SKU WK101AI---WK1100GR cannot be updated.", "blocked_pilot_replay_refused", 409);
+  }
   if (pilotLock && normalizeGiniItemCode(prepared.sku) !== GINI_PILOT_UPDATE.sku) {
     fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);
   }
@@ -918,6 +922,9 @@ export async function startGiniChangedSync({
   }
   if (pilotLock && giniHistoricalPilotReplay(normalized)) {
     fail("The completed pilot SKU 1035-BLUE cannot be updated again.", "historical_pilot_replay_refused", 409);
+  }
+  if (pilotLock && giniBlockedPilotReplay(normalized)) {
+    fail("The blocked pilot SKU WK101AI---WK1100GR cannot be updated.", "blocked_pilot_replay_refused", 409);
   }
   if (pilotLock && normalized !== GINI_PILOT_UPDATE.sku) {
     fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Read-only payload-hash diagnostic for the blocked single-SKU pilot.
+ * Read-only payload-hash diagnostic for the active single-SKU pilot.
  *
  * From the deployed brownstore-server directory:
  *
@@ -29,11 +29,11 @@ import { buildGiniPlanFromParts, giniPayloadHash } from "../utils/giniSyncEvalua
 import { giniSkuKey, normalizeGiniItemCode } from "../utils/giniSyncOnePlan.js";
 
 export const PILOT_HASH_TARGET = Object.freeze({
-  sku: "WK101AI---WK1100GR",
-  productId: "6aae476f023c0be610d48027",
-  giniProductId: "575912",
-  confirmedPrice: 78500,
-  quantity: 4,
+  sku: "NJ---138",
+  productId: "6ac1f5e7d59261fbdd381673",
+  giniProductId: "577951",
+  confirmedPrice: 9500,
+  quantity: 10,
 });
 
 const CREATE_CLASSIFICATIONS = new Set(["CREATED", "ALREADY_EXISTS"]);

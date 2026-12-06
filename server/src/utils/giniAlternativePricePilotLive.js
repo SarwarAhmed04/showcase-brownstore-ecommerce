@@ -4,7 +4,7 @@
  * are required before the single product GET. This does not authorize an update.
  */
 import { giniMappingStatus } from "./giniCategoryTree.js";
-import { isExcludedPricePilot } from "./giniAlternativePricePilot.js";
+import { EXCLUDED_PRICE_PILOT, isExcludedPricePilot } from "./giniAlternativePricePilot.js";
 import { compareSampleLive, passesLocalSampleGates } from "./giniChangedUpdateLiveSample.js";
 import { normalizedOwnershipDecision } from "./giniChangedUpdateOwnershipVerification.js";
 import { GINI_PILOT_UPDATE } from "./giniProductUpdateContract.js";
@@ -61,9 +61,15 @@ export function alternativeLiveTargetAllowed() {
     && target.confirmedQuantity === 10
     && target.currentQuantity === 10
     && giniSkuKey(target.sku) === "nj---138"
-    && target.sku !== GINI_PILOT_UPDATE.sku
-    && target.productId !== GINI_PILOT_UPDATE.productId
-    && target.giniProductId !== GINI_PILOT_UPDATE.giniProductId;
+    && target.sku === GINI_PILOT_UPDATE.sku
+    && target.productId === GINI_PILOT_UPDATE.productId
+    && target.giniProductId === GINI_PILOT_UPDATE.giniProductId
+    && target.confirmedPrice === GINI_PILOT_UPDATE.confirmedPrice
+    && target.currentPrice === GINI_PILOT_UPDATE.plannedPrice
+    && target.confirmedQuantity === GINI_PILOT_UPDATE.quantity
+    && target.currentQuantity === GINI_PILOT_UPDATE.quantity
+    && target.sku !== EXCLUDED_PRICE_PILOT.sku
+    && target.productId !== EXCLUDED_PRICE_PILOT.productId;
 }
 
 function emptyLiveReport(extra = {}) {

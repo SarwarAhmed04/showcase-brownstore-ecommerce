@@ -24,6 +24,7 @@ import { loadEligibilityContext, taxonomyValuesForProduct } from "./utils/platfo
 import { giniSkuKey } from "./utils/giniSyncOnePlan.js";
 import { buildGiniPlanFromParts, giniPayloadHash, mappingFromTree } from "./utils/giniSyncEvaluate.js";
 import {
+  GINI_BLOCKED_PILOT_UPDATE,
   GINI_HISTORICAL_PILOT_UPDATE,
   GINI_PILOT_ALLOWLIST,
   GINI_PILOT_UPDATE,
@@ -304,7 +305,15 @@ describe("GINI pilot update lock", { concurrency: 1, timeout: 120000 }, () => {
     const priceChange = [{ field: "price", old: TARGET.confirmedPrice, new: TARGET.plannedPrice }];
     assert.equal(giniPilotLockEnabled(), true);
     assert.equal(GINI_PILOT_ALLOWLIST.length, 1);
+    assert.equal(TARGET.sku, "NJ---138");
+    assert.equal(TARGET.productId, "6ac1f5e7d59261fbdd381673");
+    assert.equal(TARGET.giniProductId, "577951");
+    assert.equal(TARGET.confirmedPrice, 9500);
+    assert.equal(TARGET.plannedPrice, 10000);
+    assert.equal(TARGET.quantity, 10);
+    assert.equal(GINI_PILOT_UPDATE_BODY, '{"price":10000}');
     assert.equal(GINI_PILOT_ALLOWLIST.some((entry) => entry.sku === GINI_HISTORICAL_PILOT_UPDATE.sku), false);
+    assert.equal(GINI_PILOT_ALLOWLIST.some((entry) => entry.sku === GINI_BLOCKED_PILOT_UPDATE.sku), false);
     assert.equal(giniPartialUpdateBody(priceChange), GINI_PILOT_UPDATE_BODY);
     assert.equal(source.includes("process.env.GINI_PILOT"), false);
     assert.equal(source.includes("confirmHash"), true);
@@ -316,7 +325,23 @@ describe("GINI pilot update lock", { concurrency: 1, timeout: 120000 }, () => {
       rawBody: GINI_HISTORICAL_PILOT_UPDATE.body,
       live,
     }), "historical_pilot_replay_refused");
-    for (const sku of ["ST595SDE", "ZJP00.000BK", "OTHER-SKU"]) {
+    assert.equal(giniPilotUpdateViolation({
+      sku: GINI_BLOCKED_PILOT_UPDATE.sku,
+      productId: GINI_BLOCKED_PILOT_UPDATE.productId,
+      giniProductId: GINI_BLOCKED_PILOT_UPDATE.giniProductId,
+      changes: [{ field: "price", old: GINI_BLOCKED_PILOT_UPDATE.confirmedPrice, new: GINI_BLOCKED_PILOT_UPDATE.plannedPrice }],
+      rawBody: GINI_BLOCKED_PILOT_UPDATE.body,
+      live,
+    }), "blocked_pilot_replay_refused");
+    assert.equal(giniPilotUpdateViolation({
+      sku: TARGET.sku,
+      productId: GINI_BLOCKED_PILOT_UPDATE.productId,
+      giniProductId: TARGET.giniProductId,
+      changes: priceChange,
+      rawBody: GINI_PILOT_UPDATE_BODY,
+      live,
+    }), "blocked_pilot_replay_refused");
+    for (const sku of ["ST595SDE", "ZJP00.000BK", "OTHER-SKU", "1035-blue"]) {
       assert.equal(giniPilotUpdateViolation({
         sku,
         productId: TARGET.productId,
@@ -388,9 +413,31 @@ describe("GINI pilot update lock", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(giniPilotLiveCategoryViolation({ ...live, categoryId: "9" }, { categoryId: "1", subcategoryId: "10" }), "pilot_live_category_mismatch");
     assert.equal(giniPilotLiveCategoryViolation({ ...live, subcategoryId: "99" }, { categoryId: "1", subcategoryId: "10" }), "pilot_live_subcategory_mismatch");
     assert.equal(giniPilotLiveCategoryViolation({ ...live, categoryKnown: false, categoryId: "" }, { categoryId: "1", subcategoryId: "10" }), "pilot_live_category_missing");
+    const verifiedLive = { ...live, categoryId: "9", subcategoryId: "21" };
+    assert.equal(giniPilotUpdateViolation({
+      sku: TARGET.sku,
+      productId: TARGET.productId,
+      giniProductId: TARGET.giniProductId,
+      changes: priceChange,
+      rawBody: GINI_PILOT_UPDATE_BODY,
+      live: verifiedLive,
+      categoryId: "9",
+      subcategoryId: "21",
+    }), "");
+    assert.equal(giniPilotLiveCategoryViolation(verifiedLive, { categoryId: "9", subcategoryId: "21" }), "");
+    assert.equal(giniPilotUpdateViolation({
+      sku: TARGET.sku,
+      productId: TARGET.productId,
+      giniProductId: TARGET.giniProductId,
+      changes: priceChange,
+      rawBody: GINI_PILOT_UPDATE_BODY,
+      live: verifiedLive,
+      categoryId: "1",
+      subcategoryId: "10",
+    }), "pilot_live_category_mismatch");
   });
 
-  it("sends exactly {\"price\":92250} after the live price and quantity match, then stores the hash from the post-update GET", async () => {
+  it("sends exactly {\"price\":10000} after the live price and quantity match, then stores the hash from the post-update GET", async () => {
     enableUpdateWrites();
     const { planned } = await stagePilot();
     const ready = await previewRow();
@@ -513,6 +560,14 @@ describe("GINI pilot update lock", { concurrency: 1, timeout: 120000 }, () => {
         expectedChanges: [{ field: "price", old: 2250, new: 2500 }],
       }),
       (err) => err.code === "historical_pilot_replay_refused"
+    );
+    await assert.rejects(
+      () => startGiniChangedSync({
+        confirm: true,
+        sku: GINI_BLOCKED_PILOT_UPDATE.sku,
+        expectedChanges: [{ field: "price", old: GINI_BLOCKED_PILOT_UPDATE.confirmedPrice, new: GINI_BLOCKED_PILOT_UPDATE.plannedPrice }],
+      }),
+      (err) => err.code === "blocked_pilot_replay_refused"
     );
     await assert.rejects(
       () => startGiniChangedSync({
@@ -680,7 +735,7 @@ describe("GINI pilot update lock", { concurrency: 1, timeout: 120000 }, () => {
       previousPayloadHash: planned.hash,
       nextPayloadHash: "",
       method: "PUT",
-      path: "/api/v2.0/third-party/products/WK101AI---WK1100GR",
+      path: `/api/v2.0/third-party/products/${TARGET.sku}`,
     });
     await GiniChangedPreviewSnapshot.deleteMany({});
     await GiniProductUpdateJob.deleteMany({});

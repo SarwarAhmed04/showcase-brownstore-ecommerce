@@ -56,8 +56,13 @@ const SLIM_KEYS = Object.freeze([
 ]);
 
 export function excludedPilotMatchesAllowlist() {
-  return EXCLUDED_PRICE_PILOT.sku === GINI_PILOT_UPDATE.sku
-    && EXCLUDED_PRICE_PILOT.productId === GINI_PILOT_UPDATE.productId;
+  return EXCLUDED_PRICE_PILOT.sku === "WK101AI---WK1100GR"
+    && EXCLUDED_PRICE_PILOT.productId === "6aae476f023c0be610d48027"
+    && GINI_PILOT_UPDATE.sku === "NJ---138"
+    && GINI_PILOT_UPDATE.productId === "6ac1f5e7d59261fbdd381673"
+    && GINI_PILOT_UPDATE.giniProductId === "577951"
+    && GINI_PILOT_UPDATE.sku !== EXCLUDED_PRICE_PILOT.sku
+    && GINI_PILOT_UPDATE.productId !== EXCLUDED_PRICE_PILOT.productId;
 }
 
 export function isExcludedPricePilot(row) {

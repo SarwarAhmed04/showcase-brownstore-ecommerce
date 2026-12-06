@@ -165,9 +165,12 @@ test("the live target stays the selected product and leaves the blocked pilot un
   assert.equal(TARGET.currentPrice, 10000);
   assert.equal(TARGET.confirmedQuantity, 10);
   assert.equal(TARGET.currentQuantity, 10);
-  assert.equal(GINI_PILOT_UPDATE.sku, EXCLUDED_PRICE_PILOT.sku);
-  assert.equal(GINI_PILOT_UPDATE.productId, EXCLUDED_PRICE_PILOT.productId);
-  assert.equal(TARGET.sku === GINI_PILOT_UPDATE.sku, false);
+  assert.equal(GINI_PILOT_UPDATE.sku, TARGET.sku);
+  assert.equal(GINI_PILOT_UPDATE.productId, TARGET.productId);
+  assert.equal(GINI_PILOT_UPDATE.giniProductId, TARGET.giniProductId);
+  assert.equal(GINI_PILOT_UPDATE.body, '{"price":10000}');
+  assert.equal(EXCLUDED_PRICE_PILOT.sku, "WK101AI---WK1100GR");
+  assert.equal(TARGET.sku === EXCLUDED_PRICE_PILOT.sku, false);
   assert.equal(parseAlternativeLiveArgs(["--confirm-production"]).confirmProduction, true);
   assert.equal(parseAlternativeLiveArgs(["--sku=NJ---138", "--product-id=6ac1f5e7d59261fbdd381673", "--gini-product-id=577951"]).error, "");
   assert.equal(parseAlternativeLiveArgs(["--sku=WK101AI---WK1100GR"]).error, "sku_not_allowed");

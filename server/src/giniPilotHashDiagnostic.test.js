@@ -26,7 +26,7 @@ function product(extra = {}) {
     _id: TARGET.productId,
     itemCode: TARGET.sku,
     isActive: true,
-    price: 92250,
+    price: 10000,
     name: { ar: "اسمتجريبي", en: SECRET_NAME },
     description: { ar: SECRET_DESCRIPTION },
     brand: { en: "BrandToken", _id: "brand1" },
@@ -35,7 +35,7 @@ function product(extra = {}) {
     subCategory: { _id: "sub1" },
     variants: [{
       images: [{ url: `https://api.brownstore.net/api/media/uploads/products/${SECRET_IMAGE}` }],
-      sizes: [{ stockQuantity: 4 }],
+      sizes: [{ stockQuantity: 10 }],
     }],
     ...extra,
   };
@@ -95,11 +95,13 @@ test("the diagnostic stays locked to the pilot product", () => {
   assert.equal(TARGET.sku, GINI_PILOT_UPDATE.sku);
   assert.equal(TARGET.productId, GINI_PILOT_UPDATE.productId);
   assert.equal(TARGET.giniProductId, GINI_PILOT_UPDATE.giniProductId);
-  assert.equal(TARGET.confirmedPrice, 78500);
-  assert.equal(TARGET.quantity, 4);
+  assert.equal(TARGET.confirmedPrice, 9500);
+  assert.equal(TARGET.quantity, 10);
   assert.equal(parsePilotHashArgs(["--confirm-production"]).confirmProduction, true);
   assert.equal(parsePilotHashArgs(["--confirm-production"]).error, "");
-  assert.equal(parsePilotHashArgs(["--sku=WK101AI---WK1100GR", "--product-id=6aae476f023c0be610d48027", "--gini-product-id=575912"]).error, "");
+  assert.equal(parsePilotHashArgs(["--sku=NJ---138", "--product-id=6ac1f5e7d59261fbdd381673", "--gini-product-id=577951"]).error, "");
+  assert.equal(parsePilotHashArgs(["--sku=WK101AI---WK1100GR"]).error, "sku_not_allowed");
+  assert.equal(parsePilotHashArgs(["--sku=1035-BLUE"]).error, "sku_not_allowed");
   assert.equal(parsePilotHashArgs(["--sku=ST595SDE"]).error, "sku_not_allowed");
   assert.equal(parsePilotHashArgs(["--sku=ZJP00.000BK"]).error, "sku_not_allowed");
   assert.equal(parsePilotHashArgs(["--product-id=6aae476f023c0be610d48032"]).error, "product_not_allowed");

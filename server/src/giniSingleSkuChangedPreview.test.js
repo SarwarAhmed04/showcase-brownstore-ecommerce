@@ -23,7 +23,7 @@ import { loadEligibilityContext, taxonomyValuesForProduct } from "./utils/platfo
 import { GINI_PRODUCTS_PATH, giniSkuKey } from "./utils/giniSyncOnePlan.js";
 import { buildGiniPlanFromParts, giniPayloadHash, mappingFromTree } from "./utils/giniSyncEvaluate.js";
 import { normalizeGiniCategories } from "./utils/giniCategoryTree.js";
-import { GINI_CHANGED_PREVIEW_TTL_MS, GINI_HISTORICAL_PILOT_UPDATE, GINI_PILOT_ALLOWLIST, GINI_PILOT_UPDATE_BODY, giniChangedPreviewSignature, giniPartialUpdateBody } from "./utils/giniProductUpdateContract.js";
+import { GINI_BLOCKED_PILOT_UPDATE, GINI_CHANGED_PREVIEW_TTL_MS, GINI_HISTORICAL_PILOT_UPDATE, GINI_PILOT_ALLOWLIST, GINI_PILOT_UPDATE_BODY, giniChangedPreviewSignature, giniPartialUpdateBody } from "./utils/giniProductUpdateContract.js";
 import { readDirectGiniProduct } from "./services/giniSkuLookup.js";
 import {
   SINGLE_SKU_CHANGED_PREVIEW,
@@ -272,12 +272,32 @@ describe("single-SKU Changed Preview contract", () => {
     }, { quantity: TARGET.quantity }, { confirmFullHash: false });
     assert.equal(unhashed.reason, "full_hash_unconfirmed");
     assert.equal(GINI_PILOT_ALLOWLIST.length, 1);
+    assert.equal(TARGET.sku, "NJ---138");
+    assert.equal(TARGET.confirmedPrice, 9500);
+    assert.equal(TARGET.plannedPrice, 10000);
+    assert.equal(TARGET.quantity, 10);
+    assert.equal(GINI_PILOT_UPDATE_BODY, '{"price":10000}');
     assert.equal(giniPartialUpdateBody([{ field: "price", old: TARGET.confirmedPrice, new: TARGET.plannedPrice }]), GINI_PILOT_UPDATE_BODY);
     assert.equal(assertSingleSkuChangedPreviewTarget({
       sku: GINI_HISTORICAL_PILOT_UPDATE.sku,
       productId: GINI_HISTORICAL_PILOT_UPDATE.productId,
       giniProductId: GINI_HISTORICAL_PILOT_UPDATE.giniProductId,
     }), "historical_pilot_replay_refused");
+    assert.equal(assertSingleSkuChangedPreviewTarget({
+      sku: GINI_BLOCKED_PILOT_UPDATE.sku,
+      productId: GINI_BLOCKED_PILOT_UPDATE.productId,
+      giniProductId: GINI_BLOCKED_PILOT_UPDATE.giniProductId,
+    }), "blocked_pilot_replay_refused");
+    assert.equal(singleSkuChangedPreviewDecision({
+      sku: GINI_BLOCKED_PILOT_UPDATE.sku,
+      productId: GINI_BLOCKED_PILOT_UPDATE.productId,
+      giniProductId: GINI_BLOCKED_PILOT_UPDATE.giniProductId,
+      classification: "CHANGED",
+      identityMatched: true,
+      updateEligible: true,
+      updateChanges: [{ field: "price", old: 78500, new: 92250 }],
+      changes: [],
+    }, { quantity: 4 }, { confirmFullHash: true }).reason, "blocked_pilot_replay_refused");
     assert.equal(assertSingleSkuChangedPreviewTarget({ sku: "ST595SDE", productId: TARGET.productId, giniProductId: TARGET.giniProductId }), "sku_not_allowed");
     assert.equal(assertSingleSkuChangedPreviewTarget({ sku: "ZJP00.000BK", productId: TARGET.productId, giniProductId: TARGET.giniProductId }), "sku_not_allowed");
     const callsForDirect = [];

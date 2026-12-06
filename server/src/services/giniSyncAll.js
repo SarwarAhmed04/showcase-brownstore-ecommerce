@@ -39,6 +39,7 @@ import {
   GINI_CHANGED_PREVIEW_TTL_MS,
   GINI_HISTORICAL_PILOT_UPDATE,
   GINI_PILOT_UPDATE,
+  giniBlockedPilotReplay,
   giniPilotLiveCategoryViolation,
   GINI_PRODUCT_UPDATE_CONTENT_TYPE,
   GINI_PRODUCT_UPDATE_METHOD,
@@ -2670,6 +2671,7 @@ export const SINGLE_SKU_CHANGED_PREVIEW = GINI_PILOT_UPDATE;
 export function assertSingleSkuChangedPreviewTarget({ sku = "", productId = "", giniProductId = "" } = {}) {
   const target = SINGLE_SKU_CHANGED_PREVIEW;
   if (normalizeGiniItemCode(sku) === GINI_HISTORICAL_PILOT_UPDATE.sku) return "historical_pilot_replay_refused";
+  if (giniBlockedPilotReplay({ sku, productId, giniProductId })) return "blocked_pilot_replay_refused";
   if (normalizeGiniItemCode(sku) !== target.sku) return "sku_not_allowed";
   if (String(productId || "") !== target.productId) return "product_not_allowed";
   if (String(giniProductId || "") !== target.giniProductId) return "gini_product_not_allowed";
@@ -2703,6 +2705,9 @@ export function singleSkuChangedPreviewDecision(row, confirmed = null, { confirm
   if (!row) return { ok: false, reason: "preview_row_missing" };
   if (normalizeGiniItemCode(row.sku) === GINI_HISTORICAL_PILOT_UPDATE.sku) {
     return { ok: false, reason: "historical_pilot_replay_refused" };
+  }
+  if (giniBlockedPilotReplay({ sku: row.sku, productId: row.productId, giniProductId: row.giniProductId })) {
+    return { ok: false, reason: "blocked_pilot_replay_refused" };
   }
   if (giniSkuKey(row.sku) !== giniSkuKey(target.sku)) return { ok: false, reason: "sku_mismatch" };
   if (String(row.productId || "") !== target.productId) return { ok: false, reason: "product_mismatch" };
