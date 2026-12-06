@@ -23,9 +23,11 @@ import { loadEligibilityContext, taxonomyValuesForProduct } from "./utils/platfo
 import { GINI_PRODUCTS_PATH, giniSkuKey } from "./utils/giniSyncOnePlan.js";
 import { buildGiniPlanFromParts, giniPayloadHash, mappingFromTree } from "./utils/giniSyncEvaluate.js";
 import { normalizeGiniCategories } from "./utils/giniCategoryTree.js";
-import { GINI_CHANGED_PREVIEW_TTL_MS, giniChangedPreviewSignature } from "./utils/giniProductUpdateContract.js";
+import { GINI_CHANGED_PREVIEW_TTL_MS, GINI_HISTORICAL_PILOT_UPDATE, GINI_PILOT_ALLOWLIST, GINI_PILOT_UPDATE_BODY, giniChangedPreviewSignature, giniPartialUpdateBody } from "./utils/giniProductUpdateContract.js";
+import { readDirectGiniProduct } from "./services/giniSkuLookup.js";
 import {
   SINGLE_SKU_CHANGED_PREVIEW,
+  assertSingleSkuChangedPreviewTarget,
   changedPreviewSnapshotUsable,
   resetGiniBulkForTests,
   singleSkuChangedPreviewDecision,
@@ -55,6 +57,7 @@ let server;
 let token;
 let calls;
 let remote;
+let previewMode;
 
 function app() {
   const instance = express();
@@ -87,7 +90,17 @@ function installFetch() {
     if (target.includes("/products/")) {
       const sku = decodeURIComponent(target.split("/products/")[1].split("?")[0]);
       const found = remote.get(giniSkuKey(sku));
-      if (found) return mockResponse(200, { data: { id: found.id, sku: found.sku, price: 2250, quantity: 20 } });
+      if (previewMode === "auth") return mockResponse(401, { message: "unauthorized" });
+      if (previewMode === "server") return mockResponse(503, { message: "unavailable" });
+      if (previewMode === "limited") return mockResponse(429, { message: "slow", retry_after: 2 });
+      if (found) {
+        const data = { id: found.id, sku: found.sku, price: found.price, quantity: found.quantity };
+        if (found.omitCategory !== true) {
+          data.category_id = found.categoryId === undefined ? 1 : found.categoryId;
+          data.subcategory_id = found.subcategoryId === undefined ? 10 : found.subcategoryId;
+        }
+        return mockResponse(200, { data });
+      }
       return mockResponse(404, { message: "Product not found." });
     }
     if (target.includes("/products?")) return mockResponse(200, { data: [], meta: { last_page: 1, total: 0 } });
@@ -200,12 +213,19 @@ async function preparePilot({ price = TARGET.plannedPrice, stock = TARGET.quanti
   const restored = { ...plan.payloadPreview, price: TARGET.confirmedPrice, quantity: TARGET.quantity };
   const hash = savedHash === undefined ? giniPayloadHash(restored) : savedHash;
   await confirmSend(product, { payloadHash: hash, imageCount: plan.imageCount });
-  remote.set(giniSkuKey(TARGET.sku), { id: liveId, sku: TARGET.sku });
+  remote.set(giniSkuKey(TARGET.sku), {
+    id: liveId,
+    sku: TARGET.sku,
+    price: TARGET.confirmedPrice,
+    quantity: TARGET.quantity,
+    categoryId: 1,
+    subcategoryId: 10,
+  });
   return { product, plan, hash };
 }
 
 describe("single-SKU Changed Preview contract", () => {
-  it("keeps the full Changed Preview route unchanged and does not start a product update", () => {
+  it("keeps the full Changed Preview route unchanged and does not start a product update", async () => {
     const routes = fs.readFileSync(new URL("./routes/giniConnection.js", import.meta.url), "utf8");
     const syncAll = fs.readFileSync(new URL("./services/giniSyncAll.js", import.meta.url), "utf8");
     const fullRoute = routes.slice(
@@ -219,6 +239,11 @@ describe("single-SKU Changed Preview contract", () => {
       syncAll.indexOf("async function scanChangedPreview")
     );
     assert.equal(singleSku.includes("startGiniChangedSync"), false);
+    assert.equal(singleSku.includes("readDirectGiniProduct"), true);
+    assert.equal(singleSku.includes("directOnly"), true);
+    assert.equal(singleSku.includes("findExistingGiniProduct"), false);
+    assert.equal(singleSku.includes("confirmFullHash"), true);
+    assert.equal(singleSku.includes("giniPilotLiveCategoryViolation"), true);
     assert.equal(singleSku.includes("buildSkuOwnerIndex"), false);
     assert.equal(singleSku.includes("GiniChangedPreviewJob"), false);
     assert.equal(/Product\.(update|updateOne|updateMany|findOneAndUpdate|delete|deleteMany)/.test(singleSku), false);
@@ -230,11 +255,49 @@ describe("single-SKU Changed Preview contract", () => {
       classification: "CHANGED",
       identityMatched: true,
       updateEligible: true,
-      updateChanges: [{ field: "price", old: 2250, new: 0 }],
+      updateChanges: [{ field: "price", old: TARGET.confirmedPrice, new: 0 }],
       changes: [],
-    }, { quantity: 20 });
+    }, { quantity: TARGET.quantity }, { confirmFullHash: true });
     assert.equal(rejected.ok, false);
     assert.equal(rejected.reason, "price_values_mismatch");
+    const unhashed = singleSkuChangedPreviewDecision({
+      sku: TARGET.sku,
+      productId: TARGET.productId,
+      giniProductId: TARGET.giniProductId,
+      classification: "CHANGED",
+      identityMatched: true,
+      updateEligible: true,
+      updateChanges: [{ field: "price", old: TARGET.confirmedPrice, new: TARGET.plannedPrice }],
+      changes: [],
+    }, { quantity: TARGET.quantity }, { confirmFullHash: false });
+    assert.equal(unhashed.reason, "full_hash_unconfirmed");
+    assert.equal(GINI_PILOT_ALLOWLIST.length, 1);
+    assert.equal(giniPartialUpdateBody([{ field: "price", old: TARGET.confirmedPrice, new: TARGET.plannedPrice }]), GINI_PILOT_UPDATE_BODY);
+    assert.equal(assertSingleSkuChangedPreviewTarget({
+      sku: GINI_HISTORICAL_PILOT_UPDATE.sku,
+      productId: GINI_HISTORICAL_PILOT_UPDATE.productId,
+      giniProductId: GINI_HISTORICAL_PILOT_UPDATE.giniProductId,
+    }), "historical_pilot_replay_refused");
+    assert.equal(assertSingleSkuChangedPreviewTarget({ sku: "ST595SDE", productId: TARGET.productId, giniProductId: TARGET.giniProductId }), "sku_not_allowed");
+    assert.equal(assertSingleSkuChangedPreviewTarget({ sku: "ZJP00.000BK", productId: TARGET.productId, giniProductId: TARGET.giniProductId }), "sku_not_allowed");
+    const callsForDirect = [];
+    const missing = await readDirectGiniProduct(TARGET.sku, async (request) => {
+      callsForDirect.push(request);
+      return { status: 404, json: {} };
+    });
+    const down = await readDirectGiniProduct(TARGET.sku, async (request) => {
+      callsForDirect.push(request);
+      return { status: 503, json: {} };
+    });
+    const limited = await readDirectGiniProduct(TARGET.sku, async (request) => {
+      callsForDirect.push(request);
+      return { status: 429, json: {}, retryAfter: 3 };
+    });
+    assert.equal(missing.exists, false);
+    assert.equal(down.failure, "error");
+    assert.equal(limited.failure, "rate_limited");
+    assert.equal(callsForDirect.length, 3);
+    assert.equal(callsForDirect.every((request) => request.method === "GET" && !request.query && request.path.includes(TARGET.sku)), true);
   });
 });
 
@@ -266,6 +329,7 @@ describe("GINI single-SKU changed preview", { concurrency: 1, timeout: 120000 },
   beforeEach(async () => {
     resetGiniBulkForTests();
     remote = new Map();
+    previewMode = "";
     installFetch();
     await Promise.all([
       Product.deleteMany({}),
@@ -290,8 +354,9 @@ describe("GINI single-SKU changed preview", { concurrency: 1, timeout: 120000 },
     assert.equal(response.json.classification, "CHANGED");
     assert.equal(response.json.updateEligible, true);
     assert.equal(response.json.identityMatched, true);
-    assert.deepEqual(response.json.updateChanges, [{ field: "price", old: 2250, new: 2500 }]);
-    assert.equal(response.json.quantity, 20);
+    assert.deepEqual(response.json.updateChanges, [{ field: "price", old: TARGET.confirmedPrice, new: TARGET.plannedPrice }]);
+    assert.equal(response.json.quantity, TARGET.quantity);
+    assert.equal(calls.some((item) => item.url.includes("search=")), false);
     assert.equal(response.json.sendAuthorized, false);
     assert.equal(response.json.sentToGini, 0);
     assert.equal(response.json.giniWrites, 0);
@@ -389,6 +454,92 @@ describe("GINI single-SKU changed preview", { concurrency: 1, timeout: 120000 },
     assert.equal(response.json.code, "changed_preview_active");
     const fresh = await GiniChangedPreviewJob.findById(job._id).lean();
     assert.equal(fresh.status, "running");
+    assert.equal(await GiniChangedPreviewSnapshot.countDocuments({}), 0);
+  });
+
+  it("refuses a missing product, a bad mapping, a live price drift, and an unconfirmed full hash without searching", async () => {
+    const historical = await call("POST", SINGLE_PATH, {
+      body: {
+        sku: GINI_HISTORICAL_PILOT_UPDATE.sku,
+        productId: GINI_HISTORICAL_PILOT_UPDATE.productId,
+        giniProductId: GINI_HISTORICAL_PILOT_UPDATE.giniProductId,
+      },
+    });
+    assert.equal(historical.status, 409);
+    assert.equal(historical.json.code, "historical_pilot_replay_refused");
+
+    await preparePilot();
+    remote.delete(giniSkuKey(TARGET.sku));
+    calls = [];
+    const missing = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(missing.status, 409);
+    assert.equal(missing.json.code, "confirmed_send_missing");
+    assert.equal(calls.some((item) => item.url.includes("search=")), false);
+    assert.equal(calls.filter((item) => item.url.includes("/products/")).length, 1);
+
+    remote.set(giniSkuKey(TARGET.sku), { id: TARGET.giniProductId, sku: TARGET.sku, price: TARGET.confirmedPrice + 250, quantity: TARGET.quantity });
+    const price = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(price.status, 409);
+    assert.equal(price.json.code, "pilot_live_price_mismatch");
+
+    remote.set(giniSkuKey(TARGET.sku), { id: TARGET.giniProductId, sku: TARGET.sku, price: TARGET.confirmedPrice, quantity: 0 });
+    const quantity = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(quantity.status, 409);
+    assert.equal(quantity.json.code, "pilot_live_quantity_mismatch");
+
+    remote.set(giniSkuKey(TARGET.sku), { id: TARGET.giniProductId, sku: TARGET.sku, price: TARGET.confirmedPrice, quantity: TARGET.quantity });
+    await PlatformTaxonomyConfig.deleteMany({ partner: "gini" });
+    const mapping = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(mapping.status, 409);
+    assert.equal(mapping.json.code, "missing_mapping");
+
+    await mapCollection();
+    await GiniSyncSendState.updateOne({ productId: TARGET.productId }, { $set: { payloadHash: "not-the-full-hash" } });
+    const hashed = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(hashed.status, 409);
+    assert.equal(hashed.json.code, "full_hash_unconfirmed");
+
+    previewMode = "server";
+    calls = [];
+    const down = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(down.status, 409);
+    assert.equal(down.json.code, "confirmed_send_unverified");
+    assert.equal(calls.filter((item) => item.url.includes("/products/")).length, 1);
+    assert.equal(await GiniChangedPreviewSnapshot.countDocuments({}), 0);
+  });
+
+  it("requires the live category and subcategory to match the saved mapping", async () => {
+    await preparePilot();
+    const matched = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(matched.status, 200);
+    assert.equal(matched.json.updateEligible, true);
+    assert.equal(await GiniChangedPreviewSnapshot.countDocuments({}), 1);
+    await GiniChangedPreviewSnapshot.deleteMany({});
+
+    remote.set(giniSkuKey(TARGET.sku), { id: TARGET.giniProductId, sku: TARGET.sku, price: TARGET.confirmedPrice, quantity: TARGET.quantity, categoryId: 9, subcategoryId: 10 });
+    calls = [];
+    const category = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(category.status, 409);
+    assert.equal(category.json.code, "pilot_live_category_mismatch");
+    assert.equal(calls.some((item) => item.url.includes("search=")), false);
+
+    remote.set(giniSkuKey(TARGET.sku), { id: TARGET.giniProductId, sku: TARGET.sku, price: TARGET.confirmedPrice, quantity: TARGET.quantity, categoryId: 1, subcategoryId: 99 });
+    const subcategory = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(subcategory.status, 409);
+    assert.equal(subcategory.json.code, "pilot_live_subcategory_mismatch");
+
+    remote.set(giniSkuKey(TARGET.sku), { id: TARGET.giniProductId, sku: TARGET.sku, price: TARGET.confirmedPrice, quantity: TARGET.quantity, omitCategory: true });
+    const missing = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(missing.status, 409);
+    assert.equal(missing.json.code, "pilot_live_category_missing");
+
+    previewMode = "auth";
+    calls = [];
+    const unauthorized = await call("POST", SINGLE_PATH, { body: targetBody() });
+    assert.equal(unauthorized.status, 401);
+    assert.equal(unauthorized.json.code, "auth_failed");
+    assert.equal(calls.filter((item) => item.url.includes("/products/")).length, 1);
+    assert.equal(calls.some((item) => item.url.includes("search=")), false);
     assert.equal(await GiniChangedPreviewSnapshot.countDocuments({}), 0);
   });
 });

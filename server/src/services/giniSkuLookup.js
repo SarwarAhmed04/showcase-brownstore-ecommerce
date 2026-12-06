@@ -1,5 +1,6 @@
 import { performGiniRequest } from "./giniConnection.js";
-import { GINI_PRODUCTS_PATH, giniSkuKey } from "../utils/giniSyncOnePlan.js";
+import { giniLiveCategoryFields } from "../utils/giniProductUpdateContract.js";
+import { GINI_PRODUCTS_PATH, giniSkuKey, normalizeGiniItemCode } from "../utils/giniSyncOnePlan.js";
 
 const ABSENCE_SEARCH_PAGE_CAP = 20;
 
@@ -54,6 +55,30 @@ function foundResult(data, fallbackSku) {
 
 function positiveMatch(data, skuKey) {
   return Boolean(data && sameSku(data, skuKey) && String(data.id ?? "").trim());
+}
+
+/**
+ * One direct product GET. A 404 does not search. Auth, rate limit, and 5xx do not retry.
+ */
+export async function readDirectGiniProduct(sku, perform = performGiniRequest) {
+  const normalized = normalizeGiniItemCode(sku);
+  const skuKey = giniSkuKey(normalized);
+  let shown;
+  try {
+    shown = await perform({
+      method: "GET",
+      path: `${GINI_PRODUCTS_PATH}/${encodeURIComponent(normalized)}`,
+    });
+  } catch (err) {
+    return { error: true, exists: false, status: Number(err?.status) || 0, failure: "error", retryAfter: null };
+  }
+  if (shown?.status === 404) return { exists: false, error: false, status: 404, failure: "" };
+  if (shown?.status !== 200) return errorResult(shown);
+  const data = shown.json?.data;
+  if (!positiveMatch(data, skuKey)) {
+    return { error: true, exists: false, status: 200, failure: "error", retryAfter: null };
+  }
+  return { ...foundResult(data, normalized), ...giniLiveCategoryFields(data) };
 }
 
 /**

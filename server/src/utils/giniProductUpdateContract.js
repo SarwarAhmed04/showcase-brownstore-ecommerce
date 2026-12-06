@@ -35,15 +35,30 @@ export const GINI_PUT_DOCUMENTED_FIELDS = Object.freeze([
   "delete_images",
 ]);
 export const GINI_CHANGED_SYNC_FIELDS = Object.freeze(["price", "quantity"]);
-export const GINI_PILOT_UPDATE = Object.freeze({
+/** The completed 1035-BLUE pilot. It is not an allowlist entry and cannot be sent again. */
+export const GINI_HISTORICAL_PILOT_UPDATE = Object.freeze({
   sku: "1035-BLUE",
   productId: "6adcf9b39dedbaa3dd56914a",
   giniProductId: "602394",
   confirmedPrice: 2250,
   plannedPrice: 2500,
   quantity: 20,
+  body: '{"price":2500}',
 });
-export const GINI_PILOT_UPDATE_BODY = '{"price":2500}';
+/** Exactly one active price-only pilot. Adding another entry is a new approval. */
+export const GINI_PILOT_ALLOWLIST = Object.freeze([
+  Object.freeze({
+    sku: "WK101AI---WK1100GR",
+    productId: "6aae476f023c0be610d48027",
+    giniProductId: "575912",
+    confirmedPrice: 78500,
+    plannedPrice: 92250,
+    quantity: 4,
+    body: '{"price":92250}',
+  }),
+]);
+export const GINI_PILOT_UPDATE = GINI_PILOT_ALLOWLIST[0];
+export const GINI_PILOT_UPDATE_BODY = GINI_PILOT_UPDATE.body;
 export const GINI_IMAGE_LIMIT = 10;
 export const GINI_IMAGE_REPLACEMENT_METHOD = "POST";
 export const GINI_IMAGE_FORM_METHOD = "PUT";
@@ -118,8 +133,46 @@ export function explainGiniPriceQuantityChange({ savedHash, currentPayload, save
   };
 }
 
-export function giniPilotUpdateViolation({ sku, productId, giniProductId, changes, rawBody, live } = {}) {
+export function giniHistoricalPilotReplay(sku) {
+  return normalizeGiniItemCode(sku) === GINI_HISTORICAL_PILOT_UPDATE.sku;
+}
+
+function categoryToken(value) {
+  if (value == null || typeof value === "object") return { id: "", known: false };
+  const text = String(value).trim();
+  if (!/^\d+$/.test(text)) return { id: "", known: false };
+  return { id: text, known: true };
+}
+
+/** Category ids from one direct product payload. Objects and non-numeric values are unreadable. */
+export function giniLiveCategoryFields(data) {
+  const category = categoryToken(data?.category_id ?? data?.category?.id);
+  const subcategory = categoryToken(data?.subcategory_id ?? data?.subcategory?.id);
+  return {
+    categoryId: category.id,
+    subcategoryId: subcategory.id,
+    categoryKnown: category.known,
+    subcategoryKnown: subcategory.known,
+  };
+}
+
+/**
+ * The live product category must equal the saved mapping.
+ * A missing or unreadable live id fails closed. The saved ids must already be numeric.
+ */
+export function giniPilotLiveCategoryViolation(live, saved = {}) {
+  const savedCategory = categoryToken(saved.categoryId);
+  const savedSubcategory = categoryToken(saved.subcategoryId);
+  if (!savedCategory.known || !savedSubcategory.known) return "pilot_mapping_unconfigured";
+  if (live?.categoryKnown !== true || live?.subcategoryKnown !== true) return "pilot_live_category_missing";
+  if (live.categoryId !== savedCategory.id) return "pilot_live_category_mismatch";
+  if (live.subcategoryId !== savedSubcategory.id) return "pilot_live_subcategory_mismatch";
+  return "";
+}
+
+export function giniPilotUpdateViolation({ sku, productId, giniProductId, changes, rawBody, live, categoryId, subcategoryId } = {}) {
   const target = GINI_PILOT_UPDATE;
+  if (giniHistoricalPilotReplay(sku)) return "historical_pilot_replay_refused";
   if (normalizeGiniItemCode(sku) !== target.sku) return "pilot_sku_not_allowed";
   if (String(productId || "") !== target.productId) return "pilot_product_not_allowed";
   if (String(giniProductId || "") !== target.giniProductId) return "pilot_gini_id_not_allowed";
@@ -132,7 +185,7 @@ export function giniPilotUpdateViolation({ sku, productId, giniProductId, change
   if (normalizeGiniItemCode(live.sku) !== target.sku) return "pilot_live_sku_mismatch";
   if (live.priceKnown !== true || Number(live.price) !== target.confirmedPrice) return "pilot_live_price_mismatch";
   if (live.quantityKnown !== true || Number(live.quantity) !== target.quantity) return "pilot_live_quantity_mismatch";
-  return "";
+  return giniPilotLiveCategoryViolation(live, { categoryId, subcategoryId });
 }
 
 export function sameUpdateChanges(left, right) {

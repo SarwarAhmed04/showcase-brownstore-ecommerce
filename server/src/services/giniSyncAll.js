@@ -37,7 +37,9 @@ import {
   giniPartialUpdateBody,
   giniProductUpdatePath,
   GINI_CHANGED_PREVIEW_TTL_MS,
+  GINI_HISTORICAL_PILOT_UPDATE,
   GINI_PILOT_UPDATE,
+  giniPilotLiveCategoryViolation,
   GINI_PRODUCT_UPDATE_CONTENT_TYPE,
   GINI_PRODUCT_UPDATE_METHOD,
 } from "../utils/giniProductUpdateContract.js";
@@ -50,7 +52,7 @@ import {
   performGiniRequest,
   sanitizeGiniText,
 } from "./giniConnection.js";
-import { findExistingGiniProduct } from "./giniSkuLookup.js";
+import { findExistingGiniProduct, readDirectGiniProduct } from "./giniSkuLookup.js";
 import { isGiniHistoricalHoldSku } from "../utils/giniHistoricalHold.js";
 import { classifyOfficialFieldChange, localConfirmedCatalogDecision } from "../utils/giniCatalogSync.js";
 import {
@@ -2244,6 +2246,7 @@ async function lookupForChangedPreview(sku, shared) {
   if (shared.apiDown) return { error: true, failure: shared.apiDown, status: 0 };
   const key = giniSkuKey(sku);
   if (key && shared.lookupCache.has(key)) return shared.lookupCache.get(key);
+  if (shared.directOnly === true) return { error: true, exists: false, failure: "error", status: 0 };
   let attempt = 0;
   let found = { error: true, failure: "error", status: 0 };
   while (attempt < 4) {
@@ -2632,6 +2635,7 @@ async function inspectChangedSend(saved, shared, snapshots) {
   });
   return {
     rateLimited: false,
+    confirmFullHash: explained.confirmFullHash === true,
     row: {
       classification: outcome.classification,
       code: outcome.code,
@@ -2665,6 +2669,7 @@ export const SINGLE_SKU_CHANGED_PREVIEW = GINI_PILOT_UPDATE;
 
 export function assertSingleSkuChangedPreviewTarget({ sku = "", productId = "", giniProductId = "" } = {}) {
   const target = SINGLE_SKU_CHANGED_PREVIEW;
+  if (normalizeGiniItemCode(sku) === GINI_HISTORICAL_PILOT_UPDATE.sku) return "historical_pilot_replay_refused";
   if (normalizeGiniItemCode(sku) !== target.sku) return "sku_not_allowed";
   if (String(productId || "") !== target.productId) return "product_not_allowed";
   if (String(giniProductId || "") !== target.giniProductId) return "gini_product_not_allowed";
@@ -2693,9 +2698,12 @@ function changedPreviewStoredRow(row) {
   };
 }
 
-export function singleSkuChangedPreviewDecision(row, confirmed = null) {
+export function singleSkuChangedPreviewDecision(row, confirmed = null, { confirmFullHash = false } = {}) {
   const target = SINGLE_SKU_CHANGED_PREVIEW;
   if (!row) return { ok: false, reason: "preview_row_missing" };
+  if (normalizeGiniItemCode(row.sku) === GINI_HISTORICAL_PILOT_UPDATE.sku) {
+    return { ok: false, reason: "historical_pilot_replay_refused" };
+  }
   if (giniSkuKey(row.sku) !== giniSkuKey(target.sku)) return { ok: false, reason: "sku_mismatch" };
   if (String(row.productId || "") !== target.productId) return { ok: false, reason: "product_mismatch" };
   if (String(row.giniProductId || "") !== target.giniProductId) return { ok: false, reason: "gini_id_mismatch" };
@@ -2712,6 +2720,7 @@ export function singleSkuChangedPreviewDecision(row, confirmed = null) {
   }
   if (Number(confirmed?.quantity) !== target.quantity) return { ok: false, reason: "quantity_not_confirmed" };
   if ((row.changes || []).some((item) => item?.field === "quantity")) return { ok: false, reason: "quantity_changed" };
+  if (confirmFullHash !== true) return { ok: false, reason: "full_hash_unconfirmed" };
   return { ok: true, reason: "" };
 }
 
@@ -2802,8 +2811,11 @@ function singleSkuPreviewResult(snapshot, row) {
  */
 export async function startGiniSingleSkuChangedPreview({ sku = "", productId = "", giniProductId = "" } = {}) {
   const targetError = assertSingleSkuChangedPreviewTarget({ sku, productId, giniProductId });
+  if (targetError === "historical_pilot_replay_refused") {
+    throw new GiniBulkError("The completed pilot SKU 1035-BLUE cannot be previewed again.", { status: 409, code: targetError });
+  }
   if (targetError) {
-    throw new GiniBulkError("This Changed Preview accepts only SKU 1035-BLUE.", { status: 409, code: targetError });
+    throw new GiniBulkError(`This Changed Preview accepts only SKU ${SINGLE_SKU_CHANGED_PREVIEW.sku}.`, { status: 409, code: targetError });
   }
   if (await changedPreviewIsActive()) {
     throw new GiniBulkError("A Changed Preview is already running. The single-SKU preview was not started.", {
@@ -2850,6 +2862,49 @@ export async function startGiniSingleSkuChangedPreview({ sku = "", productId = "
   if (connection.status !== "connected") {
     throw new GiniBulkError("Connect GINI API first.", { status: 409, code: "connection_required" });
   }
+  const direct = await readDirectGiniProduct(target.sku);
+  if (direct.failure === "auth" || direct.failure === "edge") {
+    throw new GiniBulkError("GINI rejected the direct product read. Nothing was saved.", {
+      status: direct.failure === "auth" ? 401 : 403,
+      code: direct.failure === "edge" ? "gini_edge_blocked" : "auth_failed",
+    });
+  }
+  if (direct.failure === "rate_limited") {
+    throw new GiniBulkError("GINI rate limited the direct product read. Nothing was saved.", {
+      status: 429,
+      code: "rate_limited",
+    });
+  }
+  if (direct.exists !== true) {
+    throw new GiniBulkError("The live GINI product was not confirmed by a direct read. Nothing was saved.", {
+      status: 409,
+      code: direct.exists === false && direct.error !== true ? "confirmed_send_missing" : "confirmed_send_unverified",
+    });
+  }
+  if (giniSkuKey(direct.sku) !== skuKey) {
+    throw new GiniBulkError("The live GINI SKU does not match this pilot. Nothing was saved.", {
+      status: 409,
+      code: "confirmed_send_sku_mismatch",
+    });
+  }
+  if (String(direct.giniProductId) !== target.giniProductId) {
+    throw new GiniBulkError("The live GINI id does not match this pilot. Nothing was saved.", {
+      status: 409,
+      code: "confirmed_send_id_mismatch",
+    });
+  }
+  if (Number(direct.price) !== target.confirmedPrice) {
+    throw new GiniBulkError("The live GINI price is not the confirmed pilot price. Nothing was saved.", {
+      status: 409,
+      code: "pilot_live_price_mismatch",
+    });
+  }
+  if (Number(direct.quantity) !== target.quantity) {
+    throw new GiniBulkError("The live GINI quantity is not the confirmed pilot quantity. Nothing was saved.", {
+      status: 409,
+      code: "pilot_live_quantity_mismatch",
+    });
+  }
   const live = await fetchGiniCategoryTree();
   if (live.connectionRequired) {
     throw new GiniBulkError("Connect GINI API first.", { status: 409, code: "connection_required" });
@@ -2868,7 +2923,8 @@ export async function startGiniSingleSkuChangedPreview({ sku = "", productId = "
     skuOwners: new Map([[skuKey, owners]]),
     productsById: new Map([[String(product._id), product]]),
     mappingCache: new Map(),
-    lookupCache: new Map(),
+    lookupCache: new Map([[skuKey, direct]]),
+    directOnly: true,
     apiDown: "",
     protectedVariantSkuKeys,
   };
@@ -2880,11 +2936,30 @@ export async function startGiniSingleSkuChangedPreview({ sku = "", productId = "
     });
   }
   const confirmed = snapshots.get(confirmedFieldSnapshotKey(send.skuKey || send.sku, send.giniProductId, send.payloadHash)) || null;
-  const decision = singleSkuChangedPreviewDecision(inspected.row, confirmed);
+  const decision = singleSkuChangedPreviewDecision(inspected.row, confirmed, {
+    confirmFullHash: inspected.confirmFullHash === true,
+  });
   if (!decision.ok) {
     throw new GiniBulkError("This single-SKU Changed Preview is not an eligible price-only update.", {
       status: 409,
       code: decision.reason,
+    });
+  }
+  const savedMapping = mappingFromTree(taxonomyValuesForProduct(product, eligibility), live.categories || []);
+  if (savedMapping.blockers?.length) {
+    throw new GiniBulkError("The saved category mapping is not configured in the live GINI tree. Nothing was saved.", {
+      status: 409,
+      code: savedMapping.blockers[0],
+    });
+  }
+  const categoryViolation = giniPilotLiveCategoryViolation(direct, {
+    categoryId: savedMapping.category?.id,
+    subcategoryId: savedMapping.subcategory?.id,
+  });
+  if (categoryViolation) {
+    throw new GiniBulkError("The live GINI category does not match the saved mapping. Nothing was saved.", {
+      status: 409,
+      code: categoryViolation,
     });
   }
   const storedRows = [changedPreviewStoredRow(inspected.row)];
