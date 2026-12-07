@@ -20,8 +20,7 @@ import {
   explainGiniPriceQuantityChange,
   giniChangedPreviewSignature,
   giniPartialUpdateBody,
-  giniBlockedPilotReplay,
-  giniHistoricalPilotReplay,
+  giniPilotReplayRefusal,
   giniLiveCategoryFields,
   giniPilotUpdateViolation,
   giniProductUpdatePath,
@@ -84,6 +83,18 @@ function safeText(value) {
 
 function fail(message, code, status = 409) {
   throw new GiniUpdateError(message, { status, code });
+}
+
+function refuseReplay(code) {
+  if (code === "historical_pilot_replay_refused") {
+    fail("The completed pilot SKU 1035-BLUE cannot be updated again.", code, 409);
+  }
+  if (code === "blocked_pilot_replay_refused") {
+    fail("The blocked pilot SKU WK101AI---WK1100GR cannot be updated.", code, 409);
+  }
+  if (code === "completed_pilot_replay_refused") {
+    fail("The completed pilot SKU NJ---138 cannot be updated again.", code, 409);
+  }
 }
 
 function publicJob(job) {
@@ -484,13 +495,17 @@ async function executeUpdate(job) {
   if (current.status === "paused") {
     return resultOf(current, { ok: false, code: "paused", message: "The GINI update is paused. Nothing was sent." });
   }
+  refuseReplay(giniPilotReplayRefusal({
+    sku: current.sku,
+    productId: current.productId,
+    giniProductId: current.giniProductId,
+  }));
   const prepared = await loadPrepared(current);
-  if (pilotLock && giniHistoricalPilotReplay(prepared.sku)) {
-    fail("The completed pilot SKU 1035-BLUE cannot be updated again.", "historical_pilot_replay_refused", 409);
-  }
-  if (pilotLock && giniBlockedPilotReplay(prepared.sku)) {
-    fail("The blocked pilot SKU WK101AI---WK1100GR cannot be updated.", "blocked_pilot_replay_refused", 409);
-  }
+  refuseReplay(giniPilotReplayRefusal({
+    sku: prepared.sku,
+    productId: String(prepared.doc?._id || ""),
+    giniProductId: prepared.giniProductId,
+  }));
   if (pilotLock && normalizeGiniItemCode(prepared.sku) !== GINI_PILOT_UPDATE.sku) {
     fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);
   }
@@ -920,12 +935,7 @@ export async function startGiniChangedSync({
   if (!Array.isArray(expectedChanges) || !expectedChanges.length) {
     fail("Confirm the exact changed fields before updating.", "confirm_required", 400);
   }
-  if (pilotLock && giniHistoricalPilotReplay(normalized)) {
-    fail("The completed pilot SKU 1035-BLUE cannot be updated again.", "historical_pilot_replay_refused", 409);
-  }
-  if (pilotLock && giniBlockedPilotReplay(normalized)) {
-    fail("The blocked pilot SKU WK101AI---WK1100GR cannot be updated.", "blocked_pilot_replay_refused", 409);
-  }
+  refuseReplay(giniPilotReplayRefusal(normalized));
   if (pilotLock && normalized !== GINI_PILOT_UPDATE.sku) {
     fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);
   }

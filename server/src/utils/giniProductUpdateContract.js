@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { giniPayloadHash } from "./giniSyncEvaluate.js";
-import { GINI_PRODUCTS_PATH, normalizeGiniItemCode } from "./giniSyncOnePlan.js";
+import { GINI_PRODUCTS_PATH, giniSkuKey, normalizeGiniItemCode } from "./giniSyncOnePlan.js";
 
 /**
  * Verified from the GINI Merchant API product docs and the official
@@ -54,6 +54,19 @@ export const GINI_BLOCKED_PILOT_UPDATE = Object.freeze({
   plannedPrice: 92250,
   quantity: 4,
   body: '{"price":92250}',
+});
+/**
+ * NJ---138 was updated and confirmed. The allowlist record stays in place,
+ * and this separate record permanently refuses another preview or PUT.
+ */
+export const GINI_COMPLETED_PILOT_UPDATE = Object.freeze({
+  sku: "NJ---138",
+  productId: "6ac1f5e7d59261fbdd381673",
+  giniProductId: "577951",
+  confirmedPrice: 9500,
+  plannedPrice: 10000,
+  quantity: 10,
+  body: '{"price":10000}',
 });
 /** Exactly one active price-only pilot. Adding another entry is a new approval. */
 export const GINI_PILOT_ALLOWLIST = Object.freeze([
@@ -147,6 +160,18 @@ export function giniHistoricalPilotReplay(sku) {
   return normalizeGiniItemCode(sku) === GINI_HISTORICAL_PILOT_UPDATE.sku;
 }
 
+/** True when any of the three confirmed NJ---138 identifiers is presented again. */
+export function giniCompletedPilotReplay(value = "") {
+  const sku = typeof value === "string" ? value : value?.sku;
+  const productId = typeof value === "string" ? "" : value?.productId;
+  const giniProductId = typeof value === "string" ? "" : value?.giniProductId;
+  const item = GINI_COMPLETED_PILOT_UPDATE;
+  const skuMatch = Boolean(giniSkuKey(sku)) && giniSkuKey(sku) === giniSkuKey(item.sku);
+  const productMatch = Boolean(String(productId || "")) && String(productId) === item.productId;
+  const giniMatch = Boolean(String(giniProductId || "")) && String(giniProductId) === item.giniProductId;
+  return skuMatch || productMatch || giniMatch;
+}
+
 export function giniBlockedPilotReplay(value = "") {
   const sku = typeof value === "string" ? value : value?.sku;
   const productId = typeof value === "string" ? "" : value?.productId;
@@ -154,6 +179,23 @@ export function giniBlockedPilotReplay(value = "") {
   return normalizeGiniItemCode(sku) === GINI_BLOCKED_PILOT_UPDATE.sku
     || String(productId || "") === GINI_BLOCKED_PILOT_UPDATE.productId
     || String(giniProductId || "") === GINI_BLOCKED_PILOT_UPDATE.giniProductId;
+}
+
+/**
+ * Replay refusal for the finished and blocked pilots.
+ * This does not consult pilotLock. Any one matching identifier is enough.
+ */
+export function giniPilotReplayRefusal(value = "") {
+  const sku = typeof value === "string" ? value : value?.sku;
+  const productId = typeof value === "string" ? "" : value?.productId;
+  const giniProductId = typeof value === "string" ? "" : value?.giniProductId;
+  const historical = GINI_HISTORICAL_PILOT_UPDATE;
+  const historicalProduct = Boolean(String(productId || "")) && String(productId) === historical.productId;
+  const historicalGini = Boolean(String(giniProductId || "")) && String(giniProductId) === historical.giniProductId;
+  if (giniHistoricalPilotReplay(sku) || historicalProduct || historicalGini) return "historical_pilot_replay_refused";
+  if (giniBlockedPilotReplay({ sku, productId, giniProductId })) return "blocked_pilot_replay_refused";
+  if (giniCompletedPilotReplay({ sku, productId, giniProductId })) return "completed_pilot_replay_refused";
+  return "";
 }
 
 function categoryToken(value) {
@@ -191,8 +233,8 @@ export function giniPilotLiveCategoryViolation(live, saved = {}) {
 
 export function giniPilotUpdateViolation({ sku, productId, giniProductId, changes, rawBody, live, categoryId, subcategoryId } = {}) {
   const target = GINI_PILOT_UPDATE;
-  if (giniHistoricalPilotReplay(sku)) return "historical_pilot_replay_refused";
-  if (giniBlockedPilotReplay({ sku, productId, giniProductId })) return "blocked_pilot_replay_refused";
+  const replay = giniPilotReplayRefusal({ sku, productId, giniProductId });
+  if (replay) return replay;
   if (normalizeGiniItemCode(sku) !== target.sku) return "pilot_sku_not_allowed";
   if (String(productId || "") !== target.productId) return "pilot_product_not_allowed";
   if (String(giniProductId || "") !== target.giniProductId) return "pilot_gini_id_not_allowed";

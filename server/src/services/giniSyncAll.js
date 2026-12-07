@@ -40,6 +40,8 @@ import {
   GINI_HISTORICAL_PILOT_UPDATE,
   GINI_PILOT_UPDATE,
   giniBlockedPilotReplay,
+  giniCompletedPilotReplay,
+  giniPilotReplayRefusal,
   giniPilotLiveCategoryViolation,
   GINI_PRODUCT_UPDATE_CONTENT_TYPE,
   GINI_PRODUCT_UPDATE_METHOD,
@@ -1181,6 +1183,21 @@ async function storeCatalogUpdate(state, audit) {
 }
 
 async function postCatalogUpdate(doc, evaluation, shared, { identityVerified = false } = {}) {
+  const replay = giniPilotReplayRefusal({
+    sku: evaluation?.sku,
+    productId: evaluation?.productId || doc?._id,
+    giniProductId: evaluation?.giniProductId,
+  });
+  if (replay) {
+    return withIdentity(doc, evaluation, {
+      classification: "BLOCKED",
+      blockers: [replay],
+      reason: blockerMessage(replay),
+      errorCode: replay,
+      giniProductId: evaluation?.giniProductId || "",
+      attemptedSend: false,
+    });
+  }
   if (isGiniHistoricalHoldSku(evaluation?.sku)) {
     return reconcileResult(doc, evaluation, "historical_sku_hold", evaluation.giniProductId);
   }
@@ -2651,8 +2668,16 @@ async function inspectChangedSend(saved, shared, snapshots) {
       currentHash,
       changes,
       updateChanges: explained.ok ? explained.changes : [],
-      updateEligible: explained.ok === true,
-      updateBlocker: explained.ok ? "" : explained.code || "",
+      updateEligible: explained.ok === true && !giniCompletedPilotReplay({
+        sku: savedSku,
+        productId: String(saved.productId || ""),
+        giniProductId: savedId,
+      }),
+      updateBlocker: giniCompletedPilotReplay({
+        sku: savedSku,
+        productId: String(saved.productId || ""),
+        giniProductId: savedId,
+      }) ? "completed_pilot_replay_refused" : (explained.ok ? "" : explained.code || ""),
       identityMatched,
       fieldsCompared: Boolean(snapshot),
       images,
@@ -2672,6 +2697,7 @@ export function assertSingleSkuChangedPreviewTarget({ sku = "", productId = "", 
   const target = SINGLE_SKU_CHANGED_PREVIEW;
   if (normalizeGiniItemCode(sku) === GINI_HISTORICAL_PILOT_UPDATE.sku) return "historical_pilot_replay_refused";
   if (giniBlockedPilotReplay({ sku, productId, giniProductId })) return "blocked_pilot_replay_refused";
+  if (giniCompletedPilotReplay({ sku, productId, giniProductId })) return "completed_pilot_replay_refused";
   if (normalizeGiniItemCode(sku) !== target.sku) return "sku_not_allowed";
   if (String(productId || "") !== target.productId) return "product_not_allowed";
   if (String(giniProductId || "") !== target.giniProductId) return "gini_product_not_allowed";
@@ -2708,6 +2734,9 @@ export function singleSkuChangedPreviewDecision(row, confirmed = null, { confirm
   }
   if (giniBlockedPilotReplay({ sku: row.sku, productId: row.productId, giniProductId: row.giniProductId })) {
     return { ok: false, reason: "blocked_pilot_replay_refused" };
+  }
+  if (giniCompletedPilotReplay({ sku: row.sku, productId: row.productId, giniProductId: row.giniProductId })) {
+    return { ok: false, reason: "completed_pilot_replay_refused" };
   }
   if (giniSkuKey(row.sku) !== giniSkuKey(target.sku)) return { ok: false, reason: "sku_mismatch" };
   if (String(row.productId || "") !== target.productId) return { ok: false, reason: "product_mismatch" };
@@ -2818,6 +2847,9 @@ export async function startGiniSingleSkuChangedPreview({ sku = "", productId = "
   const targetError = assertSingleSkuChangedPreviewTarget({ sku, productId, giniProductId });
   if (targetError === "historical_pilot_replay_refused") {
     throw new GiniBulkError("The completed pilot SKU 1035-BLUE cannot be previewed again.", { status: 409, code: targetError });
+  }
+  if (targetError === "completed_pilot_replay_refused") {
+    throw new GiniBulkError("The completed pilot SKU NJ---138 cannot be previewed again.", { status: 409, code: targetError });
   }
   if (targetError) {
     throw new GiniBulkError(`This Changed Preview accepts only SKU ${SINGLE_SKU_CHANGED_PREVIEW.sku}.`, { status: 409, code: targetError });
