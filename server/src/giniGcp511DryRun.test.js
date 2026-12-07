@@ -235,6 +235,107 @@ test("duplicate and mixed-case ownership fail closed before a GET", async () => 
   assert.equal(parent.report.reason, "parent_owner_conflict");
 });
 
+test("a blank createPayloadHash accepts the create row hash and still confirms the full hash", async () => {
+  const hash = restoredHash();
+  const send = { ...savedSend(hash), createPayloadHash: "" };
+  const local = assessGcp511DryRunLocal(readyInput({ send, hash }));
+  assert.equal(local.ok, true);
+  assert.equal(local.report.confirmFullHash, true);
+  assert.equal(local.report.giniProductRequests, 0);
+  const transport = readerFor(liveData());
+  const report = await verifyGcp511DryRun(local, transport.readProduct);
+  assert.equal(transport.calls, 1);
+  assertSafeReport(report);
+  assert.equal(report.dryRunPassed, true);
+  assert.equal(report.confirmFullHash, true);
+  assert.equal(report.reason, "");
+  assert.equal(report.updateAuthorization, false);
+});
+
+test("a blank createPayloadHash with a mismatched create hash performs zero GINI reads", async () => {
+  const hash = restoredHash();
+  const send = { ...savedSend(hash), createPayloadHash: "" };
+  const mismatched = assessGcp511DryRunLocal(readyInput({
+    send,
+    hash,
+    creates: [savedCreate("different-create-hash")],
+  }));
+  assert.equal(mismatched.ok, false);
+  assert.equal(mismatched.report.reason, "audit_chain_broken");
+  assert.equal(mismatched.report.confirmFullHash, false);
+  const missing = assessGcp511DryRunLocal(readyInput({
+    send,
+    hash,
+    creates: [savedCreate("")],
+  }));
+  assert.equal(missing.ok, false);
+  assert.equal(missing.report.reason, "confirmation_unverified");
+  const transport = readerFor(liveData());
+  for (const local of [mismatched, missing]) {
+    const report = await verifyGcp511DryRun(local, transport.readProduct);
+    assert.equal(report.giniProductRequests, 0);
+    assert.equal(report.dryRunPassed, false);
+    assert.equal(report.updateAuthorization, false);
+  }
+  assert.equal(transport.calls, 0);
+});
+
+test("a stored createPayloadHash must match the create hash", async () => {
+  const hash = restoredHash();
+  const valid = assessGcp511DryRunLocal(readyInput({
+    hash,
+    send: savedSend(hash),
+    audits: [{
+      requestSent: true,
+      status: "updated",
+      kind: "price",
+      method: "PUT",
+      skuKey: giniSkuKey(TARGET.sku),
+      giniProductId: TARGET.giniProductId,
+      previousPayloadHash: hash,
+      confirmsPayloadHash: false,
+      changes: [],
+      body: {},
+      createdAt: new Date("2026-11-02T00:00:00.000Z"),
+    }],
+  }));
+  assert.equal(valid.ok, true);
+  assert.equal(valid.report.confirmFullHash, true);
+  const broken = assessGcp511DryRunLocal(readyInput({
+    hash,
+    send: { ...savedSend(hash), createPayloadHash: "other-origin" },
+  }));
+  assert.equal(broken.ok, false);
+  assert.equal(broken.report.reason, "audit_chain_broken");
+  assert.equal(broken.report.confirmFullHash, false);
+  const transport = readerFor(liveData());
+  const report = await verifyGcp511DryRun(broken, transport.readProduct);
+  assert.equal(transport.calls, 0);
+  assert.equal(report.giniProductRequests, 0);
+  assert.equal(report.dryRunPassed, false);
+  assert.equal(report.updateAuthorization, false);
+});
+
+test("conflicting create rows fail closed before a GET", async () => {
+  const hash = restoredHash();
+  const local = assessGcp511DryRunLocal(readyInput({
+    hash,
+    creates: [
+      savedCreate(hash),
+      { ...savedCreate(hash), classification: "ALREADY_EXISTS", createdAt: new Date("2026-11-03T00:00:00.000Z") },
+    ],
+  }));
+  assert.equal(local.ok, false);
+  assert.equal(local.report.reason, "confirmation_inconsistent");
+  assert.equal(local.report.confirmFullHash, false);
+  const transport = readerFor(liveData());
+  const report = await verifyGcp511DryRun(local, transport.readProduct);
+  assert.equal(transport.calls, 0);
+  assert.equal(report.giniProductRequests, 0);
+  assert.equal(report.dryRunPassed, false);
+  assert.equal(report.updateAuthorization, false);
+});
+
 test("an invalid historical hash chain performs zero GINI reads", async () => {
   const hash = restoredHash();
   const broken = assessGcp511DryRunLocal(readyInput({

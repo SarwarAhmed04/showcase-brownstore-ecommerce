@@ -199,8 +199,7 @@ function sameSend(send) {
   return String(send?.productId || "") === target.productId
     && giniSkuKey(send?.sku || send?.skuKey) === giniSkuKey(target.sku)
     && String(send?.giniProductId || "") === target.giniProductId
-    && Boolean(String(send?.payloadHash || ""))
-    && Boolean(String(send?.createPayloadHash || ""));
+    && Boolean(String(send?.payloadHash || ""));
 }
 
 function fieldUpdates(audit) {
@@ -226,6 +225,8 @@ function confirmedAudit(audit) {
 
 /**
  * The create row is the historical confirmation.
+ * A stored createPayloadHash must equal that create hash.
+ * A blank createPayloadHash leaves the create row hash as the origin.
  * A later confirmed audit must continue that hash, and it must not move price or quantity.
  */
 export function assessGcp511AuditChain(send, creates, audits) {
@@ -241,11 +242,11 @@ export function assessGcp511AuditChain(send, creates, audits) {
   const createHash = String(create.payloadHash || "");
   const sendHash = String(send?.payloadHash || "");
   const originHash = String(send?.createPayloadHash || "");
-  if (!createHash || !sendHash || !originHash) return "confirmation_unverified";
+  if (!createHash || !sendHash) return "confirmation_unverified";
   if (Number(create.giniPrice) !== target.confirmedPrice || Number(create.quantity) !== target.quantity) {
     return "confirmation_unverified";
   }
-  if (originHash !== createHash) return "audit_chain_broken";
+  if (originHash && originHash !== createHash) return "audit_chain_broken";
   const confirmed = (audits || []).filter(confirmedAudit).sort((left, right) => (
     new Date(left.createdAt || 0).getTime() - new Date(right.createdAt || 0).getTime()
   ));
