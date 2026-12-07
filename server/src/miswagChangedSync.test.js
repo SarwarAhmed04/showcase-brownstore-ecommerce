@@ -1477,4 +1477,54 @@ describe("Miswag changed-product sync", { concurrency: 1 }, () => {
     assert.equal(recovered.changedPreview.job.id, String(job._id));
     assert.equal(recovered.changedPreview.sentToMiswag, 0);
   });
+
+  it("shows the active sync counters when a newer changed preview is still on screen", async () => {
+    const sync = await MiswagSyncJob.create({
+      partner: "miswag",
+      status: "paused",
+      mode: "sync",
+      strategy: "changed",
+      batchSize: 15,
+      total: 50552,
+      processed: 40,
+      success: 12,
+      ready: 30,
+      newCount: 2,
+      changedCount: 10,
+      unchangedCount: 18,
+      startedAt: new Date("2026-12-07T07:00:00.000Z"),
+      createdAt: new Date("2026-12-07T07:00:00.000Z"),
+      updatedAt: new Date("2026-12-07T07:40:00.000Z"),
+    });
+    const preview = await MiswagSyncJob.create({
+      partner: "miswag",
+      status: "preview",
+      mode: "preview",
+      strategy: "changed",
+      batchSize: 15,
+      total: 50552,
+      processed: 50552,
+      success: 0,
+      ready: 47022,
+      newCount: 25,
+      changedCount: 2945,
+      unchangedCount: 44052,
+      startedAt: new Date("2026-12-07T08:00:00.000Z"),
+      finishedAt: new Date("2026-12-07T08:20:00.000Z"),
+      createdAt: new Date("2026-12-07T08:00:00.000Z"),
+      updatedAt: new Date("2026-12-07T08:20:00.000Z"),
+    });
+
+    const status = await getLatestMiswagSyncJob();
+    assert.equal(status.job.id, String(sync._id));
+    assert.equal(status.job.status, "paused");
+    assert.equal(status.job.mode, "sync");
+    assert.equal(status.job.sent, 12);
+    assert.equal(status.job.processed, 40);
+    assert.equal(status.job.newCount, 2);
+    assert.equal(status.job.changedCount, 10);
+    assert.equal(status.changedPreview.job.id, String(preview._id));
+    assert.equal(status.changedPreview.job.sent, 0);
+    assert.equal(status.changedPreview.job.processed, 50552);
+  });
 });

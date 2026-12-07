@@ -672,6 +672,16 @@ async function findLatestCompletedChangedPreview() {
   return job;
 }
 
+const ACTIVE_SYNC_STATUSES = ["running", "paused", "auth_failed"];
+
+function findActiveMiswagSyncJob() {
+  return MiswagSyncJob.findOne({
+    partner: "miswag",
+    mode: { $ne: "preview" },
+    status: { $in: ACTIVE_SYNC_STATUSES },
+  }).sort({ updatedAt: -1, createdAt: -1 });
+}
+
 /** Re-attach runners after a process restart. Does not reset cursors or delete jobs. */
 export async function ensureMiswagSyncRunner() {
   await ensureMiswagPreviewRunner();
@@ -690,7 +700,7 @@ export async function ensureMiswagSyncRunner() {
 
 export async function getLatestMiswagSyncJob() {
   await ensureMiswagSyncRunner();
-  const [job, changed, activePreview] = await Promise.all([
+  const [latest, changed, activePreview, activeSync] = await Promise.all([
     MiswagSyncJob.findOne({ partner: "miswag" }).sort({ createdAt: -1 }),
     findLatestCompletedChangedPreview(),
     MiswagSyncJob.findOne({
@@ -698,7 +708,11 @@ export async function getLatestMiswagSyncJob() {
       mode: "preview",
       status: "preview_running",
     }).sort({ createdAt: -1 }),
+    findActiveMiswagSyncJob(),
   ]);
+  // A finished Changed Preview is often newer than the sync that is actually sending.
+  // The screen must follow that sync's counters. Sending itself is unchanged.
+  const job = activeSync || latest;
   return {
     job: job ? publicJob(job, { recentFailures: await recentFailureRows(job._id) }) : null,
     changedPreview: changed ? await previewEnvelope(changed) : null,

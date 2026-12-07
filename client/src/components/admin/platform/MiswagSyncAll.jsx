@@ -115,7 +115,10 @@ export default function MiswagSyncAll({ t, syncEnabled: syncEnabledProp }) {
 
   const runningPreview =
     [activePreview?.job, job, preview?.job].find((row) => row?.status === "preview_running") || null;
-  const live = job && ["running", "paused", "auth_failed"].includes(job.status) ? job : null;
+  const live =
+    job && job.mode !== "preview" && ["running", "paused", "auth_failed"].includes(job.status)
+      ? job
+      : null;
   const previewTime = preview?.job?.createdAt ? new Date(preview.job.createdAt).getTime() : 0;
   const jobTime = job?.createdAt ? new Date(job.createdAt).getTime() : 0;
   const current = runningPreview || live || (job && jobTime >= previewTime ? job : preview?.job) || job;
@@ -227,7 +230,7 @@ export default function MiswagSyncAll({ t, syncEnabled: syncEnabledProp }) {
       </div>
 
       {runningPreview ? <p className="mt-4 text-sm text-brown/70">{t.miswagPreviewRunning}</p> : null}
-      {changedPreviewJobId ? (
+      {changedPreviewJobId && !live ? (
         <p className="mt-4 text-sm text-emerald-800" data-miswag-changed-preview-ready="true">
           {t.miswagChangedPreviewReady}
         </p>
