@@ -61,12 +61,28 @@ export function setGiniUpdateBeforeSend(fn) {
   beforeSend = typeof fn === "function" ? fn : null;
 }
 
+export function giniPilotLockState() {
+  if (pilotLock === true) return "locked";
+  if (pilotLock === false) return "unlocked";
+  return "unverified";
+}
+
 export function giniPilotLockEnabled() {
-  return pilotLock;
+  return giniPilotLockState() === "locked";
 }
 
 export function setGiniPilotLockForTests(enabled) {
-  pilotLock = enabled !== false;
+  if (enabled === true || enabled === false) pilotLock = enabled;
+  else pilotLock = null;
+}
+
+function assertPilotLockKnown() {
+  const state = giniPilotLockState();
+  if (state === "locked") return state;
+  if (state === "unlocked") {
+    fail("The single-product pilot lock is not enabled. Nothing was sent.", "pilot_lock_disabled", 409);
+  }
+  fail("The GINI pilot lock state cannot be verified. Nothing was sent.", "pilot_lock_unverified", 409);
 }
 
 export function resetGiniUpdateForTests() {
@@ -204,7 +220,11 @@ function pilotLiveValues(live, side) {
     && live.priceKnown === true
     && Number(live.price) === price
     && live.quantityKnown === true
-    && Number(live.quantity) === target.quantity;
+    && Number(live.quantity) === target.quantity
+    && live.categoryKnown === true
+    && live.subcategoryKnown === true
+    && String(live.categoryId) === String(target.categoryId)
+    && String(live.subcategoryId) === String(target.subcategoryId);
 }
 
 function valuesMatch(live, changes, side) {
@@ -455,36 +475,17 @@ async function settlePilotAudit(audit, live) {
   return { done: true, ok: false, reconciled: true, code: "update_uncertain" };
 }
 
-async function settleOpenAudit(audit, live, { allowContinue }) {
-  if (pilotLock) return settlePilotAudit(audit, live);
-  const savedId = String(audit.giniProductId || "");
-  const skuKey = audit.skuKey;
-  const identityOk =
-    live.state === "found" && live.giniProductId === savedId && giniSkuKey(live.sku) === skuKey;
-  if (identityOk && valuesMatch(live, audit.changes, "new")) {
-    const state = await GiniSyncSendState.findOne({ partner: "gini", skuKey, giniProductId: savedId });
-    const stored = state ? await storeVerifiedUpdate(state, audit) : false;
-    const fieldOnly = audit.confirmsPayloadHash === false;
+async function settleOpenAudit(audit, live) {
+  const lockState = giniPilotLockState();
+  if (lockState !== "locked") {
+    const code = lockState === "unlocked" ? "pilot_lock_disabled" : "pilot_lock_unverified";
     await GiniProductUpdateAudit.updateOne(
       { _id: audit._id },
-      { $set: { status: stored ? "reconciled_applied" : "uncertain", errorCode: stored ? (fieldOnly ? "fields_confirmed_hash_kept" : "") : "hash_not_stored" } }
+      { $set: { status: "uncertain", errorCode: code } }
     );
-    return { done: true, ok: stored, reconciled: true, code: stored ? (fieldOnly ? "fields_confirmed_hash_kept" : "") : "update_uncertain" };
+    return { done: true, ok: false, reconciled: true, code };
   }
-  if (identityOk && valuesMatch(live, audit.changes, "old")) {
-    await GiniProductUpdateAudit.updateOne(
-      { _id: audit._id },
-      { $set: { status: "reconciled_not_applied", errorCode: "update_not_applied" } }
-    );
-    return allowContinue
-      ? { done: false }
-      : { done: true, ok: false, reconciled: true, code: "update_not_applied" };
-  }
-  await GiniProductUpdateAudit.updateOne(
-    { _id: audit._id },
-    { $set: { status: "uncertain", errorCode: "update_uncertain" } }
-  );
-  return { done: true, ok: false, reconciled: true, code: "update_uncertain" };
+  return settlePilotAudit(audit, live);
 }
 
 async function executeUpdate(job) {
@@ -500,13 +501,14 @@ async function executeUpdate(job) {
     productId: current.productId,
     giniProductId: current.giniProductId,
   }));
+  const lockState = assertPilotLockKnown();
   const prepared = await loadPrepared(current);
   refuseReplay(giniPilotReplayRefusal({
     sku: prepared.sku,
     productId: String(prepared.doc?._id || ""),
     giniProductId: prepared.giniProductId,
   }));
-  if (pilotLock && normalizeGiniItemCode(prepared.sku) !== GINI_PILOT_UPDATE.sku) {
+  if (lockState === "locked" && normalizeGiniItemCode(prepared.sku) !== GINI_PILOT_UPDATE.sku) {
     fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);
   }
   const imageHold = await GiniProductUpdateAudit.findOne({
@@ -550,7 +552,7 @@ async function executeUpdate(job) {
     const live = await readLiveProduct(prepared.sku);
     if (live.state === "auth") fail(live.message || "GINI rejected the reconciliation lookup.", "auth_failed", 401);
     if (live.state === "rate_limited") fail(live.message || "GINI rate limited the reconciliation lookup.", "rate_limited", 429);
-    const settled = await settleOpenAudit(pending, live, { allowContinue: !pilotLock });
+    const settled = await settleOpenAudit(pending, live);
     if (settled.done) {
       const finished = await markJob(current._id, {
         status: settled.ok ? "completed" : "uncertain",
@@ -575,7 +577,7 @@ async function executeUpdate(job) {
     }
   }
 
-  if (pilotLock) {
+  if (lockState === "locked") {
     const liveNow = await readLiveProduct(prepared.sku);
     const violation = giniPilotUpdateViolation({
       sku: prepared.sku,
@@ -644,7 +646,7 @@ async function executeUpdate(job) {
     response = await performGiniJsonRequest({ method: "PUT", path: prepared.path, rawBody: prepared.rawBody });
   } catch (err) {
     const live = await readLiveProduct(prepared.sku).catch(() => ({ state: "uncertain" }));
-    const settled = await settleOpenAudit(audit, live, { allowContinue: false });
+    const settled = await settleOpenAudit(audit, live);
     const status = settled.ok ? "completed" : "uncertain";
     const finished = await markJob(current._id, {
       status,
@@ -676,7 +678,7 @@ async function executeUpdate(job) {
       changes: prepared.explained.changes,
     })
   ) {
-    if (pilotLock) {
+    if (lockState === "locked") {
       const readBack = await readLiveProduct(prepared.sku);
       if (!pilotLiveValues(readBack, "new") || prepared.explained.confirmFullHash !== true) {
         const code = prepared.explained.confirmFullHash === true ? "post_put_unverified" : "full_hash_unconfirmed";
@@ -868,7 +870,7 @@ async function executeUpdate(job) {
   }
 
   const live = await readLiveProduct(prepared.sku).catch(() => ({ state: "uncertain" }));
-  const settled = await settleOpenAudit(audit, live, { allowContinue: false });
+  const settled = await settleOpenAudit(audit, live);
   const finished = await markJob(current._id, {
     status: settled.ok ? "completed" : "uncertain",
     finishedAt: new Date(),
@@ -936,7 +938,8 @@ export async function startGiniChangedSync({
     fail("Confirm the exact changed fields before updating.", "confirm_required", 400);
   }
   refuseReplay(giniPilotReplayRefusal(normalized));
-  if (pilotLock && normalized !== GINI_PILOT_UPDATE.sku) {
+  const lockState = assertPilotLockKnown();
+  if (lockState === "locked" && normalized !== GINI_PILOT_UPDATE.sku) {
     fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);
   }
   const skuKey = giniSkuKey(normalized);
@@ -1005,6 +1008,15 @@ export async function resumeGiniChangedSync() {
     createdAt: -1,
   });
   if (!job) fail("No paused GINI update to resume.", "not_paused", 404);
+  refuseReplay(giniPilotReplayRefusal({
+    sku: job.sku,
+    productId: job.productId,
+    giniProductId: job.giniProductId,
+  }));
+  const lockState = assertPilotLockKnown();
+  if (lockState === "locked" && normalizeGiniItemCode(job.sku) !== GINI_PILOT_UPDATE.sku) {
+    fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);
+  }
   const claimed = await GiniProductUpdateJob.updateOne(
     { _id: job._id, status: "paused", requestSent: false },
     { $set: { status: "running", pausedAt: null } }

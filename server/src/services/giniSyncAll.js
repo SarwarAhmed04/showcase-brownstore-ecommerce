@@ -66,7 +66,7 @@ import {
 } from "../utils/giniPreviewRecovery.js";
 import { giniMappingStatus, summarizeGiniMappingCoverage } from "../utils/giniCategoryTree.js";
 import { confirmedFieldSnapshotKey, loadConfirmedFieldSnapshots } from "../utils/giniConfirmedFields.js";
-import { giniUpdateWritesEnabled } from "./giniProductUpdate.js";
+import { giniPilotLockState, giniUpdateWritesEnabled } from "./giniProductUpdate.js";
 
 export const GINI_SYNC_BATCH_SIZE = 100;
 export const GINI_BULK_LIMIT_MAX = 25;
@@ -1143,246 +1143,29 @@ async function postCreate(doc, evaluation, shared) {
   });
 }
 
-function updateBodyIsOfficial(parsed) {
-  const keys = Object.keys(parsed || {});
-  return keys.length > 0 && keys.every((key) => key === "price" || key === "quantity");
-}
-
-function updateResponseAccepted(response, { skuKey, giniProductId, changes }) {
-  if (!response || response.edgeBlocked || response.status !== 200) return false;
-  const data = response.json?.data;
-  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
-  const id = data.id == null ? "" : String(data.id).trim();
-  if (!id || id !== String(giniProductId) || giniSkuKey(data.sku) !== skuKey) return false;
-  for (const change of changes || []) {
-    const actual = Number(data[change.field]);
-    if (!Number.isFinite(actual) || actual !== Number(change.new)) return false;
-  }
-  return true;
-}
-
-async function storeCatalogUpdate(state, audit) {
-  const patch = {
-    lastUpdateConfirmedAt: new Date(),
-    lastUpdateAuditId: String(audit._id),
-  };
-  if (audit.confirmsPayloadHash !== false && audit.nextPayloadHash) {
-    patch.payloadHash = audit.nextPayloadHash;
-    if (!state.createPayloadHash) patch.createPayloadHash = audit.previousPayloadHash;
-  }
-  const updated = await GiniSyncSendState.updateOne(
-    {
-      _id: state._id,
-      payloadHash: state.payloadHash,
-      giniProductId: state.giniProductId,
-      skuKey: state.skuKey,
-    },
-    { $set: patch }
-  );
-  return updated.matchedCount > 0;
-}
-
 async function postCatalogUpdate(doc, evaluation, shared, { identityVerified = false } = {}) {
+  void shared;
+  void identityVerified;
   const replay = giniPilotReplayRefusal({
     sku: evaluation?.sku,
     productId: evaluation?.productId || doc?._id,
     giniProductId: evaluation?.giniProductId,
   });
-  if (replay) {
-    return withIdentity(doc, evaluation, {
-      classification: "BLOCKED",
-      blockers: [replay],
-      reason: blockerMessage(replay),
-      errorCode: replay,
-      giniProductId: evaluation?.giniProductId || "",
-      attemptedSend: false,
-    });
-  }
-  if (isGiniHistoricalHoldSku(evaluation?.sku)) {
-    return reconcileResult(doc, evaluation, "historical_sku_hold", evaluation.giniProductId);
-  }
-  if (!giniUpdateWritesEnabled()) {
-    return withIdentity(doc, evaluation, {
-      classification: "BLOCKED",
-      blockers: ["update_writes_disabled"],
-      reason: blockerMessage("update_writes_disabled"),
-      errorCode: "update_writes_disabled",
-      giniProductId: evaluation.giniProductId,
-      attemptedSend: false,
-    });
-  }
-  const state = await GiniSyncSendState.findOne({
-    partner: "gini",
-    skuKey: evaluation.skuKey,
-    productId: evaluation.productId,
-  });
-  if (!state?.giniProductId || !state.payloadHash) {
-    return reconcileResult(doc, evaluation, "confirmed_send_unverified", evaluation.giniProductId);
-  }
-  const openAudit = await GiniProductUpdateAudit.findOne({
-    partner: "gini",
-    skuKey: evaluation.skuKey,
-    requestSent: true,
-    status: { $in: ["pending", "uncertain", "rate_limited"] },
-  }).lean();
-  if (openAudit) {
-    return withIdentity(doc, evaluation, {
-      classification: "UPDATE_UNCERTAIN",
-      blockers: ["update_uncertain"],
-      reason: blockerMessage("update_uncertain"),
-      errorCode: "update_uncertain",
-      giniProductId: String(state.giniProductId),
-      attemptedSend: false,
-      pauseAfter: "paused",
-    });
-  }
-  const lock = await GiniProductUpdateLock.findOne({ skuKey: evaluation.skuKey }).lean();
-  if (lock) {
-    return withIdentity(doc, evaluation, {
-      classification: "BLOCKED",
-      blockers: ["update_in_progress"],
-      reason: blockerMessage("update_in_progress"),
-      errorCode: "update_in_progress",
-      giniProductId: String(state.giniProductId),
-      attemptedSend: false,
-    });
-  }
-  if (!identityVerified) {
-    const found = await lookupSku(evaluation.sku, shared, { fresh: true });
-    const confirmed = classifyConfirmedSend({ plan: evaluation, localSend: state, found });
-    if (confirmed.classification !== "ALREADY_EXISTS") return withIdentity(doc, evaluation, confirmed);
-  }
-  const snapshot =
-    shared.snapshots?.get(confirmedFieldSnapshotKey(state.skuKey, state.giniProductId, state.payloadHash)) || null;
-  const official = classifyOfficialFieldChange({
-    plan: { ...evaluation, payloadPreview: evaluation.payloadPreview, sku: evaluation.sku },
-    localSend: state,
-    snapshot,
-  });
-  if (official.classification !== "CHANGED" || !updateBodyIsOfficial(JSON.parse(giniPartialUpdateBody(official.updateChanges || [])))) {
-    return withIdentity(doc, evaluation, official);
-  }
-  const rawBody = giniPartialUpdateBody(official.updateChanges);
-  const parsed = JSON.parse(rawBody);
-  if (!updateBodyIsOfficial(parsed)) return withIdentity(doc, evaluation, official);
-  const path = giniProductUpdatePath(evaluation.sku);
-  const audit = await GiniProductUpdateAudit.create({
-    partner: "gini",
-    jobId: String(shared.jobId || ""),
-    productId: evaluation.productId,
-    sku: evaluation.sku,
-    skuKey: evaluation.skuKey,
-    giniProductId: String(state.giniProductId),
-    createJobId: state.jobId || "",
-    kind: "json_put",
-    method: "PUT",
-    path,
-    contentType: GINI_PRODUCT_UPDATE_CONTENT_TYPE,
-    body: parsed,
-    changes: official.updateChanges,
-    previousPayloadHash: String(state.payloadHash),
-    nextPayloadHash: "",
-    confirmsPayloadHash: false,
-    status: "pending",
-    requestSent: true,
-  });
-  let response;
-  try {
-    await pace();
-    response = await performGiniJsonRequest({ method: "PUT", path, rawBody });
-  } catch (err) {
-    await GiniProductUpdateAudit.updateOne(
-      { _id: audit._id },
-      { $set: { status: "uncertain", errorCode: "update_uncertain", errorMessage: safeText(err?.message) } }
-    );
-    return withIdentity(doc, evaluation, {
-      classification: "UPDATE_UNCERTAIN",
-      blockers: ["update_uncertain"],
-      reason: safeText(err?.message || blockerMessage("update_uncertain")),
-      errorCode: "update_uncertain",
-      giniProductId: String(state.giniProductId),
-      attemptedSend: true,
-      pauseAfter: "paused",
-    });
-  }
-  if (updateResponseAccepted(response, { skuKey: evaluation.skuKey, giniProductId: state.giniProductId, changes: official.updateChanges })) {
-    const confirmsPayloadHash = official.confirmFullHash === true && Boolean(official.nextPayloadHash);
-    const fullHash = confirmsPayloadHash ? official.nextPayloadHash : "";
-    audit.confirmsPayloadHash = confirmsPayloadHash;
-    audit.nextPayloadHash = fullHash;
-    const stored = await storeCatalogUpdate(state, audit);
-    await GiniProductUpdateAudit.updateOne(
-      { _id: audit._id },
-      {
-        $set: {
-          status: stored ? "updated" : "uncertain",
-          httpStatus: response.status,
-          confirmsPayloadHash,
-          nextPayloadHash: confirmsPayloadHash ? fullHash : "",
-          responseGiniProductId: String(response.json?.data?.id || ""),
-          responseSku: String(response.json?.data?.sku || ""),
-          errorCode: stored ? "" : "hash_not_stored",
-        },
-      }
-    );
-    if (!stored) {
-      return withIdentity(doc, evaluation, {
-        classification: "UPDATE_UNCERTAIN",
-        blockers: ["update_uncertain"],
-        reason: blockerMessage("update_uncertain"),
-        errorCode: "update_uncertain",
-        giniProductId: String(state.giniProductId),
-        httpStatus: response.status,
-        attemptedSend: true,
-        pauseAfter: "paused",
-      });
-    }
-    if (confirmsPayloadHash) state.payloadHash = fullHash;
-    return withIdentity(doc, evaluation, {
-      classification: "UPDATED",
-      blockers: [],
-      reason: "",
-      errorCode: "",
-      giniProductId: String(state.giniProductId),
-      httpStatus: response.status,
-      payloadHash: confirmsPayloadHash ? fullHash : evaluation.payloadHash,
-      attemptedSend: true,
-    });
-  }
-  const pauseAfter = response.edgeBlocked
-    ? "edge_blocked"
-    : response.status === 429
-      ? "rate_limited"
-      : response.status === 401 || response.status === 403
-        ? "auth_failed"
-        : "paused";
-  const errorCode = response.edgeBlocked
-    ? "gini_edge_blocked"
-    : response.status === 429
-      ? "rate_limited"
-      : response.status === 401 || response.status === 403
-        ? "gini_access_forbidden"
-        : "update_uncertain";
-  await GiniProductUpdateAudit.updateOne(
-    { _id: audit._id },
-    {
-      $set: {
-        status: pauseAfter === "paused" ? "uncertain" : pauseAfter,
-        httpStatus: response.status || 0,
-        errorCode,
-        errorMessage: safeText(response.safeErrorMessage),
-      },
-    }
+  const lockState = giniPilotLockState();
+  const code = replay || (
+    lockState === "unverified"
+      ? "pilot_lock_unverified"
+      : lockState === "unlocked"
+        ? "pilot_lock_disabled"
+        : "pilot_catalog_update_refused"
   );
   return withIdentity(doc, evaluation, {
-    classification: "UPDATE_UNCERTAIN",
-    blockers: [errorCode],
-    reason: safeText(response.safeErrorMessage || blockerMessage("update_uncertain")),
-    errorCode,
-    giniProductId: String(state.giniProductId),
-    httpStatus: response.status || 0,
-    attemptedSend: true,
-    pauseAfter,
+    classification: "BLOCKED",
+    blockers: [code],
+    reason: blockerMessage(code),
+    errorCode: code,
+    giniProductId: evaluation?.giniProductId || "",
+    attemptedSend: false,
   });
 }
 
@@ -3365,7 +3148,19 @@ export async function startGiniSyncAll({
       });
     }
   }
-  const sendUpdates = runScope === "full" && previewChanged > 0 && giniUpdateWritesEnabled();
+  const lockState = giniPilotLockState();
+  const updatesRequested = runScope === "full" && previewChanged > 0 && giniUpdateWritesEnabled();
+  if (updatesRequested) {
+    throw new GiniBulkError("Catalog product updates stay closed while the single-product pilot is active.", {
+      status: 409,
+      code: lockState === "unverified"
+        ? "pilot_lock_unverified"
+        : lockState === "unlocked"
+          ? "pilot_lock_disabled"
+          : "pilot_catalog_update_refused",
+    });
+  }
+  const sendUpdates = false;
   const sendCreates = preview.readyCreate > 0;
   if (sendCreates && !giniBulkWritesEnabled()) {
     throw new GiniBulkError("GINI bulk writes are disabled.", { status: 409, code: "bulk_writes_disabled" });
@@ -3488,6 +3283,17 @@ export async function resumeGiniSyncAll() {
   }
   if (job.mode === "sync" && job.applyUpdates === true && !giniUpdateWritesEnabled()) {
     throw new GiniBulkError("GINI update writes are disabled.", { status: 409, code: "update_writes_disabled" });
+  }
+  if (job.mode === "sync" && job.applyUpdates === true) {
+    const state = giniPilotLockState();
+    throw new GiniBulkError("Catalog product updates stay closed while the single-product pilot is active.", {
+      status: 409,
+      code: state === "unverified"
+        ? "pilot_lock_unverified"
+        : state === "unlocked"
+          ? "pilot_lock_disabled"
+          : "pilot_catalog_update_refused",
+    });
   }
   if (job.status === "auth_failed") {
     const connection = await getGiniConnectionPublic();

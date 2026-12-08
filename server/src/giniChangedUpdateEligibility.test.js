@@ -7,6 +7,7 @@ import { giniSkuKey } from "./utils/giniSyncOnePlan.js";
 import { emptyInactiveSets } from "./utils/platformEligibility.js";
 import {
   GINI_BLOCKED_PILOT_UPDATE,
+  GINI_COMPLETED_PILOT_UPDATE,
   GINI_HISTORICAL_PILOT_UPDATE,
   GINI_PILOT_UPDATE,
 } from "./utils/giniProductUpdateContract.js";
@@ -227,29 +228,29 @@ test("duplicate ownership wins when mapping is also missing", () => {
 test("hash-only and NJ---138 stay outside outstanding price and quantity changes", () => {
   const rules = [{ scope: "all", percentage: 25, isActive: true }];
   const doc = product({
-    _id: PILOT.productId,
-    itemCode: PILOT.sku,
+    _id: GINI_COMPLETED_PILOT_UPDATE.productId,
+    itemCode: GINI_COMPLETED_PILOT_UPDATE.sku,
     price: 8000,
-    stock: PILOT.quantity,
+    stock: GINI_COMPLETED_PILOT_UPDATE.quantity,
   });
   const current = planOf(doc, rules);
-  assert.equal(current.giniPrice, PILOT.plannedPrice);
-  assert.equal(current.quantity, PILOT.quantity);
+  assert.equal(current.giniPrice, GINI_COMPLETED_PILOT_UPDATE.plannedPrice);
+  assert.equal(current.quantity, GINI_COMPLETED_PILOT_UPDATE.quantity);
   const currentHash = giniPayloadHash(current.payloadPreview);
   const createHash = "create-hash-9500";
   const pilot = classified(doc, {
     rules,
-    giniProductId: PILOT.giniProductId,
+    giniProductId: GINI_COMPLETED_PILOT_UPDATE.giniProductId,
     hash: currentHash,
     creates: [{
       classification: "CREATED",
-      productId: PILOT.productId,
-      sku: PILOT.sku,
-      skuKey: giniSkuKey(PILOT.sku),
-      giniProductId: PILOT.giniProductId,
+      productId: GINI_COMPLETED_PILOT_UPDATE.productId,
+      sku: GINI_COMPLETED_PILOT_UPDATE.sku,
+      skuKey: giniSkuKey(GINI_COMPLETED_PILOT_UPDATE.sku),
+      giniProductId: GINI_COMPLETED_PILOT_UPDATE.giniProductId,
       payloadHash: createHash,
-      giniPrice: PILOT.confirmedPrice,
-      quantity: PILOT.quantity,
+      giniPrice: GINI_COMPLETED_PILOT_UPDATE.confirmedPrice,
+      quantity: GINI_COMPLETED_PILOT_UPDATE.quantity,
       imageCount: 1,
       createdAt: new Date("2026-11-01T00:00:00.000Z"),
     }],
@@ -259,16 +260,16 @@ test("hash-only and NJ---138 stay outside outstanding price and quantity changes
       confirmsPayloadHash: true,
       previousPayloadHash: createHash,
       nextPayloadHash: currentHash,
-      giniProductId: PILOT.giniProductId,
-      skuKey: giniSkuKey(PILOT.sku),
-      body: { price: PILOT.plannedPrice },
-      changes: [{ field: "price", old: PILOT.confirmedPrice, new: PILOT.plannedPrice }],
+      giniProductId: GINI_COMPLETED_PILOT_UPDATE.giniProductId,
+      skuKey: giniSkuKey(GINI_COMPLETED_PILOT_UPDATE.sku),
+      body: { price: GINI_COMPLETED_PILOT_UPDATE.plannedPrice },
+      changes: [{ field: "price", old: GINI_COMPLETED_PILOT_UPDATE.confirmedPrice, new: GINI_COMPLETED_PILOT_UPDATE.plannedPrice }],
       createdAt: new Date("2026-12-06T00:00:00.000Z"),
     }],
   });
   assert.equal(pilot.candidate, "unchanged");
-  assert.equal(pilot.confirmedPrice, PILOT.plannedPrice);
-  assert.equal(pilot.currentPrice, PILOT.plannedPrice);
+  assert.equal(pilot.confirmedPrice, GINI_COMPLETED_PILOT_UPDATE.plannedPrice);
+  assert.equal(pilot.currentPrice, GINI_COMPLETED_PILOT_UPDATE.plannedPrice);
 
   const hashDoc = product({ _id: "6adcf9b39dedbaa3dd56914c", itemCode: "HASH-1", price: 2500, stock: 4 });
   const hashPlan = planOf(hashDoc);
@@ -298,9 +299,9 @@ test("hash-only and NJ---138 stay outside outstanding price and quantity changes
   assert.equal(report.separate.hashOnly.automaticUpdateCandidates, false);
   assert.equal(report.separate.hashOnly.excludedFromEligibility, true);
   assert.equal(report.separate.unchanged, 1);
-  assert.equal(report.pilot.seen, true);
-  assert.equal(report.pilot.candidate, "unchanged");
+  assert.equal(report.pilot.seen, false);
   assert.equal(report.pilot.outstandingPriceQuantityChange, false);
+  assert.equal(report.reviewSamples.some((sample) => sample.sku === GINI_COMPLETED_PILOT_UPDATE.sku), false);
   assert.equal(report.reviewSamples.some((sample) => sample.sku === PILOT.sku), false);
 });
 
@@ -350,6 +351,8 @@ test("review samples stay at five low-risk rows and exclude completed or refused
     manual("local_price", "6ac1f5e7d59261fbdd381664", "PRICE-4"),
     manual("local_price", "6ac1f5e7d59261fbdd381665", "PRICE-5"),
     manual("local_price", "6ac1f5e7d59261fbdd381660", "PRICE-0"),
+    manual("local_price", "6ac1f5e7d59261fbdd381650", GINI_COMPLETED_PILOT_UPDATE.sku),
+    manual("local_price", "6ac1f5e7d59261fbdd381651", GINI_PILOT_UPDATE.sku),
     manual("local_price", GINI_HISTORICAL_PILOT_UPDATE.productId, GINI_HISTORICAL_PILOT_UPDATE.sku),
     manual("local_price", GINI_BLOCKED_PILOT_UPDATE.productId, GINI_BLOCKED_PILOT_UPDATE.sku),
     manual("local_price_and_quantity", "6ac1f5e7d59261fbdd381667", "BOTH-2"),

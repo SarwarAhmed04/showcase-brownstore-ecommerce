@@ -9,7 +9,8 @@
  * Local ownership, confirmation, hash, price, and gates are proven before any
  * network call. Then one direct product GET and, only when that product matches,
  * one category-tree GET. A failed GET is not retried. No snapshot, audit, job,
- * lock, or update is created. NJ---138 stays the active pilot.
+ * lock, or update is created. The allowlist is TSF01PBEU. This script
+ * still does not authorize a send. NJ---138 stays permanently blocked.
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";

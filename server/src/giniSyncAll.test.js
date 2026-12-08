@@ -71,6 +71,7 @@ import {
   stopGiniSyncAll,
   waitForGiniBulkIdle,
 } from "./services/giniSyncAll.js";
+import { setGiniPilotLockForTests } from "./services/giniProductUpdate.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-sync-all-test-secret";
 
@@ -785,6 +786,7 @@ describe("GINI sync all", { concurrency: 1, timeout: 360000 }, () => {
   beforeEach(async () => {
     await waitForGiniBulkIdle(30000).catch(() => {});
     resetGiniBulkForTests();
+    setGiniPilotLockForTests(true);
     delete process.env.GINI_BULK_WRITES_ENABLED;
     delete process.env.GINI_ALLOW_LIVE_BULK_WRITES;
     allowPost = false;
@@ -2862,7 +2864,7 @@ describe("GINI sync all", { concurrency: 1, timeout: 360000 }, () => {
     assert.equal(posts().length, 0);
   });
 
-  it("keeps product 570278 and a historical hold out of create, then updates only a real price change", async () => {
+  it("keeps product 570278 and a historical hold out of create, then refuses a catalog price update while the pilot lock is on", async () => {
     const protectedProduct = await makeProduct({
       _id: "6aae476f023c0be610d48024",
       itemCode: "ZJP00.000BK",
@@ -2909,25 +2911,34 @@ describe("GINI sync all", { concurrency: 1, timeout: 360000 }, () => {
     allowPut = true;
     enableWrites();
     calls = [];
-    await startGiniSyncAll({
-      confirm: true,
-      previewJobId: changedPreview.id,
-      catalogSignature: changedPreview.catalogSignature,
-      expectedReady: 0,
+    await assert.rejects(
+      () => startGiniSyncAll({
+        confirm: true,
+        previewJobId: changedPreview.id,
+        catalogSignature: changedPreview.catalogSignature,
+        expectedReady: 0,
+        expectedChanged: 1,
+        scope: "full",
+        approveFullRun: true,
+      }),
+      (err) => err.code === "pilot_catalog_update_refused"
+    );
+    await GiniSyncJob.create({
+      partner: "gini",
+      status: "paused",
+      mode: "sync",
+      runScope: "full",
+      applyUpdates: true,
       expectedChanged: 1,
-      scope: "full",
-      approveFullRun: true,
     });
-    await waitForGiniBulkIdle();
-    const synced = (await getLatestGiniSyncJob()).job;
-    assert.equal(synced.status, "completed");
-    assert.equal(synced.updated, 1);
-    assert.equal(synced.created, 0);
+    await assert.rejects(() => resumeGiniSyncAll(), (err) => err.code === "pilot_catalog_update_refused");
+    setGiniPilotLockForTests(false);
+    await assert.rejects(() => resumeGiniSyncAll(), (err) => err.code === "pilot_lock_disabled");
+    setGiniPilotLockForTests(null);
+    await assert.rejects(() => resumeGiniSyncAll(), (err) => err.code === "pilot_lock_unverified");
+    setGiniPilotLockForTests(true);
     assert.equal(posts().length, 0);
-    assert.equal(puts().length, 1);
-    const body = JSON.parse(puts()[0].options.body);
-    assert.deepEqual(Object.keys(body), ["price"]);
-    assert.equal(body.price, 7000);
+    assert.equal(puts().length, 0);
     const kept = await GiniSyncSendState.findOne({ sku: "ZJP00.000BK" }).lean();
     assert.equal(kept.giniProductId, "570278");
     assert.equal(String(kept.productId), "6aae476f023c0be610d48024");
@@ -2966,30 +2977,43 @@ describe("GINI sync all", { concurrency: 1, timeout: 360000 }, () => {
     process.env.GINI_ALLOW_LIVE_UPDATE_WRITES = "true";
     allowPut = true;
     enableWrites();
+    setGiniPilotLockForTests(false);
     calls = [];
-    await startGiniSyncAll({
-      confirm: true,
-      previewJobId: later.id,
-      catalogSignature: later.catalogSignature,
-      expectedReady: later.readyCreate,
-      expectedChanged: later.changed,
-      scope: "full",
-      approveFullRun: true,
-    });
-    await waitForGiniBulkIdle();
-    const sentSkus = posts().map((item) => formFields(item.options).sku);
-    assert.deepEqual(sentSkus, ["DAY-NEW"]);
-    assert.equal(puts().length, 1);
-    assert.equal(JSON.parse(puts()[0].options.body).price, 9000);
+    await assert.rejects(
+      () => startGiniSyncAll({
+        confirm: true,
+        previewJobId: later.id,
+        catalogSignature: later.catalogSignature,
+        expectedReady: later.readyCreate,
+        expectedChanged: later.changed,
+        scope: "full",
+        approveFullRun: true,
+      }),
+      (err) => err.code === "pilot_lock_disabled"
+    );
+    setGiniPilotLockForTests(null);
+    await assert.rejects(
+      () => startGiniSyncAll({
+        confirm: true,
+        previewJobId: later.id,
+        catalogSignature: later.catalogSignature,
+        expectedReady: later.readyCreate,
+        expectedChanged: later.changed,
+        scope: "full",
+        approveFullRun: true,
+      }),
+      (err) => err.code === "pilot_lock_unverified"
+    );
+    assert.equal(posts().length, 0);
+    assert.equal(puts().length, 0);
     const priceState = await GiniSyncSendState.findOne({ sku: "DAY-PRICE" }).lean();
     assert.notEqual(priceState.giniProductId, "");
-    calls = [];
-    const quiet = await previewAll();
-    const quietRows = await rowsFor(quiet);
-    assert.equal(quietRows.every((row) => row.classification === "UNCHANGED"), true);
-    assert.equal(quiet.readyCreate, 0);
-    assert.equal(quiet.changed, 0);
-    assert.equal(productGets().length, 0);
+    const unchanged = await previewAll();
+    const unchangedRows = await rowsFor(unchanged);
+    const unchangedBySku = Object.fromEntries(unchangedRows.map((row) => [row.sku, row.classification]));
+    assert.equal(unchangedBySku["DAY-KEEP"], "UNCHANGED");
+    assert.equal(unchangedBySku["DAY-PRICE"], "CHANGED");
+    assert.equal(unchangedBySku["DAY-NEW"], "READY_CREATE");
     assert.equal(posts().length, 0);
     assert.equal(puts().length, 0);
     assert.equal((await Product.findById(keep._id).lean()).price, 6500);

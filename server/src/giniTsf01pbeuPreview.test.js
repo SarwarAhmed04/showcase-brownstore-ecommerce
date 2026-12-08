@@ -173,9 +173,10 @@ function assertSafe(report) {
   assert.equal(/[a-f0-9]{64}/i.test(json), false);
 }
 
-test("TSF01PBEU preview stays off the NJ---138 allowlist and refuses other SKUs", () => {
+test("TSF01PBEU preview matches the allowlist and still refuses other SKUs", () => {
   assert.equal(tsf01PreviewTargetAllowed(), true);
-  assert.equal(GINI_PILOT_UPDATE.sku, "NJ---138");
+  assert.equal(GINI_PILOT_UPDATE.sku, "TSF01PBEU");
+  assert.equal(GINI_PILOT_UPDATE.body, '{"price":381000}');
   assert.equal(TARGET.categoryId, "9");
   assert.equal(TARGET.subcategoryId, "21");
   assert.equal(parseTsf01PreviewArgs(["--confirm-production"]).error, "");
@@ -316,7 +317,7 @@ test("a failed product or category GET is not retried", async () => {
   );
 });
 
-test("the preview creates no snapshot and leaves the NJ---138 allowlist in place", () => {
+test("the preview creates no snapshot and keeps NJ---138 off the allowlist", () => {
   const root = new URL("./", import.meta.url);
   const utilSource = fs.readFileSync(new URL("./utils/giniTsf01pbeuPreview.js", root), "utf8");
   const scriptSource = fs.readFileSync(new URL("./scripts/giniTsf01pbeuPreview.js", root), "utf8");
@@ -336,7 +337,8 @@ test("the preview creates no snapshot and leaves the NJ---138 allowlist in place
   assert.equal(scriptSource.includes('"POST"'), false);
   assert.equal(scriptSource.includes('"PATCH"'), false);
   assert.equal(scriptSource.includes('"DELETE"'), false);
-  assert.equal(contract.includes("TSF01PBEU"), false);
+  assert.equal(contract.includes("TSF01PBEU"), true);
   assert.match(contract, /sku: "NJ---138"/);
+  assert.match(contract, /body: '\{\"price\":381000\}'/);
   assert.equal(routes.includes("giniTsf01pbeuPreview"), false);
 });

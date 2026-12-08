@@ -4,6 +4,7 @@
  */
 import {
   GINI_BLOCKED_PILOT_UPDATE,
+  GINI_COMPLETED_PILOT_UPDATE,
   GINI_HISTORICAL_PILOT_UPDATE,
   GINI_PILOT_UPDATE,
 } from "./giniProductUpdateContract.js";
@@ -55,6 +56,7 @@ export const ELIGIBILITY_REASONS = Object.freeze(Object.keys(DISPOSITION_FOR_REA
 
 const RESERVED_REVIEW_KEYS = new Set([
   giniSkuKey(GINI_PILOT_UPDATE.sku),
+  giniSkuKey(GINI_COMPLETED_PILOT_UPDATE.sku),
   giniSkuKey(GINI_BLOCKED_PILOT_UPDATE.sku),
   giniSkuKey(GINI_HISTORICAL_PILOT_UPDATE.sku),
 ]);

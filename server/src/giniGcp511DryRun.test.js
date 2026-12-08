@@ -169,10 +169,12 @@ function assertSafeReport(report) {
   assert.equal(/[a-f0-9]{64}/i.test(json), false);
 }
 
-test("GCP511 is the only allowed SKU and the active pilot stays NJ---138", () => {
+test("GCP511 is the only allowed SKU and the active pilot is TSF01PBEU", () => {
   assert.equal(gcp511TargetAllowed(), true);
   assert.equal(GCP511_WRITE_GATES.length, 16);
-  assert.equal(GINI_PILOT_UPDATE.sku, "NJ---138");
+  assert.equal(GINI_PILOT_UPDATE.sku, "TSF01PBEU");
+  assert.equal(GINI_PILOT_UPDATE.productId, "6ad7963ddd26f959d462f8bd");
+  assert.equal(GINI_PILOT_UPDATE.body, '{"price":381000}');
   assert.equal(parseGcp511DryRunArgs(["--confirm-production"]).error, "");
   assert.equal(parseGcp511DryRunArgs(["--confirm-production", "--sku=GCP511", `--product-id=${TARGET.productId}`, `--gini-product-id=${TARGET.giniProductId}`]).error, "");
   assert.equal(parseGcp511DryRunArgs(["--execute"]).error, "execute_refused");
@@ -466,7 +468,7 @@ test("a failed GET is not retried and no write method is accepted", async () => 
   assert.equal(second.state, "gini_read_limit");
 });
 
-test("the dry-run issues zero database and GINI writes and leaves the NJ---138 pilot in place", () => {
+test("the dry-run issues zero database and GINI writes and keeps NJ---138 completed", () => {
   const root = new URL("./", import.meta.url);
   const utilSource = fs.readFileSync(new URL("./utils/giniGcp511DryRun.js", root), "utf8");
   const scriptSource = fs.readFileSync(new URL("./scripts/giniGcp511DryRun.js", root), "utf8");

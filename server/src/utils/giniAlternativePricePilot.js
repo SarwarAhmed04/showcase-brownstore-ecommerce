@@ -3,7 +3,7 @@
  * The restored payload must reproduce the saved hash through explainGiniPriceQuantityChange.
  * Nothing here authorizes an update or changes the active allowlist.
  */
-import { explainGiniPriceQuantityChange, GINI_PILOT_UPDATE } from "./giniProductUpdateContract.js";
+import { explainGiniPriceQuantityChange, GINI_COMPLETED_PILOT_UPDATE, GINI_PILOT_ALLOWLIST, GINI_PILOT_UPDATE } from "./giniProductUpdateContract.js";
 import { classifySampleCandidate, passesLocalSampleGates } from "./giniChangedUpdateLiveSample.js";
 import { normalizedOwnershipDecision } from "./giniChangedUpdateOwnershipVerification.js";
 import {
@@ -58,11 +58,16 @@ const SLIM_KEYS = Object.freeze([
 export function excludedPilotMatchesAllowlist() {
   return EXCLUDED_PRICE_PILOT.sku === "WK101AI---WK1100GR"
     && EXCLUDED_PRICE_PILOT.productId === "6aae476f023c0be610d48027"
-    && GINI_PILOT_UPDATE.sku === "NJ---138"
-    && GINI_PILOT_UPDATE.productId === "6ac1f5e7d59261fbdd381673"
-    && GINI_PILOT_UPDATE.giniProductId === "577951"
+    && GINI_PILOT_ALLOWLIST.length === 1
+    && GINI_PILOT_UPDATE.sku === "TSF01PBEU"
+    && GINI_PILOT_UPDATE.productId === "6ad7963ddd26f959d462f8bd"
+    && GINI_PILOT_UPDATE.giniProductId === "599058"
+    && GINI_COMPLETED_PILOT_UPDATE.sku === "NJ---138"
+    && GINI_COMPLETED_PILOT_UPDATE.productId === "6ac1f5e7d59261fbdd381673"
+    && GINI_COMPLETED_PILOT_UPDATE.giniProductId === "577951"
     && GINI_PILOT_UPDATE.sku !== EXCLUDED_PRICE_PILOT.sku
-    && GINI_PILOT_UPDATE.productId !== EXCLUDED_PRICE_PILOT.productId;
+    && GINI_PILOT_UPDATE.productId !== EXCLUDED_PRICE_PILOT.productId
+    && GINI_PILOT_UPDATE.sku !== GINI_COMPLETED_PILOT_UPDATE.sku;
 }
 
 export function isExcludedPricePilot(row) {

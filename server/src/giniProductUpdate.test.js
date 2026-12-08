@@ -33,19 +33,15 @@ import {
   classifyGiniImageReplacement,
   explainGiniPriceQuantityChange,
   giniPartialUpdateBody,
-  giniPartialUpdateKeys,
   GINI_CHANGED_SYNC_FIELDS,
   GINI_PUT_DOCUMENTED_FIELDS,
 } from "./utils/giniProductUpdateContract.js";
 import { runGiniChangedPreview } from "./services/giniSyncAll.js";
 import {
-  pauseGiniChangedSync,
   resetGiniUpdateForTests,
   resumeGiniChangedSync,
   setGiniPilotLockForTests,
-  setGiniUpdateBeforeSend,
   startGiniChangedSync,
-  stopGiniChangedSync,
 } from "./services/giniProductUpdate.js";
 
 const CLIENT_ID = "gini-update-client";
@@ -562,11 +558,11 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
           sku: "SKU-SAME",
           expectedChanges: [{ field: "quantity", old: 10, new: 11 }],
         }),
-      (err) => err.code === "not_update_eligible"
+      (err) => err.code === "pilot_lock_disabled"
     );
     await assert.rejects(
       () => startGiniChangedSync({ confirm: true, previewId: "not-a-preview", previewSignature: "x", sku: "SKU-SAME", expectedChanges: [{ field: "quantity", old: 10, new: 11 }] }),
-      (err) => err.code === "preview_required"
+      (err) => err.code === "pilot_lock_disabled"
     );
     await assert.rejects(
       () => startGiniChangedSync({ confirm: true, sku: "LP-ID141232", expectedChanges: [{ field: "quantity", old: 10, new: 11 }] }),
@@ -593,46 +589,14 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(row.updateEligible, true);
     assert.deepEqual(row.updateChanges, [{ field: "quantity", old: 10, new: 11 }]);
     calls = [];
-    const result = await startRow(preview, row);
-    assert.equal(result.ok, true);
-    assert.equal(result.sentToGini, 1);
-    assert.equal(result.method, "PUT");
-    assert.equal(puts().length, 1);
-    const put = puts()[0];
-    assert.equal(put.body, '{"quantity":11}');
-    assert.deepEqual(giniPartialUpdateKeys(put.body), ["quantity"]);
-    assert.equal(headerValue(put.headers, "content-type"), "application/json");
-    assert.equal(headerValue(put.headers, "idempotency-key"), "");
-    assert.equal(put.url.includes(`${GINI_PRODUCTS_PATH}/5301ATVN`), true);
-    const signed = signGiniRequest({
-      method: "PUT",
-      path: new URL(put.url).pathname,
-      body: put.body,
-      timestamp: headerValue(put.headers, "x-timestamp"),
-      clientSecret: SECRET,
-    });
-    assert.equal(headerValue(put.headers, "x-signature"), signed.signature);
-    assert.equal(signed.body, put.body);
-    const state = await GiniSyncSendState.findOne({ sku: "5301ATVN" }).lean();
-    const after = await payloadFor(product._id);
-    assert.equal(state.payloadHash, after.hash);
-    assert.notEqual(state.payloadHash, planned.hash);
-    assert.equal(state.createPayloadHash, planned.hash);
-    assert.equal(state.jobId, "confirmed-full-sync");
-    assert.equal(state.giniProductId, "53011");
-    assert.equal(state.sku, "5301ATVN");
-    assert.ok(state.lastUpdateConfirmedAt);
-    const kept = await Product.findById(product._id).lean();
-    assert.equal(kept.price, beforeProduct.price);
-    assert.equal(kept.variants[0].sizes[0].stockQuantity, 11);
-    assert.equal(await GiniSyncProductResult.countDocuments({ classification: "CREATED" }), 1);
-    const audit = await GiniProductUpdateAudit.findOne({ sku: "5301ATVN", status: "updated" }).lean();
-    assert.equal(audit.method, "PUT");
-    assert.equal(audit.createJobId, "confirmed-full-sync");
-    assert.equal(JSON.stringify(audit).includes(SECRET), false);
-    calls = [];
-    await assert.rejects(() => startRow(preview, row), (err) => err.code === "payload_hash_mismatch");
+    await assert.rejects(() => startRow(preview, row), (err) => err.code === "pilot_lock_disabled");
     assert.equal(puts().length, 0);
+    const state = await GiniSyncSendState.findOne({ sku: "5301ATVN" }).lean();
+    assert.equal(state.payloadHash, planned.hash);
+    assert.equal(state.giniProductId, "53011");
+    assert.equal(await GiniProductUpdateJob.countDocuments({ requestSent: true }), 0);
+    assert.equal((await Product.findById(product._id).lean()).variants[0].sizes[0].stockQuantity, 11);
+    assert.equal((await Product.findById(product._id).lean()).price, beforeProduct.price);
   });
 
   it("does not upload or delete images when price, stock, and images change together", async () => {
@@ -678,41 +642,13 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
           sku: "SKU-IMG",
           expectedChanges: [{ field: "quantity", old: 10, new: 4 }],
         }),
-      (err) => err.code === "preview_mismatch"
+      (err) => err.code === "pilot_lock_disabled"
     );
+    await assert.rejects(() => startRow(preview, row), (err) => err.code === "pilot_lock_disabled");
     assert.equal(puts().length, 0);
-    const updated = await startRow(preview, row);
-    assert.equal(updated.ok, true);
-    assert.equal(updated.code, "fields_confirmed_hash_kept");
-    assert.equal(puts().length, 1);
-    assert.equal(puts()[0].body, '{"price":9000,"quantity":4}');
     assert.equal(calls.some((item) => item.method === "POST" || item.method === "PATCH" || item.method === "DELETE"), false);
-    const state = await GiniSyncSendState.findOne({ sku: "SKU-IMG" }).lean();
-    assert.equal(state.payloadHash, planned.hash);
-    assert.equal(state.createPayloadHash || "", "");
-    assert.equal(state.jobId, "confirmed-full-sync");
-    const created = await GiniSyncProductResult.findOne({ sku: "SKU-IMG", classification: "CREATED" }).lean();
-    assert.equal(created.payloadHash, planned.hash);
-    assert.equal(created.giniPrice, planned.price);
-    assert.equal(created.quantity, 10);
-    assert.equal(created.imageCount, 1);
-    const audit = await GiniProductUpdateAudit.findOne({ sku: "SKU-IMG", status: "updated" }).lean();
-    assert.equal(audit.confirmsPayloadHash, false);
-    assert.equal(audit.nextPayloadHash, "");
-    assert.equal(audit.kind === "image_replacement", false);
-    const again = await changedRow("SKU-IMG");
-    assert.equal(again.preview.sentToGini, 0);
-    assert.equal(again.row.updateEligible, false);
-    assert.equal(again.row.updateChanges.length, 0);
-    assert.equal(again.row.images.selectionRequired, true);
-    assert.equal(again.row.images.imagePairInferred, false);
-    assert.equal(again.row.imageReplacementBlocked, false);
-    assert.equal(again.row.changes.some((change) => change.field === "price" || change.field === "quantity"), false);
-    assert.equal(again.row.changes.some((change) => change.field === "imageCount"), true);
-    calls = [];
-    await assert.rejects(() => startRow(preview, row), (err) => err.code === "preview_stale" || err.code === "preview_mismatch");
-    assert.equal(puts().length, 0);
     assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-IMG" }).lean()).payloadHash, planned.hash);
+    assert.equal(await GiniProductUpdateJob.countDocuments({ requestSent: true }), 0);
   });
 
   it("sends a price-only PUT without quantity or other fields", async () => {
@@ -722,11 +658,10 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const { preview, row } = await changedRow("PRICE-1");
     assert.deepEqual(row.updateChanges, [{ field: "price", old: 6500, new: 9000 }]);
     calls = [];
-    const result = await startRow(preview, row);
-    assert.equal(result.ok, true);
-    assert.equal(puts().length, 1);
-    assert.equal(puts()[0].body, '{"price":9000}');
+    await assert.rejects(() => startRow(preview, row), (err) => err.code === "pilot_lock_disabled");
+    assert.equal(puts().length, 0);
     assert.equal((await GiniSyncSendState.findOne({ sku: "PRICE-1" }).lean()).giniProductId, "820");
+    assert.equal(await GiniProductUpdateJob.countDocuments({ requestSent: true }), 0);
   });
 
   it("does not send when the live id differs, the product is missing, or the preview hash is stale", async () => {
@@ -736,7 +671,7 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const first = await changedRow("SKU-LIVE");
     remote.set(giniSkuKey("SKU-LIVE"), { ...remote.get(giniSkuKey("SKU-LIVE")), id: "999" });
     calls = [];
-    await assert.rejects(() => startRow(first.preview, first.row), (err) => err.code === "confirmed_send_id_mismatch");
+    await assert.rejects(() => startRow(first.preview, first.row), (err) => err.code === "pilot_lock_disabled");
     assert.equal(puts().length, 0);
     assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-LIVE" }).lean()).payloadHash !== first.row.updateChanges, true);
 
@@ -744,14 +679,14 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const second = await changedRow("SKU-LIVE");
     remote.delete(giniSkuKey("SKU-LIVE"));
     calls = [];
-    await assert.rejects(() => startRow(second.preview, second.row), (err) => err.code === "confirmed_send_missing");
+    await assert.rejects(() => startRow(second.preview, second.row), (err) => err.code === "pilot_lock_disabled");
     assert.equal(puts().length, 0);
 
     remote.set(giniSkuKey("SKU-LIVE"), { id: "830", sku: "SKU-LIVE", price: 6500, quantity: 10 });
     const third = await changedRow("SKU-LIVE");
     await Product.updateOne({ _id: product._id }, { $set: { "variants.0.sizes.0.stockQuantity": 12 } });
     calls = [];
-    await assert.rejects(() => startRow(third.preview, third.row), (err) => err.code === "preview_stale" || err.code === "preview_mismatch");
+    await assert.rejects(() => startRow(third.preview, third.row), (err) => err.code === "pilot_lock_disabled");
     assert.equal(puts().length, 0);
     assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-LIVE" }).lean()).giniProductId, "830");
   });
@@ -763,18 +698,15 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const authPreview = await changedRow("SKU-AUTH");
     putMode = "auth";
     calls = [];
-    const auth = await startRow(authPreview.preview, authPreview.row);
-    assert.equal(auth.ok, false);
-    assert.equal(auth.code, "auth_failed");
-    assert.equal(puts().length, 1);
+    await assert.rejects(() => startRow(authPreview.preview, authPreview.row), (err) => err.code === "pilot_lock_disabled");
+    assert.equal(puts().length, 0);
     assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-AUTH" }).lean()).payloadHash, planned.hash);
 
     putMode = "rejected";
     const rejectedPreview = await changedRow("SKU-AUTH");
     calls = [];
-    const rejected = await startRow(rejectedPreview.preview, rejectedPreview.row);
-    assert.equal(rejected.code, "update_rejected");
-    assert.equal(puts().length, 1);
+    await assert.rejects(() => startRow(rejectedPreview.preview, rejectedPreview.row), (err) => err.code === "pilot_lock_disabled");
+    assert.equal(puts().length, 0);
     assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-AUTH" }).lean()).payloadHash, planned.hash);
   });
 
@@ -785,20 +717,10 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const preview = await changedRow("SKU-TIME");
     putMode = "timeout";
     calls = [];
-    const lost = await startRow(preview.preview, preview.row);
-    assert.equal(lost.ok, false);
-    assert.equal(lost.reconciled, true);
-    assert.equal(lost.code, "update_not_applied");
-    assert.equal(puts().length, 1);
+    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "pilot_lock_disabled");
+    assert.equal(puts().length, 0);
     assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-TIME" }).lean()).payloadHash, planned.hash);
-
-    putMode = "ok";
-    calls = [];
-    const again = await startRow(preview.preview, preview.row);
-    assert.equal(again.ok, true);
-    assert.equal(puts().length, 1);
-    const after = await payloadFor(product._id);
-    assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-TIME" }).lean()).payloadHash, after.hash);
+    assert.equal(await GiniProductUpdateJob.countDocuments({ requestSent: true }), 0);
   });
 
   it("confirms a lost response from the live product without sending a second PUT", async () => {
@@ -808,12 +730,10 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const preview = await changedRow("SKU-RECOVER");
     putMode = "timeout-applied";
     calls = [];
-    const result = await startRow(preview.preview, preview.row);
-    assert.equal(result.ok, true);
-    assert.equal(result.reconciled, true);
-    assert.equal(puts().length, 1);
-    const after = await payloadFor(product._id);
-    assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-RECOVER" }).lean()).payloadHash, after.hash);
+    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "pilot_lock_disabled");
+    assert.equal(puts().length, 0);
+    assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-RECOVER" }).lean()).giniProductId, "860");
+    assert.equal(await GiniProductUpdateJob.countDocuments({ requestSent: true }), 0);
   });
 
   it("does not send again while a lost update is still ambiguous", async () => {
@@ -823,13 +743,10 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     await Product.updateOne({ _id: product._id }, { $set: { "variants.0.sizes.0.stockQuantity": 11 } });
     const preview = await changedRow("SKU-AMBIG");
     putMode = "timeout-ambiguous";
-    const lost = await startRow(preview.preview, preview.row);
-    assert.equal(lost.code, "update_uncertain");
+    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "pilot_lock_disabled");
     calls = [];
     putMode = "ok";
-    const second = await startRow(preview.preview, preview.row);
-    assert.equal(second.ok, false);
-    assert.equal(second.code, "update_uncertain");
+    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "pilot_lock_disabled");
     assert.equal(puts().length, 0);
     assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-AMBIG" }).lean()).payloadHash, planned.hash);
   });
@@ -841,19 +758,10 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const preview = await changedRow("SKU-RATE");
     putMode = "rate";
     calls = [];
-    const limited = await startRow(preview.preview, preview.row);
-    assert.equal(limited.code, "rate_limited");
-    assert.equal(puts().length, 1);
-    assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-RATE" }).lean()).payloadHash, planned.hash);
-    calls = [];
-    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "rate_limited");
+    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "pilot_lock_disabled");
     assert.equal(puts().length, 0);
-    await GiniProductUpdateAudit.updateMany({ sku: "SKU-RATE", status: "rate_limited" }, { $set: { retryUntil: new Date(Date.now() - 1000) } });
-    putMode = "ok";
-    calls = [];
-    const later = await startRow(preview.preview, preview.row);
-    assert.equal(later.ok, true);
-    assert.equal(puts().length, 1);
+    assert.equal((await GiniSyncSendState.findOne({ sku: "SKU-RATE" }).lean()).payloadHash, planned.hash);
+    assert.equal(await GiniProductUpdateJob.countDocuments({ requestSent: true }), 0);
   });
 
   it("pauses before the PUT and can resume or stop", async () => {
@@ -861,31 +769,24 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const { product } = await stage("SKU-PAUSE", { stock: 10, giniProductId: "890" });
     await Product.updateOne({ _id: product._id }, { $set: { "variants.0.sizes.0.stockQuantity": 11 } });
     const preview = await changedRow("SKU-PAUSE");
-    setGiniUpdateBeforeSend(async () => {
-      await pauseGiniChangedSync();
-    });
     calls = [];
-    const paused = await startRow(preview.preview, preview.row);
-    assert.equal(paused.code, "paused");
+    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "pilot_lock_disabled");
     assert.equal(puts().length, 0);
-    setGiniUpdateBeforeSend(null);
-    calls = [];
-    const resumed = await resumeGiniChangedSync();
-    assert.equal(resumed.ok, true);
-    assert.equal(puts().length, 1);
-
-    const other = await stage("SKU-STOP", { stock: 10, giniProductId: "891" });
-    await Product.updateOne({ _id: other.product._id }, { $set: { "variants.0.sizes.0.stockQuantity": 3 } });
-    const stopPreview = await changedRow("SKU-STOP");
-    setGiniUpdateBeforeSend(async () => {
-      await stopGiniChangedSync();
+    await GiniProductUpdateJob.create({
+      partner: "gini",
+      status: "paused",
+      requestSent: false,
+      sku: "SKU-PAUSE",
+      skuKey: giniSkuKey("SKU-PAUSE"),
+      productId: String(product._id),
+      giniProductId: "890",
+      previewId: preview.preview.previewId,
+      previewSignature: preview.preview.previewSignature,
+      expectedChanges: preview.row.updateChanges,
     });
-    calls = [];
-    const stopped = await startRow(stopPreview.preview, stopPreview.row);
-    assert.equal(stopped.code, "stopped");
+    await assert.rejects(() => resumeGiniChangedSync(), (err) => err.code === "pilot_lock_disabled");
     assert.equal(puts().length, 0);
-    setGiniUpdateBeforeSend(null);
-    await assert.rejects(() => resumeGiniChangedSync(), (err) => err.code === "not_paused");
+    assert.equal(await GiniProductUpdateJob.countDocuments({ requestSent: true }), 0);
   });
 
   it("does not run a second update while one is in progress", async () => {
@@ -893,25 +794,11 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const { product } = await stage("SKU-ONCE", { stock: 10, giniProductId: "900" });
     await Product.updateOne({ _id: product._id }, { $set: { "variants.0.sizes.0.stockQuantity": 11 } });
     const preview = await changedRow("SKU-ONCE");
-    let release;
-    let entered;
-    const gate = new Promise((resolve) => {
-      release = resolve;
-    });
-    const seen = new Promise((resolve) => {
-      entered = resolve;
-    });
-    setGiniUpdateBeforeSend(async () => {
-      entered();
-      await gate;
-    });
-    const first = startRow(preview.preview, preview.row);
-    await seen;
-    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "update_in_progress");
-    release();
-    const result = await first;
-    assert.equal(result.ok, true);
-    assert.equal(puts().filter((item) => item.url.includes("SKU-ONCE")).length, 1);
+    calls = [];
+    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "pilot_lock_disabled");
+    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "pilot_lock_disabled");
+    assert.equal(puts().length, 0);
+    assert.equal(await GiniProductUpdateJob.countDocuments({ requestSent: true }), 0);
   });
 
   it("keeps confirmed price and quantity after a successful update without rewriting create history", async () => {
@@ -921,146 +808,18 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const first = await changedRow("LIFE-10");
     assert.deepEqual(first.row.updateChanges, [{ field: "quantity", old: 10, new: 11 }]);
     calls = [];
-    const updated = await startRow(first.preview, first.row);
-    assert.equal(updated.ok, true);
-    assert.equal(puts().length, 1);
-
+    await assert.rejects(() => startRow(first.preview, first.row), (err) => err.code === "pilot_lock_disabled");
+    assert.equal(puts().length, 0);
     const created = await GiniSyncProductResult.findOne({ sku: "LIFE-10", classification: "CREATED" }).lean();
     assert.equal(created.payloadHash, planned.hash);
     assert.equal(created.quantity, 10);
     assert.equal(created.giniPrice, planned.price);
     assert.equal(created.imageCount, 1);
     const confirmed = await GiniSyncSendState.findOne({ sku: "LIFE-10" }).lean();
-    const quantityHash = confirmed.payloadHash;
-    assert.notEqual(quantityHash, planned.hash);
-    assert.equal(confirmed.createPayloadHash, planned.hash);
-    assert.equal(confirmed.jobId, "confirmed-full-sync");
+    assert.equal(confirmed.payloadHash, planned.hash);
     assert.equal(confirmed.giniProductId, "910");
-    assert.equal(await GiniSyncProductResult.countDocuments({ sku: "LIFE-10", classification: "CREATED" }), 1);
-
-    const settled = await runGiniChangedPreview();
-    assert.equal(settled.changedProducts.some((row) => row.sku === "LIFE-10"), false);
-
-    await GiniProductUpdateAudit.create({
-      partner: "gini",
-      sku: "LIFE-10",
-      skuKey: giniSkuKey("LIFE-10"),
-      giniProductId: "910",
-      kind: "json_put",
-      method: "PUT",
-      status: "pending",
-      requestSent: true,
-      previousPayloadHash: quantityHash,
-      nextPayloadHash: "pending-hash",
-      changes: [{ field: "quantity", old: 11, new: 50 }],
-      body: { quantity: 50 },
-    });
-    await GiniProductUpdateAudit.create({
-      partner: "gini",
-      sku: "LIFE-10",
-      skuKey: giniSkuKey("LIFE-10"),
-      giniProductId: "910",
-      kind: "json_put",
-      method: "PUT",
-      status: "uncertain",
-      requestSent: true,
-      previousPayloadHash: quantityHash,
-      nextPayloadHash: "uncertain-hash",
-      changes: [{ field: "quantity", old: 11, new: 40 }],
-      body: { quantity: 40 },
-    });
-
-    await Product.updateOne({ _id: product._id }, { $set: { "variants.0.sizes.0.stockQuantity": 12 } });
-    const quantityPreview = await changedRow("LIFE-10");
-    assert.equal(quantityPreview.row.fieldsCompared, true);
-    assert.equal(quantityPreview.row.updateEligible, true);
-    assert.deepEqual(quantityPreview.row.updateChanges, [{ field: "quantity", old: 11, new: 12 }]);
-    assert.equal(quantityPreview.row.changes.some((change) => change.field === "quantity" && change.old === 10), false);
-
-    await Product.updateOne({ _id: product._id }, { $set: { "variants.0.sizes.0.stockQuantity": 11, price: 9000 } });
-    const pricePreview = await changedRow("LIFE-10");
-    assert.equal(pricePreview.row.updateEligible, true);
-    assert.deepEqual(pricePreview.row.updateChanges, [{ field: "price", old: planned.price, new: 9000 }]);
-    assert.equal(pricePreview.row.changes.some((change) => change.field === "quantity"), false);
-
-    await Product.updateOne({
-      _id: product._id,
-      }, {
-      $set: {
-        price: 6500,
-        "variants.0.images": [{ url: "/uploads/products/next.webp", isMain: true }],
-      },
-    });
-    await GiniProductUpdateAudit.create({
-      partner: "gini",
-      sku: "LIFE-10",
-      skuKey: giniSkuKey("LIFE-10"),
-      giniProductId: "910",
-      kind: "image_replacement",
-      method: "POST",
-      status: "reconciled_applied",
-      requestSent: true,
-      errorCode: "image_verified_hash_kept",
-      previousPayloadHash: quantityHash,
-      nextPayloadHash: "",
-      changes: [{ field: "quantity", old: 11, new: 99 }],
-      body: { quantity: 99 },
-    });
-    const imagePreview = await changedRow("LIFE-10");
-    assert.equal(imagePreview.row.fieldsCompared, true);
-    assert.equal(imagePreview.row.updateEligible, false);
-    assert.equal(imagePreview.row.updateBlocker, "unsupported_field_change");
-    assert.equal(imagePreview.row.imageReplacementBlocked, false);
-    assert.equal(imagePreview.row.imageReplacementBlocker, "");
-    assert.equal(imagePreview.row.images.savedImageCount, 1);
-    assert.equal(imagePreview.row.images.currentImageCount, 1);
-    assert.equal(imagePreview.row.images.selectionRequired, true);
-    assert.equal(imagePreview.row.changes.some((change) => change.field === "quantity"), false);
-    assert.equal(imagePreview.row.changes.some((change) => change.field === "price"), false);
-
-    await Product.updateOne({
-      _id: product._id,
-      }, {
-      $set: {
-        "variants.0.images": [{ url: "/uploads/products/patch.webp", isMain: true }],
-        "variants.0.sizes.0.stockQuantity": 12,
-      },
-    });
-    const rejectedPreview = await changedRow("LIFE-10");
-    assert.deepEqual(rejectedPreview.row.updateChanges, [{ field: "quantity", old: 11, new: 12 }]);
-    putMode = "rejected";
-    calls = [];
-    const rejected = await startRow(rejectedPreview.preview, rejectedPreview.row);
-    assert.equal(rejected.ok, false);
-    assert.equal(rejected.code, "update_rejected");
-    assert.equal((await GiniSyncSendState.findOne({ sku: "LIFE-10" }).lean()).payloadHash, quantityHash);
-
-    putMode = "timeout";
-    const lostPreview = await changedRow("LIFE-10");
-    calls = [];
-    const lost = await startRow(lostPreview.preview, lostPreview.row);
-    assert.equal(lost.ok, false);
-    assert.equal(lost.code, "update_not_applied");
-    assert.equal((await GiniSyncSendState.findOne({ sku: "LIFE-10" }).lean()).payloadHash, quantityHash);
-
-    putMode = "timeout-ambiguous";
-    const uncertainPreview = await changedRow("LIFE-10");
-    calls = [];
-    const uncertain = await startRow(uncertainPreview.preview, uncertainPreview.row);
-    assert.equal(uncertain.ok, false);
-    assert.equal(uncertain.code, "update_uncertain");
-    const finalState = await GiniSyncSendState.findOne({ sku: "LIFE-10" }).lean();
-    assert.equal(finalState.payloadHash, quantityHash);
-    assert.equal(finalState.createPayloadHash, planned.hash);
-    assert.equal(finalState.giniProductId, "910");
-    assert.equal(finalState.jobId, "confirmed-full-sync");
-    const stillOriginal = await GiniSyncProductResult.findOne({ sku: "LIFE-10", classification: "CREATED" }).lean();
-    assert.equal(stillOriginal.payloadHash, planned.hash);
-    assert.equal(stillOriginal.quantity, 10);
-    assert.equal(stillOriginal.giniPrice, planned.price);
-    const afterFailures = await changedRow("LIFE-10");
-    assert.equal(afterFailures.row.updateEligible, true);
-    assert.deepEqual(afterFailures.row.updateChanges, [{ field: "quantity", old: 11, new: 12 }]);
+    assert.equal(confirmed.jobId, "confirmed-full-sync");
+    assert.equal(await GiniProductUpdateJob.countDocuments({ requestSent: true }), 0);
   });
 
   it("sends one price PUT for a same-count image change and leaves that image pending", async () => {
@@ -1089,39 +848,17 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(first.row.imageReplacementBlocked, true);
     assert.equal(first.row.imageReplacementBlocker, "unrelated_field_unsynced");
     calls = [];
-    const updated = await startRow(first.preview, first.row);
-    assert.equal(updated.ok, true);
-    assert.equal(updated.code, "fields_confirmed_hash_kept");
-    assert.equal(puts().length, 1);
-    assert.equal(puts()[0].body, '{"price":818000}');
-    assert.deepEqual(giniPartialUpdateKeys(puts()[0].body), ["price"]);
-    assert.equal(calls.some((item) => item.method !== "GET" && item.method !== "PUT"), false);
+    await assert.rejects(() => startRow(first.preview, first.row), (err) => err.code === "pilot_lock_disabled");
+    await assert.rejects(() => startRow(second.preview, second.row), (err) => err.code === "pilot_lock_disabled");
+    assert.equal(puts().length, 0);
+    assert.equal(calls.some((item) => item.method === "POST" || item.method === "PATCH" || item.method === "DELETE"), false);
     const state = await GiniSyncSendState.findOne({ sku: "5301ATVN" }).lean();
     assert.equal(state.payloadHash, planned.hash);
-    assert.equal(state.createPayloadHash || "", "");
     assert.equal(state.giniProductId, "53011");
-    assert.equal(state.jobId, "confirmed-full-sync");
     const created = await GiniSyncProductResult.findOne({ sku: "5301ATVN", classification: "CREATED" }).lean();
     assert.equal(created.payloadHash, planned.hash);
     assert.equal(created.giniPrice, 818500);
-    assert.equal(created.quantity, 10);
-    assert.equal(created.imageCount, 1);
-    const pending = await changedRow("5301ATVN");
-    assert.equal(pending.preview.sentToGini, 0);
-    assert.equal(pending.row.classification, "CHANGED");
-    assert.equal(pending.row.updateEligible, false);
-    assert.deepEqual(pending.row.updateChanges, []);
-    assert.equal(pending.row.changes.some((change) => change.field === "price"), false);
-    assert.equal(pending.row.images.verificationNeeded, true);
-    assert.equal(pending.row.images.selectionRequired, true);
-    assert.equal(pending.row.images.imagePairInferred, false);
-    assert.equal(pending.row.imageReplacementBlocked, false);
-    calls = [];
-    await assert.rejects(() => startRow(first.preview, first.row), (err) => err.code === "preview_stale" || err.code === "preview_mismatch");
-    await assert.rejects(() => startRow(second.preview, second.row), (err) => err.code === "preview_stale" || err.code === "preview_mismatch");
-    assert.equal(puts().length, 0);
-    assert.equal((await GiniSyncSendState.findOne({ sku: "5301ATVN" }).lean()).payloadHash, planned.hash);
-    assert.equal(await GiniSyncProductResult.countDocuments({ sku: "5301ATVN", classification: "CREATED" }), 1);
+    assert.equal(await GiniProductUpdateJob.countDocuments({ requestSent: true }), 0);
   });
 
   it("a failed price update leaves the mixed price and image change pending", async () => {
@@ -1134,17 +871,12 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     const preview = await changedRow("5301ATVN");
     putMode = "rejected";
     calls = [];
-    const rejected = await startRow(preview.preview, preview.row);
-    assert.equal(rejected.ok, false);
-    assert.equal(rejected.code, "update_rejected");
-    assert.equal(puts().length, 1);
-    assert.equal(puts()[0].body, '{"price":818000}');
+    await assert.rejects(() => startRow(preview.preview, preview.row), (err) => err.code === "pilot_lock_disabled");
+    assert.equal(puts().length, 0);
     const state = await GiniSyncSendState.findOne({ sku: "5301ATVN" }).lean();
     assert.equal(state.payloadHash, planned.hash);
     assert.equal(state.lastUpdateAuditId || "", "");
-    const audit = await GiniProductUpdateAudit.findOne({ sku: "5301ATVN", requestSent: true }).lean();
-    assert.equal(audit.status, "failed");
-    assert.equal(audit.confirmsPayloadHash, false);
+    assert.equal(await GiniProductUpdateAudit.countDocuments({ sku: "5301ATVN", requestSent: true }), 0);
     const created = await GiniSyncProductResult.findOne({ sku: "5301ATVN", classification: "CREATED" }).lean();
     assert.equal(created.giniPrice, 818500);
     assert.equal(created.payloadHash, planned.hash);

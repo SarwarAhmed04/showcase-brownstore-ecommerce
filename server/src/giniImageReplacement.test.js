@@ -807,7 +807,7 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
           sku: "IMG-HOLD",
           expectedChanges: pricePreview.row.updateChanges,
         }),
-      (err) => err.code === "image_pending_verification"
+      (err) => err.code === "pilot_lock_disabled"
     );
     assert.equal(posts().length, 0);
     assert.equal(calls.some((item) => item.method === "PUT"), false);
@@ -915,19 +915,20 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
     await assert.rejects(() => startImage(blocked.preview, "5301ATVN"), (err) => err.code === "unrelated_field_unsynced");
     assert.equal(posts().length, 0);
     assert.equal(calls.some((item) => item.method === "PUT"), false);
-    const price = await startGiniChangedSync({
-      confirm: true,
-      previewId: blocked.preview.previewId,
-      previewSignature: blocked.preview.previewSignature,
-      sku: "5301ATVN",
-      expectedChanges: blocked.row.updateChanges,
-    });
-    assert.equal(price.ok, true);
-    assert.equal(price.code, "fields_confirmed_hash_kept");
-    assert.equal(calls.filter((item) => item.method === "PUT").length, 1);
-    assert.equal(calls.find((item) => item.method === "PUT").body, '{"price":818000}');
+    await assert.rejects(
+      () => startGiniChangedSync({
+        confirm: true,
+        previewId: blocked.preview.previewId,
+        previewSignature: blocked.preview.previewSignature,
+        sku: "5301ATVN",
+        expectedChanges: blocked.row.updateChanges,
+      }),
+      (err) => err.code === "pilot_lock_disabled"
+    );
+    assert.equal(calls.filter((item) => item.method === "PUT").length, 0);
     assert.equal(posts().length, 0);
     assert.equal((await GiniSyncSendState.findOne({ sku: "5301ATVN" }).lean()).payloadHash, planned.hash);
+    await Product.updateOne({ _id: product._id }, { $set: { price: 818500 } });
     const pending = await changedRow("5301ATVN");
     assert.equal(pending.preview.sentToGini, 0);
     assert.equal(pending.row.updateEligible, false);
@@ -959,10 +960,7 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(created.giniPrice, 818500);
     assert.equal(created.quantity, 10);
     assert.equal(created.imageCount, 1);
-    const priceAudit = await GiniProductUpdateAudit.findOne({ sku: "5301ATVN", method: "PUT" }).lean();
-    assert.equal(priceAudit.status, "updated");
-    assert.equal(priceAudit.confirmsPayloadHash, false);
-    assert.equal(priceAudit.nextPayloadHash, "");
+    assert.equal(await GiniProductUpdateAudit.countDocuments({ sku: "5301ATVN", method: "PUT" }), 0);
     const imageAudit = await GiniProductUpdateAudit.findOne({ sku: "5301ATVN", kind: "image_replacement" }).lean();
     assert.equal(imageAudit.status, "reconciled_applied");
     assert.equal(imageAudit.errorCode, "image_verified_hash_kept");
@@ -994,15 +992,19 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
     );
     const delayedPreview = await changedRow("IMG-DELAY");
     calls = [];
-    const delayedPrice = await startGiniChangedSync({
-      confirm: true,
-      previewId: delayedPreview.preview.previewId,
-      previewSignature: delayedPreview.preview.previewSignature,
-      sku: "IMG-DELAY",
-      expectedChanges: delayedPreview.row.updateChanges,
-    });
-    assert.equal(delayedPrice.ok, true);
+    await assert.rejects(
+      () => startGiniChangedSync({
+        confirm: true,
+        previewId: delayedPreview.preview.previewId,
+        previewSignature: delayedPreview.preview.previewSignature,
+        sku: "IMG-DELAY",
+        expectedChanges: delayedPreview.row.updateChanges,
+      }),
+      (err) => err.code === "pilot_lock_disabled"
+    );
+    assert.equal(calls.filter((item) => item.method === "PUT").length, 0);
     assert.equal(posts().length, 0);
+    await Product.updateOne({ _id: delayedProduct._id }, { $set: { price: 818500 } });
     imageMode = "delayed";
     const waiting = await changedRow("IMG-DELAY");
     calls = [];
@@ -1024,7 +1026,7 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(read.ok, false);
     assert.equal(read.sentToGini, 0);
     assert.notEqual((await GiniProductUpdateAudit.findOne({ sku: "IMG-DELAY", kind: "image_replacement" }).lean()).status, "reconciled_applied");
-    assert.equal((await GiniProductUpdateAudit.findOne({ sku: "IMG-DELAY", method: "PUT" }).lean()).status, "updated");
+    assert.equal(await GiniProductUpdateAudit.countDocuments({ sku: "IMG-DELAY", method: "PUT" }), 0);
     assert.equal(posts().length, 0);
     assert.equal((await GiniSyncSendState.findOne({ sku: "IMG-DELAY" }).lean()).payloadHash, delayedPlan.hash);
 
@@ -1036,13 +1038,17 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
       { $set: { price: 818000, variants: simpleVariant(10, "/uploads/products/next.webp") } }
     );
     const rejectedPreview = await changedRow("IMG-REJECT");
-    await startGiniChangedSync({
-      confirm: true,
-      previewId: rejectedPreview.preview.previewId,
-      previewSignature: rejectedPreview.preview.previewSignature,
-      sku: "IMG-REJECT",
-      expectedChanges: rejectedPreview.row.updateChanges,
-    });
+    await assert.rejects(
+      () => startGiniChangedSync({
+        confirm: true,
+        previewId: rejectedPreview.preview.previewId,
+        previewSignature: rejectedPreview.preview.previewSignature,
+        sku: "IMG-REJECT",
+        expectedChanges: rejectedPreview.row.updateChanges,
+      }),
+      (err) => err.code === "pilot_lock_disabled"
+    );
+    await Product.updateOne({ _id: rejectedProduct._id }, { $set: { price: 818500 } });
     const ready = await changedRow("IMG-REJECT");
     imageMode = "rejected";
     calls = [];

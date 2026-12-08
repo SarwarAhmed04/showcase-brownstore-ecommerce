@@ -2,7 +2,7 @@
  * Read-only price preview for TSF01PBEU.
  * Local proof comes first. Then one product GET and, only if that product matches,
  * one category-tree GET. Nothing is stored and nothing is authorized.
- * The active pilot allowlist stays NJ---138.
+ * The active allowlist is TSF01PBEU. This preview still does not authorize a send.
  */
 import { giniMappingStatus, giniCategoryNextQuery, normalizeGiniCategories } from "./giniCategoryTree.js";
 import {
@@ -82,7 +82,10 @@ export function tsf01PreviewTargetAllowed() {
     && target.categoryId === "9"
     && target.subcategoryId === "21"
     && GINI_PILOT_ALLOWLIST.length === 1
-    && pilot.sku === "NJ---138"
+    && pilot.sku === target.sku
+    && pilot.productId === target.productId
+    && pilot.giniProductId === target.giniProductId
+    && pilot.body === '{"price":381000}'
     && REFUSED.every((item) => (
       item.sku !== target.sku
       && String(item.productId) !== target.productId

@@ -56,8 +56,8 @@ export const GINI_BLOCKED_PILOT_UPDATE = Object.freeze({
   body: '{"price":92250}',
 });
 /**
- * NJ---138 was updated and confirmed. The allowlist record stays in place,
- * and this separate record permanently refuses another preview or PUT.
+ * NJ---138 was updated and confirmed. It is not an allowlist entry,
+ * and this record permanently refuses another preview or PUT.
  */
 export const GINI_COMPLETED_PILOT_UPDATE = Object.freeze({
   sku: "NJ---138",
@@ -71,13 +71,15 @@ export const GINI_COMPLETED_PILOT_UPDATE = Object.freeze({
 /** Exactly one active price-only pilot. Adding another entry is a new approval. */
 export const GINI_PILOT_ALLOWLIST = Object.freeze([
   Object.freeze({
-    sku: "NJ---138",
-    productId: "6ac1f5e7d59261fbdd381673",
-    giniProductId: "577951",
-    confirmedPrice: 9500,
-    plannedPrice: 10000,
+    sku: "TSF01PBEU",
+    productId: "6ad7963ddd26f959d462f8bd",
+    giniProductId: "599058",
+    confirmedPrice: 303250,
+    plannedPrice: 381000,
     quantity: 10,
-    body: '{"price":10000}',
+    categoryId: "9",
+    subcategoryId: "21",
+    body: '{"price":381000}',
   }),
 ]);
 export const GINI_PILOT_UPDATE = GINI_PILOT_ALLOWLIST[0];
@@ -217,17 +219,34 @@ export function giniLiveCategoryFields(data) {
   };
 }
 
-/**
- * The live product category must equal the saved mapping.
- * A missing or unreadable live id fails closed. The saved ids must already be numeric.
- */
-export function giniPilotLiveCategoryViolation(live, saved = {}) {
+/** Live category compared with one saved mapping. This does not apply the pilot pin. */
+export function giniMappedCategoryViolation(live, saved = {}) {
   const savedCategory = categoryToken(saved.categoryId);
   const savedSubcategory = categoryToken(saved.subcategoryId);
   if (!savedCategory.known || !savedSubcategory.known) return "pilot_mapping_unconfigured";
   if (live?.categoryKnown !== true || live?.subcategoryKnown !== true) return "pilot_live_category_missing";
-  if (live.categoryId !== savedCategory.id) return "pilot_live_category_mismatch";
-  if (live.subcategoryId !== savedSubcategory.id) return "pilot_live_subcategory_mismatch";
+  if (String(live.categoryId) !== savedCategory.id) return "pilot_live_category_mismatch";
+  if (String(live.subcategoryId) !== savedSubcategory.id) return "pilot_live_subcategory_mismatch";
+  return "";
+}
+
+/**
+ * The active pilot is pinned to category 9 and subcategory 21.
+ * The saved mapping and the live product must each equal that pin.
+ * A pair that drifts together to any other ids is refused.
+ */
+export function giniPilotLiveCategoryViolation(live, saved = {}) {
+  const requiredCategory = categoryToken(GINI_PILOT_UPDATE.categoryId);
+  const requiredSubcategory = categoryToken(GINI_PILOT_UPDATE.subcategoryId);
+  const savedCategory = categoryToken(saved.categoryId);
+  const savedSubcategory = categoryToken(saved.subcategoryId);
+  if (!requiredCategory.known || !requiredSubcategory.known) return "pilot_mapping_unconfigured";
+  if (!savedCategory.known || !savedSubcategory.known) return "pilot_mapping_unconfigured";
+  if (savedCategory.id !== requiredCategory.id) return "pilot_live_category_mismatch";
+  if (savedSubcategory.id !== requiredSubcategory.id) return "pilot_live_subcategory_mismatch";
+  if (live?.categoryKnown !== true || live?.subcategoryKnown !== true) return "pilot_live_category_missing";
+  if (String(live.categoryId) !== requiredCategory.id) return "pilot_live_category_mismatch";
+  if (String(live.subcategoryId) !== requiredSubcategory.id) return "pilot_live_subcategory_mismatch";
   return "";
 }
 

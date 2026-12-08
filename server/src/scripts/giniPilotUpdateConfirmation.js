@@ -25,7 +25,7 @@ import { GiniSyncSendState } from "../models/GiniSyncSendState.js";
 import { Product } from "../models/Product.js";
 import { partnerPricePreview } from "../utils/partnerCatalog.js";
 import { confirmedFieldsForSend } from "../utils/giniConfirmedFields.js";
-import { GINI_PILOT_UPDATE } from "../utils/giniProductUpdateContract.js";
+import { GINI_COMPLETED_PILOT_UPDATE } from "../utils/giniProductUpdateContract.js";
 import { giniPayloadHash } from "../utils/giniSyncEvaluate.js";
 import { loadEligibilityContext } from "../utils/platformTaxonomy.js";
 import { giniSkuKey, normalizeGiniItemCode } from "../utils/giniSyncOnePlan.js";
@@ -118,7 +118,7 @@ export function assessPilotUpdateConfirmation({
   currentHash = "",
   savedHash = "",
 } = {}) {
-  const target = GINI_PILOT_UPDATE;
+  const target = GINI_COMPLETED_PILOT_UPDATE;
   const owners = ownerIds.map(String);
   const identityMatched = Boolean(product)
     && String(product._id || product.id || "") === target.productId
@@ -207,7 +207,7 @@ export function assessPilotUpdateConfirmation({
 
 export function parsePilotConfirmationArgs(argv) {
   const result = { confirmProduction: false, help: false, error: "" };
-  const target = GINI_PILOT_UPDATE;
+  const target = GINI_COMPLETED_PILOT_UPDATE;
   for (const arg of argv) {
     if (arg === "--help" || arg === "-h") result.help = true;
     else if (arg === "--confirm-production") result.confirmProduction = true;
@@ -222,7 +222,7 @@ export function parsePilotConfirmationArgs(argv) {
 }
 
 async function loadConfirmation() {
-  const target = GINI_PILOT_UPDATE;
+  const target = GINI_COMPLETED_PILOT_UPDATE;
   const skuKey = giniSkuKey(target.sku);
   const [product, sends, createRows, rules, eligibility, audits, jobs, locks, snapshots] = await Promise.all([
     Product.findById(target.productId).lean(),

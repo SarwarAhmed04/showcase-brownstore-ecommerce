@@ -8,7 +8,9 @@
  *
  * Local ownership, confirmation, hash, gates, and price are proven before
  * any network call. Then one direct product GET. A failed GET is not retried.
- * No preview, MongoDB write, or update authorization. NJ---138 stays the active pilot.
+ * No preview, MongoDB write, or update authorization.
+ * The active allowlist is TSF01PBEU. This script does not authorize a GCP511 update.
+ * NJ---138 stays permanently blocked.
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";

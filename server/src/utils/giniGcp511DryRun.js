@@ -1,7 +1,7 @@
 /**
  * Read-only dry-run for one GCP511 price change.
  * Local proof comes first. At most one direct product GET follows.
- * The active pilot allowlist stays NJ---138. Nothing here authorizes an update.
+ * The active allowlist is TSF01PBEU. Nothing here authorizes a GCP511 update.
  */
 import { CANDIDATE_WRITE_GATES } from "./giniCandidateLiveIdentity.js";
 import { classifyOwnershipCandidate, isMultiColorVariant, normalizedOwnershipDecision, productColorKeys } from "./giniChangedUpdateOwnershipVerification.js";
@@ -12,9 +12,10 @@ import { taxonomyValuesForProduct } from "./platformTaxonomy.js";
 import {
   explainGiniPriceQuantityChange,
   giniPartialUpdateBody,
-  giniPilotLiveCategoryViolation,
+  giniMappedCategoryViolation,
   GINI_BLOCKED_PILOT_UPDATE,
   GINI_HISTORICAL_PILOT_UPDATE,
+  GINI_COMPLETED_PILOT_UPDATE,
   GINI_PILOT_ALLOWLIST,
   GINI_PILOT_UPDATE,
   sameUpdateChanges,
@@ -101,9 +102,13 @@ export function gcp511TargetAllowed() {
     && target.body === '{"price":45000}'
     && giniPartialUpdateBody([GCP511_WOULD_BE_CHANGE]) === target.body
     && GINI_PILOT_ALLOWLIST.length === 1
-    && pilot.sku === "NJ---138"
-    && pilot.productId === "6ac1f5e7d59261fbdd381673"
-    && pilot.giniProductId === "577951"
+    && pilot.sku === "TSF01PBEU"
+    && pilot.productId === "6ad7963ddd26f959d462f8bd"
+    && pilot.giniProductId === "599058"
+    && pilot.body === '{"price":381000}'
+    && GINI_COMPLETED_PILOT_UPDATE.sku === "NJ---138"
+    && GINI_COMPLETED_PILOT_UPDATE.productId === "6ac1f5e7d59261fbdd381673"
+    && GINI_COMPLETED_PILOT_UPDATE.giniProductId === "577951"
     && historical.sku === "1035-BLUE"
     && blocked.sku === "WK101AI---WK1100GR"
     && REFUSED.every((item) => item.sku !== target.sku && item.productId !== target.productId && item.giniProductId !== target.giniProductId);
@@ -408,7 +413,7 @@ function compareLive(report, live) {
     && giniSkuKey(live?.sku) === giniSkuKey(target.sku);
   const category = liveCategoryState(live);
   const categoryViolation = found
-    ? giniPilotLiveCategoryViolation(category, {
+    ? giniMappedCategoryViolation(category, {
       categoryId: report.savedCategoryId,
       subcategoryId: report.savedSubcategoryId,
     })

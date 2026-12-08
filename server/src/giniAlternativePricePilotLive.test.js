@@ -13,7 +13,7 @@ import {
   resolveAlternativeLiveSend,
   verifyAlternativeLiveProduct,
 } from "./utils/giniAlternativePricePilotLive.js";
-import { GINI_PILOT_UPDATE } from "./utils/giniProductUpdateContract.js";
+import { GINI_COMPLETED_PILOT_UPDATE, GINI_PILOT_UPDATE } from "./utils/giniProductUpdateContract.js";
 import { GINI_CATEGORY_PAGE_LIMIT } from "./utils/giniCategoryTree.js";
 import { GINI_CATEGORY_GET_ATTEMPTS } from "./services/giniConnection.js";
 import { giniPayloadHash } from "./utils/giniSyncEvaluate.js";
@@ -165,10 +165,12 @@ test("the live target stays the selected product and leaves the blocked pilot un
   assert.equal(TARGET.currentPrice, 10000);
   assert.equal(TARGET.confirmedQuantity, 10);
   assert.equal(TARGET.currentQuantity, 10);
-  assert.equal(GINI_PILOT_UPDATE.sku, TARGET.sku);
-  assert.equal(GINI_PILOT_UPDATE.productId, TARGET.productId);
-  assert.equal(GINI_PILOT_UPDATE.giniProductId, TARGET.giniProductId);
-  assert.equal(GINI_PILOT_UPDATE.body, '{"price":10000}');
+  assert.equal(GINI_COMPLETED_PILOT_UPDATE.sku, TARGET.sku);
+  assert.equal(GINI_COMPLETED_PILOT_UPDATE.productId, TARGET.productId);
+  assert.equal(GINI_COMPLETED_PILOT_UPDATE.giniProductId, TARGET.giniProductId);
+  assert.equal(GINI_COMPLETED_PILOT_UPDATE.body, '{"price":10000}');
+  assert.equal(GINI_PILOT_UPDATE.sku, "TSF01PBEU");
+  assert.equal(GINI_PILOT_UPDATE.body, '{"price":381000}');
   assert.equal(EXCLUDED_PRICE_PILOT.sku, "WK101AI---WK1100GR");
   assert.equal(TARGET.sku === EXCLUDED_PRICE_PILOT.sku, false);
   assert.equal(parseAlternativeLiveArgs(["--confirm-production"]).confirmProduction, true);

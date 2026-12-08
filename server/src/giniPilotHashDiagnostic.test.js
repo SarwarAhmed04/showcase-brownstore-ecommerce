@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { emptyCatalogBlocks } from "./utils/catalogBlocks.js";
-import { GINI_PILOT_UPDATE } from "./utils/giniProductUpdateContract.js";
+import { GINI_COMPLETED_PILOT_UPDATE } from "./utils/giniProductUpdateContract.js";
 import { giniPayloadHash } from "./utils/giniSyncEvaluate.js";
 import {
   PILOT_HASH_REPORT_KEYS,
@@ -92,9 +92,9 @@ function assertNoSecrets(report, hash) {
 }
 
 test("the diagnostic stays locked to the pilot product", () => {
-  assert.equal(TARGET.sku, GINI_PILOT_UPDATE.sku);
-  assert.equal(TARGET.productId, GINI_PILOT_UPDATE.productId);
-  assert.equal(TARGET.giniProductId, GINI_PILOT_UPDATE.giniProductId);
+  assert.equal(TARGET.sku, GINI_COMPLETED_PILOT_UPDATE.sku);
+  assert.equal(TARGET.productId, GINI_COMPLETED_PILOT_UPDATE.productId);
+  assert.equal(TARGET.giniProductId, GINI_COMPLETED_PILOT_UPDATE.giniProductId);
   assert.equal(TARGET.confirmedPrice, 9500);
   assert.equal(TARGET.quantity, 10);
   assert.equal(parsePilotHashArgs(["--confirm-production"]).confirmProduction, true);

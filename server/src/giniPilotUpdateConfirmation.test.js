@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { partnerPricePreview } from "./utils/partnerCatalog.js";
-import { GINI_PILOT_UPDATE } from "./utils/giniProductUpdateContract.js";
+import { GINI_COMPLETED_PILOT_UPDATE } from "./utils/giniProductUpdateContract.js";
 import {
   PILOT_CONFIRMATION_REPORT_KEYS,
   assessPilotUpdateConfirmation,
   parsePilotConfirmationArgs,
 } from "./scripts/giniPilotUpdateConfirmation.js";
 
-const TARGET = GINI_PILOT_UPDATE;
+const TARGET = GINI_COMPLETED_PILOT_UPDATE;
 const SAVED_HASH = "saved-confirmation-hash";
 const OTHER_HASH = "previous-create-hash";
 

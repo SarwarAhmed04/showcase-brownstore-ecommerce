@@ -28,7 +28,7 @@ function eligibility() {
     partnerActive: true,
     inactive: emptyInactiveSets(),
     catalogBlocks: emptyCatalogBlocks(),
-    taxonomyByCollection: new Map([["col-tsf", { categoryId: "41", subcategoryId: "58" }]]),
+    taxonomyByCollection: new Map([["col-tsf", { categoryId: "9", subcategoryId: "21" }]]),
   };
 }
 
@@ -72,7 +72,7 @@ function restoredHash(doc = productFor(), rules = commissionRules()) {
     rules,
     eligibility: eligibility(),
     ownerIds: [TARGET.productId],
-    mapping: mappingForPreflight({ categoryId: "41", subcategoryId: "58" }),
+    mapping: mappingForPreflight({ categoryId: "9", subcategoryId: "21" }),
     protectedVariantSkuKeys: new Set(),
   });
   return giniPayloadHash({
@@ -138,8 +138,8 @@ function liveData(extra = {}) {
     sku: extra.sku === undefined ? TARGET.sku : extra.sku,
     price: extra.price === undefined ? TARGET.confirmedPrice : extra.price,
     quantity: extra.quantity === undefined ? TARGET.quantity : extra.quantity,
-    category_id: extra.categoryId === undefined ? "41" : extra.categoryId,
-    subcategory_id: extra.subcategoryId === undefined ? "58" : extra.subcategoryId,
+    category_id: extra.categoryId === undefined ? "9" : extra.categoryId,
+    subcategory_id: extra.subcategoryId === undefined ? "21" : extra.subcategoryId,
   };
 }
 
@@ -166,7 +166,7 @@ function assertSafeReport(report) {
   assert.equal(/[a-f0-9]{64}/i.test(json), false);
 }
 
-test("TSF01PBEU is locked to the reviewed ids and the pilot allowlist stays NJ---138", () => {
+test("TSF01PBEU is the only allowlist SKU and still authorizes nothing from this verifier", () => {
   assert.equal(tsf01TargetAllowed(), true);
   assert.equal(TSF01_WRITE_GATES.length, 16);
   assert.equal(TARGET.sku, "TSF01PBEU");
@@ -175,8 +175,9 @@ test("TSF01PBEU is locked to the reviewed ids and the pilot allowlist stays NJ--
   assert.equal(TARGET.confirmedPrice, 303250);
   assert.equal(TARGET.plannedPrice, 381000);
   assert.equal(TARGET.quantity, 10);
-  assert.equal(GINI_PILOT_UPDATE.sku, "NJ---138");
-  assert.equal(GINI_PILOT_UPDATE.productId, "6ac1f5e7d59261fbdd381673");
+  assert.equal(GINI_PILOT_UPDATE.sku, "TSF01PBEU");
+  assert.equal(GINI_PILOT_UPDATE.productId, TARGET.productId);
+  assert.equal(GINI_PILOT_UPDATE.body, '{"price":381000}');
   assert.equal(parseTsf01LiveArgs(["--confirm-production"]).error, "");
   assert.equal(parseTsf01LiveArgs(["--confirm-production", "--sku=TSF01PBEU", `--product-id=${TARGET.productId}`, `--gini-product-id=${TARGET.giniProductId}`]).error, "");
   assert.equal(parseTsf01LiveArgs(["--execute"]).error, "execute_refused");
@@ -219,10 +220,10 @@ test("a matching live product is read once and authorizes nothing", async () => 
   assert.equal(report.quantityMatched, true);
   assert.equal(report.livePrice, 303250);
   assert.equal(report.liveQuantity, 10);
-  assert.equal(report.savedCategoryId, "41");
-  assert.equal(report.savedSubcategoryId, "58");
-  assert.equal(report.liveCategoryId, "41");
-  assert.equal(report.liveSubcategoryId, "58");
+  assert.equal(report.savedCategoryId, "9");
+  assert.equal(report.savedSubcategoryId, "21");
+  assert.equal(report.liveCategoryId, "9");
+  assert.equal(report.liveSubcategoryId, "21");
   assert.deepEqual(report.reasonCodes, []);
 });
 
@@ -345,7 +346,7 @@ test("a failed GET is not retried and no write method is accepted", async () => 
   assert.equal(second.state, "gini_read_limit");
 });
 
-test("the verifier issues zero database writes and leaves the NJ---138 allowlist in place", () => {
+test("the verifier issues zero database writes and keeps NJ---138 off the allowlist", () => {
   const root = new URL("./", import.meta.url);
   const utilSource = fs.readFileSync(new URL("./utils/giniTsf01pbeuLive.js", root), "utf8");
   const scriptSource = fs.readFileSync(new URL("./scripts/giniTsf01pbeuLive.js", root), "utf8");
@@ -364,8 +365,9 @@ test("the verifier issues zero database writes and leaves the NJ---138 allowlist
   assert.equal(scriptSource.includes('"DELETE"'), false);
   assert.equal(scriptSource.includes("startGiniChangedSync"), false);
   assert.equal(scriptSource.includes("GiniChangedPreviewSnapshot"), false);
-  assert.equal(contract.includes("TSF01PBEU"), false);
+  assert.equal(contract.includes("TSF01PBEU"), true);
   assert.match(contract, /sku: "NJ---138"/);
+  assert.match(contract, /sku: "TSF01PBEU"/);
   assert.equal(routes.includes("TSF01PBEU"), false);
   assert.equal(syncAll.includes("TSF01PBEU"), false);
   assert.equal(updater.includes("TSF01PBEU"), false);

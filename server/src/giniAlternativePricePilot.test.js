@@ -371,9 +371,11 @@ test("the selector does not write, call GINI, or query by SKU regex", () => {
     assert.equal(source.includes("$regex"), false);
     assert.equal(source.includes("skuKeyCandidatePattern"), false);
     assert.equal(source.includes("updateEligible"), false);
-    assert.equal(source.includes("GINI_PILOT_ALLOWLIST"), false);
     assert.equal(source.includes("createHash"), false);
   }
+  assert.equal(script.includes("GINI_PILOT_ALLOWLIST"), false);
+  assert.equal(util.includes("excludedPilotMatchesAllowlist"), true);
+  assert.equal(util.includes("GINI_PILOT_ALLOWLIST"), true);
   assert.equal(script.includes("runChangedUpdatePreflight"), true);
   assert.equal(script.includes("createPreflightReaders"), true);
   assert.equal(script.includes("classifyAlternativePriceCandidate"), true);

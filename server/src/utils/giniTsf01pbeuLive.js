@@ -1,7 +1,7 @@
 /**
  * Read-only live verification for TSF01PBEU.
  * Local proof comes first. At most one direct product GET follows.
- * The active pilot allowlist stays NJ---138. Nothing here authorizes an update.
+ * The active allowlist is TSF01PBEU. Nothing here authorizes an update.
  */
 import { CANDIDATE_WRITE_GATES } from "./giniCandidateLiveIdentity.js";
 import { classifyOwnershipCandidate, isMultiColorVariant, normalizedOwnershipDecision, productColorKeys } from "./giniChangedUpdateOwnershipVerification.js";
@@ -13,6 +13,7 @@ import {
   explainGiniPriceQuantityChange,
   giniPilotLiveCategoryViolation,
   GINI_BLOCKED_PILOT_UPDATE,
+  GINI_COMPLETED_PILOT_UPDATE,
   GINI_HISTORICAL_PILOT_UPDATE,
   GINI_PILOT_ALLOWLIST,
   GINI_PILOT_UPDATE,
@@ -51,7 +52,7 @@ const CONFIRMED_AUDIT_STATUSES = new Set(["updated", "reconciled_applied"]);
 const OPEN_AUDIT_STATUSES = new Set(TSF01_OPEN_AUDIT_STATUSES);
 const EXCLUDED = Object.freeze([
   Object.freeze({ sku: "GCP511", productId: "6aae476f023c0be610d483b8", giniProductId: "576254" }),
-  GINI_PILOT_UPDATE,
+  GINI_COMPLETED_PILOT_UPDATE,
   GINI_HISTORICAL_PILOT_UPDATE,
   GINI_BLOCKED_PILOT_UPDATE,
 ]);
@@ -102,9 +103,16 @@ export function tsf01TargetAllowed() {
     && target.quantity === 10
     && target.quantity > 0
     && GINI_PILOT_ALLOWLIST.length === 1
-    && pilot.sku === "NJ---138"
-    && pilot.productId === "6ac1f5e7d59261fbdd381673"
-    && pilot.giniProductId === "577951"
+    && pilot.sku === target.sku
+    && pilot.productId === target.productId
+    && pilot.giniProductId === target.giniProductId
+    && pilot.confirmedPrice === target.confirmedPrice
+    && pilot.plannedPrice === target.plannedPrice
+    && pilot.quantity === target.quantity
+    && pilot.body === '{"price":381000}'
+    && GINI_COMPLETED_PILOT_UPDATE.sku === "NJ---138"
+    && GINI_COMPLETED_PILOT_UPDATE.productId === "6ac1f5e7d59261fbdd381673"
+    && GINI_COMPLETED_PILOT_UPDATE.giniProductId === "577951"
     && GINI_HISTORICAL_PILOT_UPDATE.sku === "1035-BLUE"
     && GINI_BLOCKED_PILOT_UPDATE.sku === "WK101AI---WK1100GR"
     && EXCLUDED.every((item) => (

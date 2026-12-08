@@ -24,7 +24,7 @@ import { holdCatalogStock } from "../utils/catalogBlocks.js";
 import { partnerPricePreview } from "../utils/partnerCatalog.js";
 import { loadEligibilityContext, taxonomyValuesForProduct } from "../utils/platformTaxonomy.js";
 import { toResolvedProduct } from "../utils/productView.js";
-import { GINI_PILOT_UPDATE } from "../utils/giniProductUpdateContract.js";
+import { GINI_COMPLETED_PILOT_UPDATE } from "../utils/giniProductUpdateContract.js";
 import { buildGiniPlanFromParts, giniPayloadHash } from "../utils/giniSyncEvaluate.js";
 import { giniSkuKey, normalizeGiniItemCode } from "../utils/giniSyncOnePlan.js";
 
@@ -300,11 +300,11 @@ async function main() {
     return;
   }
   if (
-    PILOT_HASH_TARGET.sku !== GINI_PILOT_UPDATE.sku
-    || PILOT_HASH_TARGET.productId !== GINI_PILOT_UPDATE.productId
-    || PILOT_HASH_TARGET.giniProductId !== GINI_PILOT_UPDATE.giniProductId
-    || PILOT_HASH_TARGET.confirmedPrice !== GINI_PILOT_UPDATE.confirmedPrice
-    || PILOT_HASH_TARGET.quantity !== GINI_PILOT_UPDATE.quantity
+    PILOT_HASH_TARGET.sku !== GINI_COMPLETED_PILOT_UPDATE.sku
+    || PILOT_HASH_TARGET.productId !== GINI_COMPLETED_PILOT_UPDATE.productId
+    || PILOT_HASH_TARGET.giniProductId !== GINI_COMPLETED_PILOT_UPDATE.giniProductId
+    || PILOT_HASH_TARGET.confirmedPrice !== GINI_COMPLETED_PILOT_UPDATE.confirmedPrice
+    || PILOT_HASH_TARGET.quantity !== GINI_COMPLETED_PILOT_UPDATE.quantity
   ) {
     process.stdout.write(`${JSON.stringify({ ok: false, readOnly: true, writesIssued: 0, giniRequests: 0, reason: "pilot_target_mismatch" })}\n`);
     process.exitCode = 2;
