@@ -11,6 +11,7 @@ import {
   giniPilotReplayRefusal,
 } from "./giniProductUpdateContract.js";
 import { smallBatchIdentityExcluded } from "./giniSmallBatchPhase1.js";
+import { SMALL_BATCH_PHASE2_REPORT_KEYS, SMALL_BATCH_PHASE2_RESULT_KEYS } from "./giniSmallBatchPhase2.js";
 import { giniSkuKey } from "./giniSyncOnePlan.js";
 
 export const SMALL_BATCH_PHASE3_CATEGORY_ID = "9";
@@ -109,6 +110,7 @@ export const SMALL_BATCH_PHASE3_REPORT_KEYS = Object.freeze([
   "freshVerification",
   "freshComparisonStatus",
   "identitiesStillMatch",
+  "freshMismatches",
   "reason",
   "blockers",
   "candidates",
@@ -197,67 +199,117 @@ function sameIdentity(row, expected) {
     && String(row?.giniProductId || "") === expected.giniProductId;
 }
 
+function keySetMatches(value, keys) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const actual = Object.keys(value);
+  return actual.length === keys.length && keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+}
+
+function exactInt(value, expected) {
+  return Number.isInteger(value) && value === expected;
+}
+
+function resultMismatches(result, expected) {
+  const mismatches = [];
+  if (!exactInt(result.confirmedPrice, expected.confirmedPrice) || !exactInt(result.plannedPrice, expected.plannedPrice) || !exactInt(result.livePrice, expected.confirmedPrice)) {
+    mismatches.push(`${expected.sku}:price`);
+  }
+  if (!exactInt(result.quantity, expected.quantity) || !exactInt(result.liveQuantity, expected.quantity)) {
+    mismatches.push(`${expected.sku}:quantity`);
+  }
+  if (giniSkuKey(result.liveSku) !== giniSkuKey(expected.sku) || String(result.liveGiniProductId || "") !== expected.giniProductId) {
+    mismatches.push(`${expected.sku}:live_identity`);
+  }
+  if (String(result.savedCategoryId || "") !== expected.categoryId || String(result.liveCategoryId || "") !== expected.categoryId) {
+    mismatches.push(`${expected.sku}:category`);
+  }
+  if (String(result.savedSubcategoryId || "") !== expected.subcategoryId || String(result.liveSubcategoryId || "") !== expected.subcategoryId) {
+    mismatches.push(`${expected.sku}:subcategory`);
+  }
+  if (
+    result.identityMatched !== true
+    || result.categoryMatched !== true
+    || result.priceMatched !== true
+    || result.quantityMatched !== true
+    || result.verified !== true
+  ) mismatches.push(`${expected.sku}:verification`);
+  if (result.updateAuthorization !== false || result.reason !== "") mismatches.push(`${expected.sku}:result_flags`);
+  return mismatches;
+}
+
 /**
- * Compare a future Phase 1 selection and Phase 2 live read with the historical record.
- * Missing input stays pending. A match is evidence only and does not authorize a send.
+ * Compare one complete Phase 2 report with the historical identities.
+ * A missing report stays pending. Historical candidate rows are not a report.
+ * A match is fresh proof of identity only and does not authorize a send.
  */
-export function compareSmallBatchHistoricalEvidence(fresh) {
-  if (!fresh || !Array.isArray(fresh.phase1Candidates) || !Array.isArray(fresh.phase2Results)) {
+export function compareSmallBatchPhase2Report(report) {
+  if (report == null) {
     return { status: "pending", matches: false, mismatches: ["fresh_selector_comparison_required"] };
   }
   const mismatches = [];
-  if (fresh.phase1Candidates.length !== SMALL_BATCH_PHASE3_CANDIDATES.length || fresh.phase2Results.length !== SMALL_BATCH_PHASE3_CANDIDATES.length) {
-    mismatches.push("selection_count");
+  if (!keySetMatches(report, SMALL_BATCH_PHASE2_REPORT_KEYS)) mismatches.push("report_shape");
+  else {
+    if (report.readOnly !== true) mismatches.push("read_only");
+    if (report.writesIssued !== 0) mismatches.push("writes_issued");
+    if (report.giniProductRequests !== SMALL_BATCH_PHASE3_CANDIDATES.length) mismatches.push("request_count");
+    if (report.updateAuthorization !== false) mismatches.push("update_authorization");
+    if (report.liveVerification !== "verified") mismatches.push("live_verification");
+    if (report.writeGatesOff !== true) mismatches.push("write_gates");
+    if (report.verified !== true) mismatches.push("verified");
+    if (report.reason !== "" || report.sku !== "") mismatches.push("report_flags");
+    if (report.selectedCount !== SMALL_BATCH_PHASE3_CANDIDATES.length) mismatches.push("selection_count");
   }
-  for (const expected of SMALL_BATCH_PHASE3_CANDIDATES) {
-    const phase1 = fresh.phase1Candidates.filter((row) => sameIdentity(row, expected));
-    const phase2 = fresh.phase2Results.filter((row) => sameIdentity(row, expected));
-    if (phase1.length !== 1 || phase2.length !== 1) {
-      mismatches.push(`${expected.sku}:identity`);
-      continue;
+  const results = Array.isArray(report?.results) ? report.results : null;
+  if (!results || results.length !== SMALL_BATCH_PHASE3_CANDIDATES.length) mismatches.push("result_count");
+  const used = new Set();
+  if (results) {
+    for (const result of results) {
+      if (!keySetMatches(result, SMALL_BATCH_PHASE2_RESULT_KEYS)) {
+        mismatches.push("result_shape");
+        continue;
+      }
+      const found = SMALL_BATCH_PHASE3_CANDIDATES.filter((expected) => sameIdentity(result, expected));
+      if (found.length !== 1) {
+        mismatches.push("identity");
+        continue;
+      }
+      const expected = found[0];
+      if (used.has(expected.sku)) {
+        mismatches.push(`${expected.sku}:duplicate`);
+        continue;
+      }
+      used.add(expected.sku);
+      mismatches.push(...resultMismatches(result, expected));
     }
-    const local = phase1[0];
-    const live = phase2[0];
-    if (Number(local.confirmedPrice) !== expected.confirmedPrice || Number(local.plannedPrice) !== expected.plannedPrice || Number(local.quantity) !== expected.quantity) {
-      mismatches.push(`${expected.sku}:price_or_quantity`);
+    for (const expected of SMALL_BATCH_PHASE3_CANDIDATES) {
+      if (!used.has(expected.sku)) mismatches.push(`${expected.sku}:missing`);
     }
-    if (String(local.categoryId || "") !== expected.categoryId || String(local.subcategoryId || "") !== expected.subcategoryId) {
-      mismatches.push(`${expected.sku}:saved_category`);
-    }
-    if (local.confirmFullHash !== true || local.updateAuthorization !== false) mismatches.push(`${expected.sku}:local_safeguards`);
-    if (Number(live.livePrice) !== expected.confirmedPrice || Number(live.quantity ?? live.liveQuantity) !== expected.quantity) {
-      mismatches.push(`${expected.sku}:live_price_or_quantity`);
-    }
-    const savedCategory = String(live.savedCategoryId || "");
-    const savedSubcategory = String(live.savedSubcategoryId || "");
-    if (savedCategory !== expected.categoryId || String(live.liveCategoryId || "") !== expected.categoryId) mismatches.push(`${expected.sku}:live_category`);
-    if (savedSubcategory !== expected.subcategoryId || String(live.liveSubcategoryId || "") !== expected.subcategoryId) mismatches.push(`${expected.sku}:live_subcategory`);
-    if (live.identityMatched !== true || live.categoryMatched !== true || live.priceMatched !== true || live.quantityMatched !== true || live.verified !== true) {
-      mismatches.push(`${expected.sku}:phase2_flags`);
-    }
-    if (live.updateAuthorization !== false) mismatches.push(`${expected.sku}:live_authorization`);
   }
   const status = mismatches.length ? "mismatch" : "matched";
   return { status, matches: status === "matched", mismatches };
+}
+
+export function compareSmallBatchHistoricalEvidence(report) {
+  return compareSmallBatchPhase2Report(report);
 }
 
 /**
  * Historical ids are frozen for a later comparison. Execution stays unauthorized.
  * Caller arguments cannot supply replacement ids or turn authorization on.
  */
-export function assessSmallBatchPhase3Readiness({ gatesOff = false, freshComparison = null } = {}) {
+export function assessSmallBatchPhase3Readiness({ gatesOff = false, freshPhase2Report = null } = {}) {
   const gatesOk = gatesOff === true && candidateWriteGatesOff() === true && CANDIDATE_WRITE_GATES.length === 16;
   const allowlistOk = allowlistPreserved();
   const replayOk = completedPilotsReplayBlocked();
   const historicalOk = historicalEvidenceReady();
-  const comparison = compareSmallBatchHistoricalEvidence(freshComparison);
+  const comparison = compareSmallBatchPhase2Report(freshPhase2Report);
   const blockers = [];
   if (!gatesOk) blockers.push("write_gates_enabled");
   if (!allowlistOk) blockers.push("allowlist_drift");
   if (!replayOk) blockers.push("completed_pilot_replay_missing");
   if (!historicalOk) blockers.push("historical_evidence_invalid");
   if (comparison.status === "pending") blockers.push("fresh_selector_comparison_required");
-  if (comparison.status === "mismatch") blockers.push("identity_or_category_mismatch");
+  if (comparison.status === "mismatch") blockers.push("fresh_report_rejected");
   blockers.push("fresh_local_reread_required", "no_per_sku_authorization", "batch_executor_absent");
   const report = {
     readOnly: true,
@@ -270,9 +322,10 @@ export function assessSmallBatchPhase3Readiness({ gatesOff = false, freshCompari
     completedPilotsReplayBlocked: replayOk,
     identitiesFrozen: historicalOk,
     historicalEvidence: historicalOk,
-    freshVerification: false,
+    freshVerification: comparison.matches === true,
     freshComparisonStatus: comparison.status,
     identitiesStillMatch: comparison.matches === true,
+    freshMismatches: [...comparison.mismatches],
     reason: blockers[0] || "execution_not_authorized",
     blockers,
     candidates: SMALL_BATCH_PHASE3_CANDIDATES.map(publicCandidate),
@@ -285,8 +338,76 @@ export function assessSmallBatchPhase3Readiness({ gatesOff = false, freshCompari
   report.updateAuthorization = false;
   report.writesIssued = 0;
   report.readOnly = true;
-  report.freshVerification = false;
+  report.freshVerification = comparison.matches === true;
+  report.historicalEvidence = historicalOk;
   const output = {};
   for (const key of SMALL_BATCH_PHASE3_REPORT_KEYS) output[key] = report[key];
+  return output;
+}
+
+export const SMALL_BATCH_PHASE3_WORKFLOW_KEYS = Object.freeze([
+  "identitiesFrozen",
+  "freshComparisonStatus",
+  "identitiesStillMatch",
+  "liveVerification",
+  "reasonCodes",
+  "giniProductRequests",
+  "readOnly",
+  "writesIssued",
+  "executionReady",
+  "batchAuthorized",
+  "updateAuthorization",
+  "historicalEvidence",
+  "freshVerification",
+  "historicalCandidates",
+  "phase2Report",
+]);
+
+/**
+ * Pass one Phase 2 report object through the comparison.
+ * The historical rows stay in historicalCandidates. This does not rebuild the report.
+ */
+export function reviewSmallBatchPhase3(phase2Report) {
+  const report = phase2Report ?? null;
+  const comparison = compareSmallBatchPhase2Report(report);
+  const readiness = assessSmallBatchPhase3Readiness({
+    gatesOff: report?.writeGatesOff === true,
+    freshPhase2Report: report,
+  });
+  const requests = Number.isInteger(report?.giniProductRequests) && report.giniProductRequests >= 0
+    ? report.giniProductRequests
+    : 0;
+  const liveVerification = report?.liveVerification === "verified" || report?.liveVerification === "failed" || report?.liveVerification === "pending"
+    ? report.liveVerification
+    : "pending";
+  const reasonCodes = [...new Set([
+    ...(report?.reason ? [String(report.reason)] : []),
+    ...readiness.blockers,
+    ...comparison.mismatches,
+  ])];
+  const review = {
+    identitiesFrozen: readiness.identitiesFrozen === true,
+    freshComparisonStatus: comparison.status,
+    identitiesStillMatch: comparison.matches === true,
+    liveVerification,
+    reasonCodes,
+    giniProductRequests: requests,
+    readOnly: true,
+    writesIssued: 0,
+    executionReady: false,
+    batchAuthorized: false,
+    updateAuthorization: false,
+    historicalEvidence: readiness.historicalEvidence === true,
+    freshVerification: comparison.matches === true,
+    historicalCandidates: readiness.candidates,
+    phase2Report: report,
+  };
+  review.executionReady = false;
+  review.batchAuthorized = false;
+  review.updateAuthorization = false;
+  review.writesIssued = 0;
+  review.readOnly = true;
+  const output = {};
+  for (const key of SMALL_BATCH_PHASE3_WORKFLOW_KEYS) output[key] = review[key];
   return output;
 }

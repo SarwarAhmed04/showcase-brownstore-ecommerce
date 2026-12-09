@@ -179,35 +179,31 @@ async function loadPhase1(rules, eligibility, protectedVariantSkuKeys) {
   };
 }
 
-async function main() {
-  const parsed = parseSmallBatchPhase2Args(process.argv.slice(2));
-  if (parsed.help) {
-    console.log("GET-only live verification for KLF03PGEU, KLF03CHMEU, and HMF01RDEU. At most three direct product GETs. No update is authorized. Pass --confirm-production.");
-    return;
-  }
+export async function runSmallBatchPhase2(argv = process.argv.slice(2)) {
+  const parsed = parseSmallBatchPhase2Args(argv);
+  if (parsed.help) return { help: true, report: null, exitCode: 0 };
   if (parsed.error || !parsed.confirmProduction) {
-    writeReport(refusal(parsed.error || "confirm_required"), parsed.error ? 2 : 4);
-    return;
+    return { report: refusal(parsed.error || "confirm_required"), exitCode: parsed.error ? 2 : 4 };
   }
   if (!smallBatchPhase2TargetsReady() || !smallBatchExclusionsReady() || !candidateWriteGatesOff()) {
     const reason = !smallBatchPhase2TargetsReady() || !smallBatchExclusionsReady()
       ? "target_registry_incomplete"
       : "write_gates_enabled";
-    writeReport(refusal(reason), 2);
-    return;
+    return { report: refusal(reason), exitCode: 2 };
   }
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   dotenv.config({ path: path.join(root, ".env") });
   if (!candidateWriteGatesOff()) {
-    writeReport(refusal("write_gates_enabled"), 2);
-    return;
+    return { report: refusal("write_gates_enabled"), exitCode: 2 };
   }
   const uri = process.env.MONGO_URL || process.env.MONGODB_URI || "";
   const database = describeMongoTarget(uri);
   if (!uri || !database.available || database.database !== "brownstore") {
-    console.error("MONGO_URL is missing or is not the brownstore database. No database was opened.");
-    process.exitCode = 2;
-    return;
+    return {
+      report: null,
+      exitCode: 2,
+      stderr: "MONGO_URL is missing or is not the brownstore database. No database was opened.",
+    };
   }
   mongoose.set("autoIndex", false);
   mongoose.set("autoCreate", false);
@@ -237,14 +233,12 @@ async function main() {
     });
     loaded.rows.length = 0;
     if (!local.ok || !candidateWriteGatesOff()) {
-      writeReport(refusal(local.ok ? "write_gates_enabled" : local.reason, local.sku), 2);
-      return;
+      return { report: refusal(local.ok ? "write_gates_enabled" : local.reason, local.sku), exitCode: 2 };
     }
     const { getGiniConnectionPublic, performGiniRequest } = await import("../services/giniConnection.js");
     const connection = await getGiniConnectionPublic();
     if (connection.secretUnreadable || connection.status !== "connected") {
-      writeReport(refusal("connection_required"), 2);
-      return;
+      return { report: refusal("connection_required"), exitCode: 2 };
     }
     const seen = new Map();
     const report = await verifySmallBatchPhase2Live(local, (target) => {
@@ -255,13 +249,31 @@ async function main() {
       }
       return readSampleProduct(target.sku, guarded);
     });
-    writeReport(report, report.verified ? 0 : 2);
+    return { report, exitCode: report.verified ? 0 : 2 };
   } catch (err) {
-    writeReport(refusal(err?.code || "read_failed"), 2);
+    return { report: refusal(err?.code || "read_failed"), exitCode: 2 };
   } finally {
     await mongoose.disconnect();
   }
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) main();
+async function main() {
+  const outcome = await runSmallBatchPhase2(process.argv.slice(2));
+  if (outcome.help) {
+    console.log("GET-only live verification for KLF03PGEU, KLF03CHMEU, and HMF01RDEU. At most three direct product GETs. No update is authorized. Pass --confirm-production.");
+    return;
+  }
+  if (outcome.stderr) {
+    console.error(outcome.stderr);
+    process.exitCode = outcome.exitCode;
+    return;
+  }
+  writeReport(outcome.report, outcome.exitCode);
+}
+
+export function phase2InvokedAsCli(argvPath = process.argv[1]) {
+  if (!argvPath) return false;
+  return path.resolve(argvPath) === fileURLToPath(import.meta.url);
+}
+
+if (phase2InvokedAsCli()) main();

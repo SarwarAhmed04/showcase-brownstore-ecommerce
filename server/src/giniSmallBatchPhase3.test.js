@@ -9,49 +9,59 @@ import {
   giniPilotReplayRefusal,
 } from "./utils/giniProductUpdateContract.js";
 import { smallBatchIdentityExcluded } from "./utils/giniSmallBatchPhase1.js";
+import { SMALL_BATCH_PHASE2_REPORT_KEYS, SMALL_BATCH_PHASE2_RESULT_KEYS } from "./utils/giniSmallBatchPhase2.js";
 import {
   SMALL_BATCH_PHASE3_CANDIDATES,
   SMALL_BATCH_PHASE3_FUTURE_PLAN,
   SMALL_BATCH_PHASE3_REPORT_KEYS,
   assessSmallBatchPhase3Readiness,
-  compareSmallBatchHistoricalEvidence,
+  compareSmallBatchPhase2Report,
 } from "./utils/giniSmallBatchPhase3.js";
 
 function gatesOff() {
   for (const name of CANDIDATE_WRITE_GATES) delete process.env[name];
 }
 
-function matchingFresh() {
+function phase2Result(candidate, extra = {}) {
+  const result = {
+    sku: candidate.sku,
+    productId: candidate.productId,
+    giniProductId: candidate.giniProductId,
+    confirmedPrice: candidate.confirmedPrice,
+    plannedPrice: candidate.plannedPrice,
+    quantity: candidate.quantity,
+    livePrice: candidate.confirmedPrice,
+    liveQuantity: candidate.quantity,
+    liveSku: candidate.sku,
+    liveGiniProductId: candidate.giniProductId,
+    savedCategoryId: "9",
+    savedSubcategoryId: "21",
+    liveCategoryId: "9",
+    liveSubcategoryId: "21",
+    identityMatched: true,
+    categoryMatched: true,
+    priceMatched: true,
+    quantityMatched: true,
+    verified: true,
+    reason: "",
+    updateAuthorization: false,
+  };
+  return { ...result, ...extra };
+}
+
+function matchingPhase2Report(results = SMALL_BATCH_PHASE3_CANDIDATES.map((candidate) => phase2Result(candidate))) {
   return {
-    phase1Candidates: SMALL_BATCH_PHASE3_CANDIDATES.map((candidate) => ({
-      sku: candidate.sku,
-      productId: candidate.productId,
-      giniProductId: candidate.giniProductId,
-      confirmedPrice: candidate.confirmedPrice,
-      plannedPrice: candidate.plannedPrice,
-      quantity: candidate.quantity,
-      categoryId: "9",
-      subcategoryId: "21",
-      confirmFullHash: true,
-      updateAuthorization: false,
-    })),
-    phase2Results: SMALL_BATCH_PHASE3_CANDIDATES.map((candidate) => ({
-      sku: candidate.sku,
-      productId: candidate.productId,
-      giniProductId: candidate.giniProductId,
-      livePrice: candidate.confirmedPrice,
-      quantity: candidate.quantity,
-      savedCategoryId: "9",
-      savedSubcategoryId: "21",
-      liveCategoryId: "9",
-      liveSubcategoryId: "21",
-      identityMatched: true,
-      categoryMatched: true,
-      priceMatched: true,
-      quantityMatched: true,
-      verified: true,
-      updateAuthorization: false,
-    })),
+    readOnly: true,
+    writesIssued: 0,
+    giniProductRequests: 3,
+    updateAuthorization: false,
+    liveVerification: "verified",
+    writeGatesOff: true,
+    verified: true,
+    reason: "",
+    sku: "",
+    selectedCount: 3,
+    results,
   };
 }
 
@@ -91,6 +101,8 @@ test("historical Phase 2 identities are frozen and execution stays unauthorized"
   assert.equal(report.freshVerification, false);
   assert.equal(report.freshComparisonStatus, "pending");
   assert.equal(report.identitiesStillMatch, false);
+  assert.deepEqual(report.freshMismatches, ["fresh_selector_comparison_required"]);
+  assert.equal(report.candidates.every((candidate) => candidate.historicalEvidence === true && candidate.freshVerification === false), true);
   assert.equal(report.blockers.includes("fresh_selector_comparison_required"), true);
   assert.equal(report.blockers.includes("fresh_local_reread_required"), true);
   assert.equal(report.blockers.includes("no_per_sku_authorization"), true);
@@ -104,40 +116,72 @@ test("historical Phase 2 identities are frozen and execution stays unauthorized"
   assert.deepEqual(report.futurePlan, [...SMALL_BATCH_PHASE3_FUTURE_PLAN]);
 });
 
-test("a matching fresh selector comparison still does not authorize the batch", () => {
+test("a complete Phase 2 report can match without authorizing the batch", () => {
   gatesOff();
-  const pending = compareSmallBatchHistoricalEvidence(undefined);
+  const pending = compareSmallBatchPhase2Report(undefined);
   assert.equal(pending.status, "pending");
   assert.equal(pending.matches, false);
-  const matched = assessSmallBatchPhase3Readiness({ gatesOff: true, freshComparison: matchingFresh() });
+  const historical = compareSmallBatchPhase2Report({ candidates: SMALL_BATCH_PHASE3_CANDIDATES });
+  assert.equal(historical.matches, false);
+  assert.equal(historical.mismatches.includes("report_shape"), true);
+  const matched = assessSmallBatchPhase3Readiness({ gatesOff: true, freshPhase2Report: matchingPhase2Report() });
   assert.equal(matched.freshComparisonStatus, "matched");
   assert.equal(matched.identitiesStillMatch, true);
-  assert.equal(matched.freshVerification, false);
+  assert.equal(matched.freshVerification, true);
+  assert.equal(matched.historicalEvidence, true);
+  assert.equal(matched.candidates.every((candidate) => candidate.freshVerification === false), true);
   assert.equal(matched.executionReady, false);
   assert.equal(matched.batchAuthorized, false);
   assert.equal(matched.updateAuthorization, false);
   assert.equal(matched.writesIssued, 0);
-  assert.equal(matched.blockers.includes("identity_or_category_mismatch"), false);
+  assert.deepEqual(matched.freshMismatches, []);
+  assert.equal(matched.blockers.includes("fresh_report_rejected"), false);
   assert.equal(matched.blockers.includes("fresh_local_reread_required"), true);
   assert.equal(matched.blockers.includes("batch_executor_absent"), true);
+  assert.deepEqual(Object.keys(matchingPhase2Report()), [...SMALL_BATCH_PHASE2_REPORT_KEYS]);
+  assert.deepEqual(Object.keys(matchingPhase2Report().results[0]), [...SMALL_BATCH_PHASE2_RESULT_KEYS]);
 });
 
-test("a changed identity or category is a mismatch and stays unauthorized", () => {
+test("partial, duplicate, and mismatched Phase 2 reports are rejected", () => {
   gatesOff();
-  const fresh = matchingFresh();
-  fresh.phase2Results[2] = { ...fresh.phase2Results[2], liveCategoryId: "8", categoryMatched: false, verified: false };
-  const category = assessSmallBatchPhase3Readiness({ gatesOff: true, freshComparison: fresh });
+  const fresh = matchingPhase2Report();
+  fresh.results[2] = phase2Result(SMALL_BATCH_PHASE3_CANDIDATES[2], { liveCategoryId: "8", categoryMatched: false, verified: false });
+  const category = assessSmallBatchPhase3Readiness({ gatesOff: true, freshPhase2Report: fresh });
   assert.equal(category.freshComparisonStatus, "mismatch");
   assert.equal(category.identitiesStillMatch, false);
-  assert.equal(category.blockers.includes("identity_or_category_mismatch"), true);
+  assert.equal(category.freshVerification, false);
+  assert.equal(category.blockers.includes("fresh_report_rejected"), true);
+  assert.equal(category.freshMismatches.includes("HMF01RDEU:category"), true);
+  assert.equal(category.freshMismatches.includes("HMF01RDEU:verification"), true);
   assert.equal(category.executionReady, false);
 
-  const swapped = matchingFresh();
-  swapped.phase1Candidates[0] = { ...swapped.phase1Candidates[0], giniProductId: "599058" };
-  const identity = assessSmallBatchPhase3Readiness({ gatesOff: true, freshComparison: swapped });
-  assert.equal(identity.identitiesStillMatch, false);
-  assert.equal(identity.executionReady, false);
-  assert.equal(identity.updateAuthorization, false);
+  const partial = matchingPhase2Report(fresh.results.slice(0, 2));
+  partial.giniProductRequests = 2;
+  partial.selectedCount = 2;
+  partial.verified = false;
+  partial.liveVerification = "failed";
+  const missing = assessSmallBatchPhase3Readiness({ gatesOff: true, freshPhase2Report: partial });
+  assert.equal(missing.identitiesStillMatch, false);
+  assert.equal(missing.freshMismatches.includes("result_count"), true);
+  assert.equal(missing.freshMismatches.includes("request_count"), true);
+
+  const duplicate = matchingPhase2Report([
+    phase2Result(SMALL_BATCH_PHASE3_CANDIDATES[0]),
+    phase2Result(SMALL_BATCH_PHASE3_CANDIDATES[0]),
+    phase2Result(SMALL_BATCH_PHASE3_CANDIDATES[1]),
+  ]);
+  const duplicated = assessSmallBatchPhase3Readiness({ gatesOff: true, freshPhase2Report: duplicate });
+  assert.equal(duplicated.freshMismatches.includes("KLF03PGEU:duplicate"), true);
+  assert.equal(duplicated.freshMismatches.includes("HMF01RDEU:missing"), true);
+  assert.equal(duplicated.executionReady, false);
+  assert.equal(duplicated.updateAuthorization, false);
+
+  const priced = matchingPhase2Report();
+  priced.results[0] = phase2Result(SMALL_BATCH_PHASE3_CANDIDATES[0], { livePrice: 412500, priceMatched: false });
+  const price = assessSmallBatchPhase3Readiness({ gatesOff: true, freshPhase2Report: priced });
+  assert.equal(price.freshMismatches.includes("KLF03PGEU:price"), true);
+  assert.equal(price.freshMismatches.includes("KLF03PGEU:verification"), true);
+  assert.equal(price.batchAuthorized, false);
 });
 
 test("a caller cannot authorize the batch or replace the historical rows", () => {
@@ -180,7 +224,7 @@ test("completed pilots stay replay-blocked and the allowlist stays on TSF01PBEU"
 test("gates that are on keep the readiness report closed", () => {
   process.env.GINI_ALLOW_LIVE_UPDATE_WRITES = "true";
   try {
-    const report = assessSmallBatchPhase3Readiness({ gatesOff: true, freshComparison: matchingFresh() });
+    const report = assessSmallBatchPhase3Readiness({ gatesOff: true, freshPhase2Report: matchingPhase2Report() });
     assert.equal(report.writeGatesOff, false);
     assert.equal(report.executionReady, false);
     assert.equal(report.blockers[0], "write_gates_enabled");
