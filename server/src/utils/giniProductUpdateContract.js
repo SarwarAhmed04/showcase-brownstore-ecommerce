@@ -68,6 +68,23 @@ export const GINI_COMPLETED_PILOT_UPDATE = Object.freeze({
   quantity: 10,
   body: '{"price":10000}',
 });
+/**
+ * TSF01PBEU was updated and confirmed at 381000.
+ * This object is not an allowlist entry. A later allowlist change cannot remove it.
+ */
+export const GINI_COMPLETED_TSF01_UPDATE = Object.freeze({
+  sku: "TSF01PBEU",
+  productId: "6ad7963ddd26f959d462f8bd",
+  giniProductId: "599058",
+  confirmedPrice: 381000,
+  quantity: 10,
+  body: '{"price":381000}',
+});
+/** Finished pilots. Neither record is taken from the active allowlist. */
+export const GINI_COMPLETED_PILOT_UPDATES = Object.freeze([
+  GINI_COMPLETED_PILOT_UPDATE,
+  GINI_COMPLETED_TSF01_UPDATE,
+]);
 /** Exactly one active price-only pilot. Adding another entry is a new approval. */
 export const GINI_PILOT_ALLOWLIST = Object.freeze([
   Object.freeze({
@@ -162,16 +179,22 @@ export function giniHistoricalPilotReplay(sku) {
   return normalizeGiniItemCode(sku) === GINI_HISTORICAL_PILOT_UPDATE.sku;
 }
 
-/** True when any of the three confirmed NJ---138 identifiers is presented again. */
+/** True when any identifier of a finished pilot is presented again. */
 export function giniCompletedPilotReplay(value = "") {
   const sku = typeof value === "string" ? value : value?.sku;
-  const productId = typeof value === "string" ? "" : value?.productId;
-  const giniProductId = typeof value === "string" ? "" : value?.giniProductId;
-  const item = GINI_COMPLETED_PILOT_UPDATE;
-  const skuMatch = Boolean(giniSkuKey(sku)) && giniSkuKey(sku) === giniSkuKey(item.sku);
-  const productMatch = Boolean(String(productId || "")) && String(productId) === item.productId;
-  const giniMatch = Boolean(String(giniProductId || "")) && String(giniProductId) === item.giniProductId;
-  return skuMatch || productMatch || giniMatch;
+  const productId = typeof value === "string" ? "" : String(value?.productId || "");
+  const giniProductId = typeof value === "string" ? "" : String(value?.giniProductId || "");
+  const skuKey = giniSkuKey(sku);
+  return GINI_COMPLETED_PILOT_UPDATES.some((item) => {
+    const skuMatch = Boolean(skuKey) && skuKey === giniSkuKey(item.sku);
+    const productMatch = Boolean(productId) && productMatchId(productId, item.productId);
+    const giniMatch = Boolean(giniProductId) && giniProductId === String(item.giniProductId || "");
+    return skuMatch || productMatch || giniMatch;
+  });
+}
+
+function productMatchId(left, right) {
+  return String(left || "") === String(right || "");
 }
 
 export function giniBlockedPilotReplay(value = "") {

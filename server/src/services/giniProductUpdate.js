@@ -109,7 +109,7 @@ function refuseReplay(code) {
     fail("The blocked pilot SKU WK101AI---WK1100GR cannot be updated.", code, 409);
   }
   if (code === "completed_pilot_replay_refused") {
-    fail("The completed pilot SKU NJ---138 cannot be updated again.", code, 409);
+    fail("A completed pilot cannot be updated again.", code, 409);
   }
 }
 
@@ -925,6 +925,7 @@ export async function startGiniChangedSync({
   all = false,
 } = {}) {
   if (scope || skus || all === true) fail("Changed Sync updates one selected SKU.", "single_product_required", 400);
+  refuseReplay(giniPilotReplayRefusal(sku));
   if (confirm !== true) fail("Confirm the one-product update after Changed Preview.", "confirm_required", 400);
   if (!giniUpdateWritesEnabled()) {
     fail("GINI update writes are disabled.", "update_writes_disabled", 409);
@@ -937,7 +938,6 @@ export async function startGiniChangedSync({
   if (!Array.isArray(expectedChanges) || !expectedChanges.length) {
     fail("Confirm the exact changed fields before updating.", "confirm_required", 400);
   }
-  refuseReplay(giniPilotReplayRefusal(normalized));
   const lockState = assertPilotLockKnown();
   if (lockState === "locked" && normalized !== GINI_PILOT_UPDATE.sku) {
     fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);
@@ -998,7 +998,6 @@ export async function pauseGiniChangedSync() {
 }
 
 export async function resumeGiniChangedSync() {
-  if (!giniUpdateWritesEnabled()) fail("GINI update writes are disabled.", "update_writes_disabled", 409);
   const job = await GiniProductUpdateJob.findOne({
     partner: "gini",
     kind: { $ne: "image_replacement" },
@@ -1007,12 +1006,16 @@ export async function resumeGiniChangedSync() {
   }).sort({
     createdAt: -1,
   });
-  if (!job) fail("No paused GINI update to resume.", "not_paused", 404);
+  if (!job) {
+    if (!giniUpdateWritesEnabled()) fail("GINI update writes are disabled.", "update_writes_disabled", 409);
+    fail("No paused GINI update to resume.", "not_paused", 404);
+  }
   refuseReplay(giniPilotReplayRefusal({
     sku: job.sku,
     productId: job.productId,
     giniProductId: job.giniProductId,
   }));
+  if (!giniUpdateWritesEnabled()) fail("GINI update writes are disabled.", "update_writes_disabled", 409);
   const lockState = assertPilotLockKnown();
   if (lockState === "locked" && normalizeGiniItemCode(job.sku) !== GINI_PILOT_UPDATE.sku) {
     fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);

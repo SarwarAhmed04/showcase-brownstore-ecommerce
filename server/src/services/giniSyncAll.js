@@ -2632,7 +2632,7 @@ export async function startGiniSingleSkuChangedPreview({ sku = "", productId = "
     throw new GiniBulkError("The completed pilot SKU 1035-BLUE cannot be previewed again.", { status: 409, code: targetError });
   }
   if (targetError === "completed_pilot_replay_refused") {
-    throw new GiniBulkError("The completed pilot SKU NJ---138 cannot be previewed again.", { status: 409, code: targetError });
+    throw new GiniBulkError("A completed pilot cannot be previewed again.", { status: 409, code: targetError });
   }
   if (targetError) {
     throw new GiniBulkError(`This Changed Preview accepts only SKU ${SINGLE_SKU_CHANGED_PREVIEW.sku}.`, { status: 409, code: targetError });
