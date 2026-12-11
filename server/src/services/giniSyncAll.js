@@ -57,7 +57,7 @@ import {
 } from "./giniConnection.js";
 import { findExistingGiniProduct, readDirectGiniProduct } from "./giniSkuLookup.js";
 import { isGiniHistoricalHoldSku } from "../utils/giniHistoricalHold.js";
-import { classifyOfficialFieldChange, localConfirmedCatalogDecision } from "../utils/giniCatalogSync.js";
+import { classifyOfficialFieldChange, localConfirmedCatalogDecision, prepareCatalogSimpleUpdate } from "../utils/giniCatalogSync.js";
 import {
   canReuseLocalPreviewRow,
   localPreviewFingerprint,
@@ -1146,6 +1146,24 @@ async function postCreate(doc, evaluation, shared) {
 async function postCatalogUpdate(doc, evaluation, shared, { identityVerified = false } = {}) {
   void shared;
   void identityVerified;
+  const prepared = evaluation?.preparedUpdate || prepareCatalogSimpleUpdate({
+    plan: {
+      sku: evaluation?.sku,
+      productId: evaluation?.productId,
+      payloadPreview: evaluation?.payloadPreview,
+      blockers: evaluation?.blockers,
+      giniMode: evaluation?.giniMode,
+      duplicateProductIds: evaluation?.duplicateProductIds,
+    },
+    localSend: {
+      giniProductId: evaluation?.giniProductId,
+      sku: evaluation?.sku,
+      productId: evaluation?.productId,
+      payloadHash: evaluation?.payloadHash,
+    },
+    snapshot: { giniPrice: evaluation?.giniPrice, quantity: evaluation?.quantity },
+    found: null,
+  });
   const replay = giniPilotReplayRefusal({
     sku: evaluation?.sku,
     productId: evaluation?.productId || doc?._id,
@@ -1166,6 +1184,14 @@ async function postCatalogUpdate(doc, evaluation, shared, { identityVerified = f
     errorCode: code,
     giniProductId: evaluation?.giniProductId || "",
     attemptedSend: false,
+    preparedUpdate: {
+      ...prepared,
+      readOnly: true,
+      sendAuthorized: false,
+      attemptedSend: false,
+      method: "",
+      writes: [],
+    },
   });
 }
 

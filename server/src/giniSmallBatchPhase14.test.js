@@ -272,7 +272,7 @@ test("topology inspection issues only read commands", async () => {
       if (name === "getDefaultRWConcern") return { defaultWriteConcern: { w: "majority" } };
       if (name === "serverStatus") return { wiredTiger: { journal: { "maximum log file size": 1 } }, uri: FAKE_TARGET };
       if (name === "connectionStatus") {
-        return { authInfo: { authenticatedUserPrivileges: [{ resource: { db: "phase14", collection: "" }, actions: ["find", "listIndexes"] }] } };
+        return { authInfo: { authenticatedUserPrivileges: [{ resource: { db: "brownstore", collection: "" }, actions: ["find", "listIndexes"] }] } };
       }
       throw new Error(`unexpected ${name}`);
     },
@@ -420,7 +420,8 @@ test("majority write concern requires an explicit server default", () => {
 });
 
 test("privilege classification is an allowlist and stays closed for unknown actions", () => {
-  function auth(actions, resource = { db: "phase14", collection: "" }, roles = []) {
+  const standardRead = ["changeStream", "collStats", "dbHash", "dbStats", "find", "killCursors", "listCollections", "listIndexes", "planCacheRead"];
+  function auth(actions, resource = { db: "brownstore", collection: "" }, roles = []) {
     return classifyPhase14Privileges({
       authenticatedUserRoles: roles,
       authenticatedUserPrivileges: [{ resource, actions }],
@@ -430,9 +431,21 @@ test("privilege classification is an allowlist and stays closed for unknown acti
     return status(evaluatePhase14(observed({ privileges: { unauthorized: false, ...privileges } })), "permissions");
   }
   assert.equal(classified(auth(["find"])).status, "PASS");
+  assert.equal(classified(auth(standardRead)).status, "PASS");
+  assert.equal(classified(auth(standardRead, { db: "brownstore", collection: "system.js" })).status, "PASS");
+  assert.equal(classified(auth(standardRead, { db: "brownstore", collection: "products" })).status, "PASS");
+  assert.equal(classified(auth(["find"], { db: "admin", collection: "" })).status, "UNKNOWN");
+  assert.equal(classified(auth(["find"], { db: "phase14", collection: "" })).status, "UNKNOWN");
   assert.equal(classified(auth(["find", "insert"])).status, "FAIL");
   assert.equal(classified(auth(["find", "update"])).status, "FAIL");
   assert.equal(classified(auth(["find", "compactUnknown"])).status, "UNKNOWN");
+  assert.equal(classified(auth(["find", "update"], { db: "brownstore", collection: "" }, [{ role: "read", db: "brownstore" }])).status, "FAIL");
+  assert.equal(classified(auth(["find"], { db: "brownstore", collection: "" }, [{ role: "dbAdmin", db: "brownstore" }])).status, "FAIL");
+  assert.equal(classified(auth(["find"], { db: "brownstore", collection: "" }, [{ role: "userAdmin", db: "brownstore" }])).status, "FAIL");
+  assert.equal(classified(auth([])).status, "UNKNOWN");
+  assert.equal(classified(auth(["find"], { db: "brownstore" })).status, "UNKNOWN");
+  assert.equal(classified(auth(["connectionStatus"], { cluster: true })).status, "PASS");
+  assert.equal(classified(auth(["shutdown"], { cluster: true })).status, "FAIL");
   assert.equal(classified(auth(["find"], { db: "phase14", collection: "" }, [{ role: "readWrite", db: "phase14" }])).status, "FAIL");
   assert.equal(classified(auth(["find"], { anyResource: true }, [{ role: "root", db: "admin" }])).status, "FAIL");
   assert.equal(classified(classifyPhase14Privileges(null)).status, "UNKNOWN");
@@ -461,7 +474,7 @@ test("getDefaultRWConcern is structural and ignores the journal default flag", a
           if (name === "replSetGetStatus") return { members: [{ votes: 1 }, { votes: 1 }, { votes: 1 }] };
           if (name === "getDefaultRWConcern") return body;
           if (name === "serverStatus") return { wiredTiger: { journal: { open: true } } };
-          return { authInfo: { authenticatedUserPrivileges: [{ resource: { db: "phase14", collection: "" }, actions: ["find"] }] } };
+          return { authInfo: { authenticatedUserPrivileges: [{ resource: { db: "brownstore", collection: "" }, actions: ["find"] }] } };
         },
       },
       database: {

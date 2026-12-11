@@ -8,6 +8,8 @@ import {
   testGiniConnection,
 } from "../services/giniConnection.js";
 import { previewGiniSyncOne, searchGiniSyncProducts, sendGiniSyncOne } from "../services/giniSyncOne.js";
+import { previewStoredIncrementalSku } from "../services/giniIncrementalPreview.js";
+import { verifyIncrementalSkuRequest } from "../services/giniRemoteSkuVerification.js";
 import {
   getGiniChangedPreviewStatus,
   getLatestGiniSyncJob,
@@ -131,6 +133,47 @@ giniConnectionRouter.get("/platforms/gini/sync-one/products", async (req, res) =
     res.json(assertNoSecretLeak(await searchGiniSyncProducts(req.query.q, req.query.limit), ""));
   } catch (err) {
     fail(res, err, "Failed to search products");
+  }
+});
+
+giniConnectionRouter.post("/platforms/gini/incremental-preview/verify", async (req, res) => {
+  try {
+    if (req.user?.role !== "admin") return res.status(401).json({ message: "Unauthorized" });
+    const body = req.body || {};
+    const preview = await verifyIncrementalSkuRequest({
+      productId: typeof body.productId === "string" ? body.productId : "",
+      sku: typeof body.sku === "string" ? body.sku : "",
+      operatorId: String(req.user?._id || ""),
+      role: "admin",
+      skus: body.skus,
+      productIds: body.productIds,
+      found: body.found,
+      exists: body.exists,
+      remote: body.remote,
+      lookup: body.lookup,
+      giniProductId: body.giniProductId,
+      remoteReadAuthorized: body.remoteReadAuthorized,
+      authorizeMock: body.authorizeMock,
+      grant: body.grant,
+      useIssuedGrant: body.useIssuedGrant,
+      confirmLiveRead: body.confirmLiveRead,
+      allowMockPerform: body.allowMockPerform,
+      expiresAt: body.expiresAt,
+      issuedAt: body.issuedAt,
+      consumedAt: body.consumedAt,
+    });
+    res.json(assertNoSecretLeak(preview, ""));
+  } catch (err) {
+    fail(res, err, "Failed to verify the GINI SKU");
+  }
+});
+
+giniConnectionRouter.post("/platforms/gini/incremental-preview", async (req, res) => {
+  try {
+    const preview = assertNoSecretLeak(await previewStoredIncrementalSku({ productId: req.body?.productId }), "");
+    res.json(preview);
+  } catch (err) {
+    fail(res, err, "Failed to preview the GINI product");
   }
 });
 

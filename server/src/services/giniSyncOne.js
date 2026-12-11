@@ -51,7 +51,7 @@ async function loadProduct(productId) {
   return Product.findById(productId).lean();
 }
 
-async function ownersForSku(skuKey) {
+export async function listGiniSkuOwnerIds(skuKey) {
   if (!skuKey) return [];
   const owners = [];
   const cursor = Product.find({ itemCode: { $type: "string", $ne: "" } }).select("_id itemCode").lean().cursor();
@@ -89,7 +89,7 @@ export async function buildGiniSyncPlan(productId) {
   const rules = await Commission.find({ partner: "gini", isActive: { $ne: false } }).lean();
   const priced = partnerPricePreview(doc, rules);
   const sku = normalizeGiniItemCode(doc.itemCode);
-  const duplicateProductIds = sku ? await ownersForSku(giniSkuKey(sku)) : [];
+  const duplicateProductIds = sku ? await listGiniSkuOwnerIds(giniSkuKey(sku)) : [];
   const mapping = await readLiveMapping(doc);
   let existing = null;
   if (sku && !mapping.blockers.includes("connection_required") && !mapping.blockers.includes("categories_unavailable")) {
