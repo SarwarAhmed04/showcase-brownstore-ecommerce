@@ -23,6 +23,14 @@ import { maybeArmOwnershipWindow } from "./utils/giniOwnershipAuthorizationWindo
 import { OWNERSHIP_SAVE_INDEXES_READY, OWNERSHIP_SAVE_RELEASED } from "./utils/giniVariantOwnershipAudit.js";
 import { securityHeaders } from "./middleware/securityHeaders.js";
 import { productionSecretError } from "./utils/productionSecrets.js";
+import {
+  consumeSafeStartupControl,
+  databaseConnectionOptions,
+  prepareSafeDatabaseConnection,
+  readSafeStartupControl,
+  runStartup,
+  safeStartupControlPath,
+} from "./utils/safeStartup.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -90,12 +98,13 @@ function armClosedOwnershipWindow() {
   }
 }
 
-async function connectDatabase() {
+async function connectDatabase(mode) {
   const { setMongoMode } = await import("./utils/dbMode.js");
   const configured = process.env.MONGO_URL || process.env.MONGODB_URI || "";
   const uri = configured || "mongodb://127.0.0.1:27017/brownstore";
+  const options = databaseConnectionOptions(mode, { serverSelectionTimeoutMS: isProd ? 8000 : 2500 });
   try {
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: isProd ? 8000 : 2500 });
+    await mongoose.connect(uri, options);
     setMongoMode("persistent");
     console.log("MongoDB connected");
     return;
@@ -109,7 +118,8 @@ async function connectDatabase() {
 
   const { MongoMemoryServer } = await import("mongodb-memory-server");
   const memory = await MongoMemoryServer.create();
-  await mongoose.connect(memory.getUri("brownstore"));
+  if (mode === "safe") await mongoose.connect(memory.getUri("brownstore"), databaseConnectionOptions(mode, {}));
+  else await mongoose.connect(memory.getUri("brownstore"));
   setMongoMode("memory");
   console.warn(
     "MongoDB Memory Server connected — credentials, sync jobs, and barcodes are temporary until local MongoDB is available"
@@ -137,33 +147,48 @@ async function importFileCache() {
   return true;
 }
 
+const safeStartupFile = safeStartupControlPath();
+
 async function start() {
-  armClosedOwnershipWindow();
-  const secretError = productionSecretError();
-  if (secretError) throw new Error(secretError);
-
-  await connectDatabase();
-  await seedAdmin();
-  await seedPartners();
-  const { resumeElryanProductionSendAll } = await import("./services/elryanSyncAll.js");
-  resumeElryanProductionSendAll().catch((err) => {
-    console.error("Failed to resume Elryan Production send-all", err?.message || err);
+  await runStartup({
+    readControl: () => readSafeStartupControl(safeStartupFile),
+    consumeControl: async () => {
+      const removed = await consumeSafeStartupControl(safeStartupFile);
+      if (!removed.consumed) {
+        console.warn("Safe startup control could not be removed. The next boot stays in safe startup until that file is removed.");
+      }
+    },
+    armOwnershipWindow: armClosedOwnershipWindow,
+    productionSecretError: () => productionSecretError(),
+    prepareDatabase: () => prepareSafeDatabaseConnection(mongoose),
+    report: (message) => console.warn(message),
+    connectDatabase,
+    seedAdmin,
+    seedPartners,
+    resumeProductionSendAll: async () => {
+      const { resumeElryanProductionSendAll } = await import("./services/elryanSyncAll.js");
+      resumeElryanProductionSendAll().catch((err) => {
+        console.error("Failed to resume Elryan Production send-all", err?.message || err);
+      });
+    },
+    listen: () => {
+      const server = app.listen(port, "0.0.0.0", () => {
+        console.log(`BrownStore listening on port ${port}`);
+      });
+      return server;
+    },
+    importEmptyCatalogIfNeeded: async () => {
+      const count = await Product.countDocuments();
+      if (count === 0) {
+        const imported = await importFileCache();
+        if (imported) console.log("Imported local cache; refreshing the live catalog");
+        else console.log("No products yet — syncing catalog");
+      } else {
+        console.log(`Loaded ${count} products from MongoDB`);
+      }
+    },
+    startCatalogSync: () => startIbsherAutoSync({ sync: syncFromIbsher }),
   });
-
-  app.listen(port, "0.0.0.0", () => {
-    console.log(`BrownStore listening on port ${port}`);
-  });
-
-  const count = await Product.countDocuments();
-  if (count === 0) {
-    const imported = await importFileCache();
-    if (imported) console.log("Imported local cache; refreshing the live catalog");
-    else console.log("No products yet — syncing catalog");
-  } else {
-    console.log(`Loaded ${count} products from MongoDB`);
-  }
-
-  startIbsherAutoSync({ sync: syncFromIbsher });
 }
 
 process.on("unhandledRejection", (err) => {

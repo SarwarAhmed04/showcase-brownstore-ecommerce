@@ -9,5 +9,6 @@ Thumbs.db
 coverage/
 server/data/
 server/ibsher-catalog-sync.paused
+server/safe-startup.once
 _design-ref/
 
