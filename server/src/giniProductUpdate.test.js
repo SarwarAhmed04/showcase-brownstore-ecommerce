@@ -31,10 +31,13 @@ import {
 import {
   assessGiniImageChange,
   classifyGiniImageReplacement,
+  approvedPinRemoteContract,
   describeApprovedUpdatePin,
   explainGiniPriceQuantityChange,
   giniApprovedPinChanges,
   giniPartialUpdateBody,
+  pinnedProductMismatch,
+  readGiniProductSnapshot,
   GINI_APPROVED_UPDATE_PIN,
   GINI_CHANGED_SYNC_FIELDS,
   GINI_COMPLETED_TSF01_UPDATE,
@@ -73,6 +76,7 @@ let searchId;
 let searchPrice;
 let searchQuantity;
 let searchVisible;
+let scriptedProductGets = [];
 
 function mockResponse(status, body, extraHeaders = {}) {
   const headers = { "content-type": "application/json", ...extraHeaders };
@@ -91,6 +95,15 @@ function skuFromProductUrl(target) {
   const index = path.indexOf(marker);
   if (index < 0) return "";
   return decodeURIComponent(path.slice(index + marker.length).replace(/\/stock$/, ""));
+}
+
+function remoteEntry(segment) {
+  const key = giniSkuKey(segment);
+  if (remote.has(key)) return { key, found: remote.get(key) };
+  for (const [rowKey, row] of remote.entries()) {
+    if (String(row?.id) === segment) return { key: rowKey, found: row };
+  }
+  return { key, found: undefined };
 }
 
 function headerValue(headers, name) {
@@ -132,9 +145,12 @@ function installFetch() {
       return mockResponse(200, { data: [], meta: { last_page: 1 } });
     }
     if (!target.includes("/products/")) throw new Error(`unexpected ${method} ${target}`);
-    const sku = skuFromProductUrl(target);
-    const key = giniSkuKey(sku);
-    const found = remote.get(key);
+    if (method === "GET" && scriptedProductGets.length) {
+      const scripted = scriptedProductGets.shift();
+      return mockResponse(scripted.status ?? 200, scripted.body);
+    }
+    const segment = skuFromProductUrl(target);
+    const { key, found } = remoteEntry(segment);
     if (method === "GET") {
       if (!found) return mockResponse(404, { message: "Product not found." });
       return mockResponse(200, {
@@ -215,6 +231,7 @@ async function makeProduct(itemCode, overrides = {}) {
     collectionName: { _id: "col-acne", name: { en: "Acne" } },
     isActive: overrides.isActive !== false,
     variants: overrides.variants || simpleVariant(overrides.stock ?? 10),
+    ...(overrides._id ? { _id: overrides._id } : {}),
   });
 }
 
@@ -313,6 +330,30 @@ describe("GINI update contract helpers", () => {
     assert.equal(pin.productId, "6ad097eb9361aa64a9bfe3de");
     assert.equal(pin.price, 27000);
     assert.equal(pin.quantity, null);
+    assert.equal(GINI_APPROVED_UPDATE_PIN.giniProductId, "595503");
+    assert.equal(GINI_APPROVED_UPDATE_PIN.confirmedPrice, 29000);
+    assert.equal(GINI_APPROVED_UPDATE_PIN.expectedQuantity, 1);
+    assert.equal(GINI_APPROVED_UPDATE_PIN.expectedVisibility, 0);
+    const contract = approvedPinRemoteContract(GINI_APPROVED_UPDATE_PIN);
+    assert.equal(contract.ok, true);
+    assert.equal(contract.path, "/api/v2.0/third-party/products/595503");
+    assert.equal(contract.rawBody, "{\"price\":27000}");
+    const exact = readGiniProductSnapshot({
+      status: 200,
+      json: { data: { id: 595503, sku: "(TMODELT364GF01)", price: 29000, quantity: 1, is_visible: 0, stock: 9 } },
+    });
+    assert.equal(exact.ok, true);
+    assert.equal(pinnedProductMismatch(exact, {
+      giniProductId: "595503",
+      sku: "(TMODELT364GF01)",
+      price: 29000,
+      quantity: 1,
+      isVisible: 0,
+    }), "");
+    assert.equal(readGiniProductSnapshot({ status: 200, json: { data: [{ id: "595503", sku: "(TMODELT364GF01)", price: 29000, quantity: 1, is_visible: 0 }] } }).ok, false);
+    assert.equal(readGiniProductSnapshot({ status: 200, json: { data: { id: "595503", sku: "(TMODELT364GF01)", price: "29000", quantity: 1, is_visible: 0 } } }).ok, false);
+    assert.equal(readGiniProductSnapshot({ status: 200, json: { data: { id: "595503", sku: "(TMODELT364GF01)", price: 29000, stock: 1, is_visible: 0 } } }).ok, false);
+    assert.equal(readGiniProductSnapshot({ status: 200, json: { data: { id: "595503", sku: "(TMODELT364GF01)", price: 29000, quantity: 1, isVisible: 0 } } }).ok, false);
     const change = giniApprovedPinChanges(GINI_APPROVED_UPDATE_PIN, { price: 29000, quantity: 1 });
     assert.equal(change.ok, true);
     assert.equal(change.rawBody, "{\"price\":27000}");
@@ -573,6 +614,7 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     searchPrice = 1000;
     searchQuantity = 2;
     searchVisible = 0;
+    scriptedProductGets = [];
     installFetch();
     await Promise.all([
       Product.deleteMany({}),
@@ -1105,6 +1147,127 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(drifted.code, "visibility_changed");
     assert.equal(puts().length, 1);
     assert.equal(calls.filter((item) => item.method === "PUT").length, 1);
+  });
+
+  const PILOT_SKU = "(TMODELT364GF01)";
+  const PILOT_PRODUCT = "6ad097eb9361aa64a9bfe3de";
+
+  function pilotRow(overrides = {}) {
+    return {
+      id: "595503",
+      sku: PILOT_SKU,
+      price: 29000,
+      quantity: 1,
+      is_visible: 0,
+      ...overrides,
+    };
+  }
+
+  async function stagePinnedPilot(overrides) {
+    enableUpdateWrites();
+    setGiniPilotLockForTests(true);
+    await makeProduct(PILOT_SKU, { _id: PILOT_PRODUCT, stock: 1, price: 27000 });
+    remote.set(giniSkuKey(PILOT_SKU), pilotRow(overrides));
+    calls = [];
+  }
+
+  function startPinnedPilot(expectedChanges = [{ field: "price", old: 29000, new: 27000 }]) {
+    return startGiniChangedSync({ confirm: true, sku: PILOT_SKU, expectedChanges });
+  }
+
+  function assertNoPut() {
+    assert.equal(puts().length, 0);
+    assert.equal(calls.some((item) => item.method === "PUT" || item.method === "POST" || item.method === "PATCH" || item.method === "DELETE"), false);
+  }
+
+  it("refuses a pinned pre-PUT SKU, price, quantity, or visibility mismatch without sending", async () => {
+    const cases = [
+      [{ sku: "OTHER-SKU" }, "pilot_live_sku_mismatch"],
+      [{ price: 28000 }, "pilot_live_price_mismatch"],
+      [{ quantity: 2 }, "pilot_live_quantity_mismatch"],
+      [{ is_visible: 1 }, "pilot_live_visibility_mismatch"],
+    ];
+    for (const [overrides, code] of cases) {
+      await Product.deleteMany({});
+      await GiniSyncSendState.deleteMany({});
+      await GiniProductUpdateJob.deleteMany({});
+      await GiniProductUpdateLock.deleteMany({});
+      await GiniProductUpdateAudit.deleteMany({});
+      await stagePinnedPilot(overrides);
+      await assert.rejects(() => startPinnedPilot(), (err) => err.code === code);
+      assertNoPut();
+    }
+  });
+
+  it("refuses a different or missing remote id for the pinned GET without sending", async () => {
+    await stagePinnedPilot();
+    scriptedProductGets = [{ status: 200, body: { data: pilotRow({ id: "111111" }) } }];
+    await assert.rejects(() => startPinnedPilot(), (err) => err.code === "pilot_live_id_mismatch");
+    assertNoPut();
+
+    await Product.deleteMany({});
+    await GiniSyncSendState.deleteMany({});
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    await stagePinnedPilot();
+    scriptedProductGets = [{ status: 404, body: { message: "Product not found." } }];
+    await assert.rejects(() => startPinnedPilot(), (err) => err.code === "confirmed_send_missing");
+    assertNoPut();
+  });
+
+  it("refuses a malformed pinned product, including stock used in place of quantity", async () => {
+    const bodies = [
+      { data: { id: "595503", sku: PILOT_SKU, price: "29000", quantity: 1, is_visible: 0 } },
+      { data: { id: "595503", sku: PILOT_SKU, price: 29000, stock: 1, is_visible: 0 } },
+      { data: { id: "595503", sku: PILOT_SKU, price: 29000, quantity: 1, isVisible: 0 } },
+      { data: [{ id: "595503", sku: PILOT_SKU, price: 29000, quantity: 1, is_visible: 0 }] },
+    ];
+    for (const body of bodies) {
+      await Product.deleteMany({});
+      await GiniSyncSendState.deleteMany({});
+      await GiniProductUpdateJob.deleteMany({});
+      await GiniProductUpdateLock.deleteMany({});
+      scriptedProductGets = [{ status: 200, body }];
+      await stagePinnedPilot();
+      scriptedProductGets = [{ status: 200, body }];
+      await assert.rejects(() => startPinnedPilot(), (err) => err.code === "pilot_live_unverified");
+      assertNoPut();
+    }
+  });
+
+  it("sends one price-only PUT to remote id 595503 and confirms the follow-up read", async () => {
+    await stagePinnedPilot();
+    const updated = await startPinnedPilot();
+    assert.equal(updated.ok, true);
+    assert.equal(updated.sentToGini, 1);
+    assert.equal(updated.giniProductId, "595503");
+    assert.equal(puts().length, 1);
+    assert.equal(puts()[0].body, "{\"price\":27000}");
+    assert.equal(puts()[0].url.endsWith("/api/v2.0/third-party/products/595503"), true);
+    assert.equal(puts()[0].url.includes(PILOT_SKU), false);
+    assert.equal(calls.filter((item) => item.method === "PUT").length, 1);
+    const live = remote.get(giniSkuKey(PILOT_SKU));
+    assert.equal(live.price, 27000);
+    assert.equal(live.quantity, 1);
+    assert.equal(live.is_visible, 0);
+    assert.equal(live.id, "595503");
+    const gets = calls.filter((item) => item.method === "GET" && item.url.includes("/products/595503"));
+    assert.equal(gets.length, 2);
+  });
+
+  it("does not retry when the confirming read mismatches the pinned product", async () => {
+    await stagePinnedPilot();
+    putMode = "visibility";
+    const drifted = await startPinnedPilot();
+    assert.equal(drifted.ok, false);
+    assert.equal(drifted.sentToGini, 1);
+    assert.equal(drifted.code, "pilot_live_visibility_mismatch");
+    assert.equal(drifted.message.includes("The PUT may already have occurred"), true);
+    assert.equal(drifted.message.includes("No retry"), true);
+    assert.equal(puts().length, 1);
+    assert.equal(puts()[0].body, "{\"price\":27000}");
+    assert.equal(calls.filter((item) => item.method === "PUT").length, 1);
+    assert.equal(remote.get(giniSkuKey(PILOT_SKU)).is_visible, 1);
   });
 
   it("keeps a completed pilot refused when it is written into the new pin", async () => {

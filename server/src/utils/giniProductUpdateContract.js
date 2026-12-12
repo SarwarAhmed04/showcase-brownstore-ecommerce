@@ -105,13 +105,19 @@ export const GINI_PILOT_UPDATE_BODY = GINI_PILOT_UPDATE.body;
  * The only SKU the locked update sender may change.
  * This prepares one price change. It does not turn write gates on and does not send.
  * A completed pilot cannot be approved by filling this in: replay protection still refuses it.
- * Price and quantity are the only sendable values.
+ * quantity stays null so the PUT body omits quantity.
+ * giniProductId, confirmedPrice, expectedQuantity, and expectedVisibility are read from the signed GET.
+ * They are not sent, and another remote id cannot replace giniProductId.
  */
 export const GINI_APPROVED_UPDATE_PIN = Object.freeze({
   sku: "(TMODELT364GF01)",
   productId: "6ad097eb9361aa64a9bfe3de",
+  giniProductId: "595503",
+  confirmedPrice: 29000,
   price: 27000,
   quantity: null,
+  expectedQuantity: 1,
+  expectedVisibility: 0,
 });
 
 let approvedUpdatePinOverride;
@@ -182,6 +188,89 @@ export function giniApprovedPinChanges(pin, live) {
   const rawBody = giniPartialUpdateBody(changes);
   if (rawBody.includes("is_visible")) return { ok: false, code: "visibility_write_blocked", changes: [], rawBody: "" };
   return { ok: true, code: "", changes, rawBody };
+}
+
+/**
+ * Strict identity for the approved price pin only.
+ * A test pin without this frozen object keeps the older sender.
+ * The path is the numeric remote id. The body is the price field alone.
+ */
+export function approvedPinRemoteContract(pin = giniApprovedUpdatePin()) {
+  if (pin !== GINI_APPROVED_UPDATE_PIN) return null;
+  const described = describeApprovedUpdatePin(pin);
+  const id = pin.giniProductId;
+  const path = typeof id === "string" && /^[0-9]+$/.test(id) ? `${GINI_PRODUCTS_PATH}/${id}` : "";
+  const rawBody = "{\"price\":27000}";
+  const ok = described.approved
+    && described.sku === pin.sku
+    && described.productId === pin.productId
+    && described.price === 27000
+    && described.quantity == null
+    && id === "595503"
+    && path === `${GINI_PRODUCTS_PATH}/595503`
+    && pin.confirmedPrice === 29000
+    && pin.expectedQuantity === 1
+    && pin.expectedVisibility === 0
+    && rawBody === "{\"price\":27000}";
+  if (!ok) return { ok: false };
+  return {
+    ok: true,
+    sku: pin.sku,
+    productId: pin.productId,
+    giniProductId: id,
+    confirmedPrice: pin.confirmedPrice,
+    plannedPrice: 27000,
+    expectedQuantity: pin.expectedQuantity,
+    expectedVisibility: pin.expectedVisibility,
+    rawBody,
+    path,
+  };
+}
+
+/**
+ * One product object from a GINI GET or PUT response.
+ * The Merchant API and the third-party collection return HTTP 200 with data as an object.
+ * Live readers use data.id, data.sku, data.price, data.quantity, and data.is_visible.
+ * stock is not quantity. isVisible is not is_visible. A missing field is not turned into 0.
+ */
+export function readGiniProductSnapshot(response) {
+  if (!response || response.edgeBlocked) return { ok: false, code: "gini_edge_blocked" };
+  if (response.status === 404) return { ok: false, code: "confirmed_send_missing" };
+  if (response.status === 401 || response.status === 403) return { ok: false, code: "auth_failed" };
+  if (response.status === 429) return { ok: false, code: "rate_limited" };
+  if (response.status !== 200) return { ok: false, code: "pilot_live_unverified" };
+  const data = response.json?.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return { ok: false, code: "pilot_live_unverified" };
+  for (const field of ["id", "sku", "price", "quantity", "is_visible"]) {
+    if (!Object.hasOwn(data, field)) return { ok: false, code: "pilot_live_unverified" };
+  }
+  let giniProductId = "";
+  if (typeof data.id === "number" && Number.isInteger(data.id) && data.id >= 0) giniProductId = String(data.id);
+  else if (typeof data.id === "string" && /^[0-9]+$/.test(data.id)) giniProductId = data.id;
+  else return { ok: false, code: "pilot_live_unverified" };
+  if (typeof data.sku !== "string" || data.sku.length === 0) return { ok: false, code: "pilot_live_unverified" };
+  if (typeof data.price !== "number" || !Number.isInteger(data.price)) return { ok: false, code: "pilot_live_unverified" };
+  if (typeof data.quantity !== "number" || !Number.isInteger(data.quantity) || data.quantity < 0) {
+    return { ok: false, code: "pilot_live_unverified" };
+  }
+  if (data.is_visible !== 0 && data.is_visible !== 1) return { ok: false, code: "pilot_live_unverified" };
+  return {
+    ok: true,
+    giniProductId,
+    sku: data.sku,
+    price: data.price,
+    quantity: data.quantity,
+    isVisible: data.is_visible,
+  };
+}
+
+export function pinnedProductMismatch(snapshot, expected) {
+  if (snapshot?.giniProductId !== expected.giniProductId) return "pilot_live_id_mismatch";
+  if (snapshot?.sku !== expected.sku) return "pilot_live_sku_mismatch";
+  if (snapshot?.price !== expected.price) return "pilot_live_price_mismatch";
+  if (snapshot?.quantity !== expected.quantity) return "pilot_live_quantity_mismatch";
+  if (snapshot?.isVisible !== expected.isVisible) return "pilot_live_visibility_mismatch";
+  return "";
 }
 export const GINI_IMAGE_LIMIT = 10;
 export const GINI_IMAGE_REPLACEMENT_METHOD = "POST";
