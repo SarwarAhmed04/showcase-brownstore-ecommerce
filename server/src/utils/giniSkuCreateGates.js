@@ -20,3 +20,26 @@ export function giniSyncOneWritesEnabled(env = process.env) {
 export function existingGiniWriteGatesEnabled(env = process.env) {
   return EXISTING_EIGHT_GATES.some((name) => env[name] === "true");
 }
+
+/** Every write flag that must stay off while the frozen CREATE pilot is the only allowed send. */
+const CREATE_PILOT_FORBIDDEN_GATES = Object.freeze([
+  ...EXISTING_EIGHT_GATES,
+  "GINI_SYNC_ONE_WRITES_ENABLED",
+  "GINI_ALLOW_LIVE_SYNC_ONE_WRITES",
+  "GINI_UNIFIED_SYNC_WRITES_ENABLED",
+  "GINI_ALLOW_LIVE_UNIFIED_SYNC",
+  "GINI_VARIANT_SYNC_WRITES_ENABLED",
+  "GINI_ALLOW_LIVE_VARIANT_SYNC",
+  "GINI_VARIANT_STOCK_PATCH_ENABLED",
+  "GINI_ALLOW_LIVE_VARIANT_STOCK_PATCH",
+  "GINI_VARIANT_TEST_WRITES_ENABLED",
+  "GINI_ALLOW_LIVE_VARIANT_TEST",
+  "GINI_VARIANT_OWNERSHIP_SAVE_ENABLED",
+  "GINI_ALLOW_OWNERSHIP_SAVE",
+  "ELRYAN_PRODUCT_WRITES_ENABLED",
+  "ELRYAN_ALLOW_LIVE_PRODUCT_WRITES",
+]);
+
+export function createPilotForeignWritesEnabled(env = process.env) {
+  return CREATE_PILOT_FORBIDDEN_GATES.some((name) => env[name] === "true");
+}

@@ -100,6 +100,12 @@ const BLOCKER_TEXT = {
   sku_create_preview_indexes_unavailable:
     "The SKU create preview indexes are missing. No preview was stored and no create was sent.",
   existing_write_gates_must_stay_off: "The existing GINI write gates must stay off for this one-product create.",
+  create_pilot_refused: "This create is frozen to the approved product. No create was sent.",
+  create_pilot_mismatch: "The product does not match the approved create pilot. No create was sent.",
+  create_confirmation_mismatch:
+    "The GINI read after create did not match the approved product. No second create was sent.",
+  create_image_unverified:
+    "The GINI read did not include a verifiable image count. No second create was sent.",
   sku_create_uncertain: "The create response was lost or could not be confirmed. No second create was sent.",
   sku_create_in_progress: "A create for this SKU is already in progress.",
   confirmed_send_exists: "This product already has a confirmed GINI send.",
