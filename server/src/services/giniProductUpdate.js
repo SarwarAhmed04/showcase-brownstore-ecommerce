@@ -14,19 +14,25 @@ import { holdCatalogStock } from "../utils/catalogBlocks.js";
 import { toResolvedProduct } from "../utils/productView.js";
 import { buildGiniPlanFromParts, isUnresolvedHistoricalGiniSku, mappingFromTree } from "../utils/giniSyncEvaluate.js";
 import { giniSkuKey, normalizeGiniItemCode } from "../utils/giniSyncOnePlan.js";
+import { findExistingGiniProduct } from "./giniSkuLookup.js";
 import { loadProtectedVariantSkuKeys } from "../utils/giniVariantGuard.js";
 import { confirmedFieldsForSend } from "../utils/giniConfirmedFields.js";
 import {
+  describeApprovedUpdatePin,
   explainGiniPriceQuantityChange,
+  giniApprovedPinChanges,
+  giniApprovedUpdatePin,
   giniChangedPreviewSignature,
   giniPartialUpdateBody,
   giniPilotReplayRefusal,
   giniLiveCategoryFields,
   giniPilotUpdateViolation,
   giniProductUpdatePath,
+  giniVisibilityToken,
   GINI_PILOT_UPDATE,
   GINI_PRODUCT_UPDATE_CONTENT_TYPE,
   GINI_PRODUCT_UPDATE_METHOD,
+  resetGiniApprovedUpdatePinForTests,
   sameUpdateChanges,
 } from "../utils/giniProductUpdateContract.js";
 import {
@@ -88,6 +94,15 @@ function assertPilotLockKnown() {
 export function resetGiniUpdateForTests() {
   beforeSend = null;
   pilotLock = true;
+  resetGiniApprovedUpdatePinForTests();
+}
+
+function approvedPinOrRefuse(sku) {
+  const pin = describeApprovedUpdatePin(giniApprovedUpdatePin());
+  if (!pin.approved || normalizeGiniItemCode(sku) !== pin.sku) {
+    fail("This pilot can update only the approved SKU.", "pilot_sku_not_allowed", 409);
+  }
+  return pin;
 }
 
 function safeText(value) {
@@ -488,6 +503,262 @@ async function settleOpenAudit(audit, live) {
   return settlePilotAudit(audit, live);
 }
 
+function remoteFailureCode(remote) {
+  if (remote?.failure === "duplicate") return "duplicate_remote_sku";
+  if (remote?.failure === "auth") return "auth_failed";
+  if (remote?.failure === "rate_limited") return "rate_limited";
+  if (remote?.failure === "edge") return "gini_edge_blocked";
+  if (remote?.exists === false && remote?.error !== true) return "confirmed_send_missing";
+  return "confirmed_send_unverified";
+}
+
+async function readExactRemoteSku(sku) {
+  let remote;
+  try {
+    remote = await findExistingGiniProduct(sku);
+  } catch (err) {
+    if (err instanceof GiniConnectionError) throw err;
+    fail("The live GINI product could not be confirmed. Nothing was updated.", "confirmed_send_unverified", 409);
+  }
+  if (remote?.exists === true && remote.giniProductId && giniSkuKey(remote.sku) === giniSkuKey(sku)) return remote;
+  const code = remoteFailureCode(remote);
+  const status = code === "auth_failed" ? 401 : code === "rate_limited" ? 429 : 409;
+  fail("The live GINI product is not one exact SKU match. Nothing was updated.", code, status);
+}
+
+/**
+ * One approved Excel SKU. The remote id is stored only after a single owner and a single exact match.
+ * The PUT body is the existing price/quantity builder. Visibility is read and must stay unchanged.
+ */
+async function executeApprovedExcelUpdate(job, pin) {
+  refuseReplay(giniPilotReplayRefusal({
+    sku: pin.sku,
+    productId: pin.productId,
+    giniProductId: job.giniProductId,
+  }));
+  const connection = await getGiniConnectionPublic();
+  if (connection.secretUnreadable) fail(GINI_SECRET_UNREADABLE_MESSAGE, "secret_unreadable", 409);
+  if (connection.status !== "connected") fail("Connect GINI API first.", "connection_required", 409);
+  const activeCreate = await GiniSyncJob.findOne({ partner: "gini", status: { $in: ACTIVE_CREATE } }).select("_id").lean();
+  if (activeCreate) fail("A GINI create sync is active. Stop it before updating a product.", "sync_active", 409);
+
+  const skuKey = giniSkuKey(pin.sku);
+  const doc = mongoose.isValidObjectId(pin.productId) ? await Product.findById(pin.productId).lean() : null;
+  if (!doc || giniSkuKey(doc.itemCode) !== skuKey) {
+    fail("The approved product does not own this SKU. Nothing was updated.", "not_update_eligible", 409);
+  }
+  const owners = await ownersForSku(skuKey);
+  if (owners.length !== 1 || owners[0] !== String(doc._id)) {
+    fail("This SKU does not have exactly one Brown Store owner. Nothing was updated.", "duplicate_brownstore_sku", 409);
+  }
+
+  const remote = await readExactRemoteSku(pin.sku);
+  if (giniSkuKey(remote.sku) !== skuKey) {
+    fail("The live GINI SKU does not match the approved SKU. Nothing was updated.", "confirmed_send_sku_mismatch", 409);
+  }
+  const visibility = giniVisibilityToken(remote.isVisible);
+  if (!visibility) {
+    fail("GINI did not return visibility. Nothing was updated.", "visibility_unreadable", 409);
+  }
+  const proposed = giniApprovedPinChanges(pin, remote);
+  if (!proposed.ok) fail("The pinned price and quantity do not describe a sendable change. Nothing was updated.", proposed.code, 409);
+  if (!sameUpdateChanges(job.expectedChanges, proposed.changes)) {
+    fail("The confirmed field changes do not match the live product and the approved pin.", "preview_mismatch", 409);
+  }
+  const rawBody = proposed.rawBody;
+  if (rawBody.includes("is_visible")) {
+    fail("Visibility is not part of this update.", "visibility_write_blocked", 409);
+  }
+
+  const remoteId = String(remote.giniProductId);
+  const saved = await GiniSyncSendState.findOne({
+    partner: "gini",
+    $or: [{ skuKey }, { productId: String(doc._id) }],
+  });
+  if (saved && (String(saved.giniProductId) !== remoteId || String(saved.productId) !== String(doc._id) || giniSkuKey(saved.sku) !== skuKey)) {
+    fail("The saved GINI id conflicts with the live product. Nothing was updated.", "confirmed_send_id_mismatch", 409);
+  }
+  let state = saved;
+  if (!state) {
+    try {
+      state = await GiniSyncSendState.create({
+        partner: "gini",
+        productId: String(doc._id),
+        sku: pin.sku,
+        skuKey,
+        giniProductId: remoteId,
+        originalGiniProductId: remoteId,
+        payloadHash: "",
+        jobId: String(job._id),
+        confirmedAt: new Date(),
+      });
+    } catch (err) {
+      if (err?.code === 11000) fail("The saved GINI id conflicts with the live product. Nothing was updated.", "confirmed_send_id_mismatch", 409);
+      throw err;
+    }
+  }
+
+  const imageHold = await GiniProductUpdateAudit.findOne({
+    partner: "gini",
+    skuKey,
+    kind: "image_replacement",
+    requestSent: true,
+    status: { $in: ["pending_verification", "uncertain", "rate_limited"] },
+  }).lean();
+  if (imageHold) {
+    fail("An image replacement for this SKU is still unverified. Reconcile it before another GINI write.", "image_pending_verification", 409);
+  }
+
+  await GiniProductUpdateJob.updateOne(
+    { _id: job._id },
+    { $set: { productId: String(doc._id), giniProductId: remoteId } }
+  );
+  const claimed = await GiniProductUpdateJob.updateOne(
+    { _id: job._id, status: "running", requestSent: false },
+    { $set: { requestSent: true, sentToGini: 1 } }
+  );
+  if (!claimed.matchedCount) {
+    const fresh = await GiniProductUpdateJob.findById(job._id);
+    return resultOf(fresh, {
+      ok: false,
+      sku: pin.sku,
+      code: fresh?.status === "stopped" ? "stopped" : "paused",
+      message: "The GINI update was stopped or paused before it was sent.",
+    });
+  }
+
+  const parsed = JSON.parse(rawBody);
+  const audit = await GiniProductUpdateAudit.create({
+    partner: "gini",
+    jobId: String(job._id),
+    productId: String(doc._id),
+    sku: pin.sku,
+    skuKey,
+    giniProductId: remoteId,
+    createJobId: state.jobId || "",
+    method: "PUT",
+    path: giniProductUpdatePath(pin.sku),
+    contentType: GINI_PRODUCT_UPDATE_CONTENT_TYPE,
+    body: parsed,
+    changes: proposed.changes,
+    previousPayloadHash: state.payloadHash || "",
+    nextPayloadHash: "",
+    confirmsPayloadHash: false,
+    status: "pending",
+    requestSent: true,
+  });
+
+  let response = null;
+  try {
+    response = await performGiniJsonRequest({
+      method: "PUT",
+      path: giniProductUpdatePath(pin.sku),
+      rawBody,
+    });
+  } catch (err) {
+    const finished = await markJob(job._id, {
+      status: "uncertain",
+      finishedAt: new Date(),
+      httpStatus: 0,
+      errorCode: err?.code || "update_timeout",
+      errorMessage: safeText(err?.message),
+      sentToGini: 1,
+    });
+    await GiniProductUpdateAudit.updateOne(
+      { _id: audit._id },
+      { $set: { status: "uncertain", errorCode: err?.code || "update_timeout" } }
+    );
+    return resultOf(finished, {
+      ok: false,
+      sentToGini: 1,
+      sku: pin.sku,
+      changes: proposed.changes,
+      giniProductId: remoteId,
+      code: err?.code || "update_timeout",
+      reconciled: true,
+      message: "The update response was lost. No second PUT was sent.",
+    });
+  }
+
+  const readBack = await readExactRemoteSku(pin.sku).catch((err) => {
+    if (err instanceof GiniUpdateError) return { failureCode: err.code };
+    return { failureCode: "confirmed_send_unverified" };
+  });
+  const priceOk = proposed.changes.every((change) => Number(readBack?.[change.field]) === Number(change.new));
+  const untouchedOk = (pin.price == null || proposed.changes.some((change) => change.field === "price") || Number(readBack?.price) === Number(remote.price))
+    && (pin.quantity == null || proposed.changes.some((change) => change.field === "quantity") || Number(readBack?.quantity) === Number(remote.quantity));
+  const sameVisibility = giniVisibilityToken(readBack?.isVisible) === visibility;
+  const sameIdentity = String(readBack?.giniProductId || "") === remoteId && giniSkuKey(readBack?.sku) === skuKey;
+  const responseOk = responseVerified(response, {
+    skuKey,
+    giniProductId: remoteId,
+    changes: proposed.changes,
+  });
+  if (!responseOk || !sameIdentity || !priceOk || !untouchedOk || !sameVisibility || readBack?.failureCode) {
+    const code = readBack?.failureCode || (!sameVisibility ? "visibility_changed" : "post_put_unverified");
+    await GiniProductUpdateAudit.updateOne(
+      { _id: audit._id },
+      { $set: { status: "uncertain", httpStatus: response.status, errorCode: code } }
+    );
+    const unfinished = await markJob(job._id, {
+      status: "uncertain",
+      finishedAt: new Date(),
+      httpStatus: response.status,
+      sentToGini: 1,
+      errorCode: code,
+      errorMessage: "The follow-up read did not confirm the same product, price, quantity, and visibility.",
+    });
+    return resultOf(unfinished, {
+      ok: false,
+      sentToGini: 1,
+      endpoint: giniProductUpdatePath(pin.sku),
+      sku: pin.sku,
+      changes: proposed.changes,
+      httpStatus: response.status,
+      giniProductId: remoteId,
+      code,
+      reconciled: true,
+      message: "The follow-up read did not confirm the update. No second PUT was sent.",
+    });
+  }
+
+  const stored = await confirmFieldsOnly(state, audit);
+  await GiniProductUpdateAudit.updateOne(
+    { _id: audit._id },
+    {
+      $set: {
+        status: stored ? "updated" : "uncertain",
+        httpStatus: response.status,
+        requestId: response.requestId || "",
+        responseGiniProductId: String(response.json?.data?.id || ""),
+        responseSku: String(response.json?.data?.sku || ""),
+        errorCode: stored ? "" : "hash_not_stored",
+      },
+    }
+  );
+  const confirmedJob = await markJob(job._id, {
+    status: stored ? "completed" : "uncertain",
+    finishedAt: new Date(),
+    httpStatus: response.status,
+    sentToGini: 1,
+    errorCode: stored ? "" : "hash_not_stored",
+    errorMessage: stored ? "" : "GINI accepted the update, but the confirmation could not be stored.",
+  });
+  return resultOf(confirmedJob, {
+    ok: stored,
+    sentToGini: 1,
+    endpoint: giniProductUpdatePath(pin.sku),
+    sku: pin.sku,
+    changes: proposed.changes,
+    httpStatus: response.status,
+    giniProductId: remoteId,
+    code: stored ? "" : "hash_not_stored",
+    message: stored
+      ? `Updated ${pin.sku} with one PUT. The follow-up read kept the same id and visibility.`
+      : "GINI accepted the update, but the confirmation was not stored. No second PUT was sent.",
+  });
+}
+
 async function executeUpdate(job) {
   const current = await GiniProductUpdateJob.findById(job._id);
   if (!current || current.status === "stopped") {
@@ -502,6 +773,10 @@ async function executeUpdate(job) {
     giniProductId: current.giniProductId,
   }));
   const lockState = assertPilotLockKnown();
+  if (lockState === "locked") {
+    const pin = approvedPinOrRefuse(current.sku);
+    return executeApprovedExcelUpdate(current, pin);
+  }
   const prepared = await loadPrepared(current);
   refuseReplay(giniPilotReplayRefusal({
     sku: prepared.sku,
@@ -939,9 +1214,7 @@ export async function startGiniChangedSync({
     fail("Confirm the exact changed fields before updating.", "confirm_required", 400);
   }
   const lockState = assertPilotLockKnown();
-  if (lockState === "locked" && normalized !== GINI_PILOT_UPDATE.sku) {
-    fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);
-  }
+  if (lockState === "locked") approvedPinOrRefuse(normalized);
   const skuKey = giniSkuKey(normalized);
   const job = await GiniProductUpdateJob.create({
     partner: "gini",
@@ -1017,9 +1290,7 @@ export async function resumeGiniChangedSync() {
   }));
   if (!giniUpdateWritesEnabled()) fail("GINI update writes are disabled.", "update_writes_disabled", 409);
   const lockState = assertPilotLockKnown();
-  if (lockState === "locked" && normalizeGiniItemCode(job.sku) !== GINI_PILOT_UPDATE.sku) {
-    fail(`This pilot can update only SKU ${GINI_PILOT_UPDATE.sku}.`, "pilot_sku_not_allowed", 409);
-  }
+  if (lockState === "locked") approvedPinOrRefuse(job.sku);
   const claimed = await GiniProductUpdateJob.updateOne(
     { _id: job._id, status: "paused", requestSent: false },
     { $set: { status: "running", pausedAt: null } }

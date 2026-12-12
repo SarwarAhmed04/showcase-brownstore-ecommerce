@@ -101,6 +101,88 @@ export const GINI_PILOT_ALLOWLIST = Object.freeze([
 ]);
 export const GINI_PILOT_UPDATE = GINI_PILOT_ALLOWLIST[0];
 export const GINI_PILOT_UPDATE_BODY = GINI_PILOT_UPDATE.body;
+/**
+ * The only SKU the locked update sender may change.
+ * This prepares one price change. It does not turn write gates on and does not send.
+ * A completed pilot cannot be approved by filling this in: replay protection still refuses it.
+ * Price and quantity are the only sendable values.
+ */
+export const GINI_APPROVED_UPDATE_PIN = Object.freeze({
+  sku: "(TMODELT364GF01)",
+  productId: "6ad097eb9361aa64a9bfe3de",
+  price: 27000,
+  quantity: null,
+});
+
+let approvedUpdatePinOverride;
+
+export function giniApprovedUpdatePin() {
+  return approvedUpdatePinOverride === undefined ? GINI_APPROVED_UPDATE_PIN : approvedUpdatePinOverride;
+}
+
+export function setGiniApprovedUpdatePinForTests(pin) {
+  approvedUpdatePinOverride = pin == null ? GINI_APPROVED_UPDATE_PIN : pin;
+}
+
+export function resetGiniApprovedUpdatePinForTests() {
+  approvedUpdatePinOverride = undefined;
+}
+
+export function giniVisibilityToken(value) {
+  if (value === 0 || value === "0" || value === false) return "0";
+  if (value === 1 || value === "1" || value === true) return "1";
+  return "";
+}
+
+/** One explicit simple-product approval. An empty pin approves nothing. */
+export function describeApprovedUpdatePin(pin = giniApprovedUpdatePin()) {
+  const sku = normalizeGiniItemCode(pin?.sku || "");
+  const productId = String(pin?.productId || "").trim();
+  let price = null;
+  let quantity = null;
+  let invalid = false;
+  if (pin?.price != null && pin.price !== "") {
+    price = Number(pin.price);
+    if (!Number.isInteger(price) || price < 1) invalid = true;
+  }
+  if (pin?.quantity != null && pin.quantity !== "") {
+    quantity = Number(pin.quantity);
+    if (!Number.isInteger(quantity) || quantity < 0) invalid = true;
+  }
+  const approved = Boolean(sku && productId && !invalid && (price != null || quantity != null));
+  return {
+    sku: approved ? sku : sku,
+    productId,
+    price: invalid ? null : price,
+    quantity: invalid ? null : quantity,
+    approved,
+  };
+}
+
+/**
+ * Changes allowed for the approved pin. Old values come from the live product.
+ * Category, the historical confirmed price, and the full payload hash are not consulted.
+ */
+export function giniApprovedPinChanges(pin, live) {
+  const described = describeApprovedUpdatePin(pin);
+  if (!described.approved) return { ok: false, code: "pilot_sku_not_allowed", changes: [], rawBody: "" };
+  const livePrice = Number(live?.price);
+  const liveQuantity = Number(live?.quantity);
+  if (!Number.isInteger(livePrice) || livePrice < 0 || !Number.isInteger(liveQuantity) || liveQuantity < 0) {
+    return { ok: false, code: "confirmed_send_unverified", changes: [], rawBody: "" };
+  }
+  const changes = [];
+  if (described.price != null && described.price !== livePrice) {
+    changes.push({ field: "price", old: livePrice, new: described.price });
+  }
+  if (described.quantity != null && described.quantity !== liveQuantity) {
+    changes.push({ field: "quantity", old: liveQuantity, new: described.quantity });
+  }
+  if (!changes.length) return { ok: false, code: "pilot_change_rejected", changes: [], rawBody: "" };
+  const rawBody = giniPartialUpdateBody(changes);
+  if (rawBody.includes("is_visible")) return { ok: false, code: "visibility_write_blocked", changes: [], rawBody: "" };
+  return { ok: true, code: "", changes, rawBody };
+}
 export const GINI_IMAGE_LIMIT = 10;
 export const GINI_IMAGE_REPLACEMENT_METHOD = "POST";
 export const GINI_IMAGE_FORM_METHOD = "PUT";

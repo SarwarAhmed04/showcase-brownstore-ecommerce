@@ -31,10 +31,15 @@ import {
 import {
   assessGiniImageChange,
   classifyGiniImageReplacement,
+  describeApprovedUpdatePin,
   explainGiniPriceQuantityChange,
+  giniApprovedPinChanges,
   giniPartialUpdateBody,
+  GINI_APPROVED_UPDATE_PIN,
   GINI_CHANGED_SYNC_FIELDS,
+  GINI_COMPLETED_TSF01_UPDATE,
   GINI_PUT_DOCUMENTED_FIELDS,
+  setGiniApprovedUpdatePinForTests,
 } from "./utils/giniProductUpdateContract.js";
 import { runGiniChangedPreview } from "./services/giniSyncAll.js";
 import {
@@ -63,6 +68,11 @@ let memory;
 let calls;
 let remote;
 let putMode;
+let searchMode;
+let searchId;
+let searchPrice;
+let searchQuantity;
+let searchVisible;
 
 function mockResponse(status, body, extraHeaders = {}) {
   const headers = { "content-type": "application/json", ...extraHeaders };
@@ -97,6 +107,30 @@ function installFetch() {
     if (method !== "GET" && method !== "PUT") throw new Error(`Unexpected GINI method ${method}`);
     if (target.endsWith(GINI_PING_PATH)) return mockResponse(200, { data: { ok: true } });
     if (target.split("?")[0].endsWith(GINI_CATEGORIES_PATH)) return mockResponse(200, LIVE_TREE);
+    if (method === "GET" && target.includes("/products?")) {
+      const search = new URL(target).searchParams.get("search") || "";
+      if (searchMode === "duplicate") {
+        return mockResponse(200, {
+          data: [
+            { id: "1", sku: search, price: 10, quantity: 1, is_visible: 1 },
+            { id: "2", sku: search, price: 10, quantity: 1, is_visible: 1 },
+          ],
+          meta: { last_page: 1 },
+        });
+      }
+      if (searchMode === "one") {
+        const row = {
+          id: searchId,
+          sku: search,
+          price: searchPrice,
+          quantity: searchQuantity,
+          is_visible: searchVisible,
+        };
+        remote.set(giniSkuKey(search), row);
+        return mockResponse(200, { data: [row], meta: { last_page: 1 } });
+      }
+      return mockResponse(200, { data: [], meta: { last_page: 1 } });
+    }
     if (!target.includes("/products/")) throw new Error(`unexpected ${method} ${target}`);
     const sku = skuFromProductUrl(target);
     const key = giniSkuKey(sku);
@@ -104,7 +138,14 @@ function installFetch() {
     if (method === "GET") {
       if (!found) return mockResponse(404, { message: "Product not found." });
       return mockResponse(200, {
-        data: { id: found.id, sku: found.sku, price: found.price, quantity: found.quantity, name: "Live product" },
+        data: {
+          id: found.id,
+          sku: found.sku,
+          price: found.price,
+          quantity: found.quantity,
+          name: "Live product",
+          ...(found.is_visible !== undefined ? { is_visible: found.is_visible } : {}),
+        },
       });
     }
     const sent = JSON.parse(String(options.body || "{}"));
@@ -132,8 +173,17 @@ function installFetch() {
       return mockResponse(200, { data: { id: "999999", sku: found.sku, price: sent.price ?? found.price, quantity: sent.quantity ?? found.quantity } });
     }
     const next = { ...found, price: sent.price ?? found.price, quantity: sent.quantity ?? found.quantity };
+    if (putMode === "visibility") next.is_visible = found.is_visible === 0 ? 1 : 0;
     remote.set(key, next);
-    return mockResponse(200, { data: { id: found.id, sku: found.sku, price: next.price, quantity: next.quantity } });
+    return mockResponse(200, {
+      data: {
+        id: found.id,
+        sku: found.sku,
+        price: next.price,
+        quantity: next.quantity,
+        ...(next.is_visible !== undefined ? { is_visible: next.is_visible } : {}),
+      },
+    });
   });
 }
 
@@ -256,6 +306,25 @@ async function startRow(preview, row) {
 }
 
 describe("GINI update contract helpers", () => {
+  it("prepares one production price pin and leaves every other pin unapproved", () => {
+    const pin = describeApprovedUpdatePin(GINI_APPROVED_UPDATE_PIN);
+    assert.equal(pin.approved, true);
+    assert.equal(pin.sku, "(TMODELT364GF01)");
+    assert.equal(pin.productId, "6ad097eb9361aa64a9bfe3de");
+    assert.equal(pin.price, 27000);
+    assert.equal(pin.quantity, null);
+    const change = giniApprovedPinChanges(GINI_APPROVED_UPDATE_PIN, { price: 29000, quantity: 1 });
+    assert.equal(change.ok, true);
+    assert.equal(change.rawBody, "{\"price\":27000}");
+    assert.equal(change.rawBody.includes("is_visible"), false);
+    assert.equal(describeApprovedUpdatePin({ sku: "", productId: "", price: null, quantity: null }).approved, false);
+    const pinned = describeApprovedUpdatePin({ sku: "EXCEL-1", productId: "6ad7963ddd26f959d462f8b1", price: 7000, quantity: null });
+    assert.equal(pinned.quantity, null);
+    const other = giniApprovedPinChanges(pinned, { price: 6500, quantity: 4 });
+    assert.equal(other.rawBody, "{\"price\":7000}");
+    assert.equal(other.rawBody.includes("is_visible"), false);
+  });
+
   it("builds a quantity-only or price-only partial JSON body", () => {
     const base = {
       name: "Headphones",
@@ -499,6 +568,11 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     delete process.env.GINI_ALLOW_LIVE_BULK_WRITES;
     remote = new Map();
     putMode = "ok";
+    searchMode = "";
+    searchId = "4400";
+    searchPrice = 1000;
+    searchQuantity = 2;
+    searchVisible = 0;
     installFetch();
     await Promise.all([
       Product.deleteMany({}),
@@ -892,6 +966,165 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(repeated.sentToGini, 0);
     assert.equal(puts().length, 0);
     assert.equal(calls.some((item) => item.method === "POST" || item.method === "PATCH" || item.method === "DELETE"), false);
+  });
+
+  it("updates one Excel SKU from an exact remote match and keeps visibility", async () => {
+    enableUpdateWrites();
+    setGiniPilotLockForTests(true);
+    const product = await makeProduct("EXCEL-1", { price: 6500, stock: 4 });
+    setGiniApprovedUpdatePinForTests({
+      sku: "EXCEL-1",
+      productId: String(product._id),
+      price: 7000,
+      quantity: null,
+    });
+    remote.set(giniSkuKey("EXCEL-1"), { id: "4400", sku: "EXCEL-1", price: 6500, quantity: 4, is_visible: 0 });
+    calls = [];
+    const updated = await startGiniChangedSync({
+      confirm: true,
+      sku: "EXCEL-1",
+      expectedChanges: [{ field: "price", old: 6500, new: 7000 }],
+    });
+    assert.equal(updated.ok, true);
+    assert.equal(updated.sentToGini, 1);
+    assert.equal(updated.giniProductId, "4400");
+    assert.equal(puts().length, 1);
+    assert.equal(puts()[0].body, "{\"price\":7000}");
+    assert.equal(String(puts()[0].body).includes("is_visible"), false);
+    const saved = await GiniSyncSendState.findOne({ sku: "EXCEL-1" }).lean();
+    assert.equal(saved.giniProductId, "4400");
+    assert.equal(saved.productId, String(product._id));
+    assert.equal(remote.get(giniSkuKey("EXCEL-1")).is_visible, 0);
+    assert.equal(remote.get(giniSkuKey("EXCEL-1")).quantity, 4);
+  });
+
+  it("adopts an Excel id found only by exact SKU search", async () => {
+    enableUpdateWrites();
+    setGiniPilotLockForTests(true);
+    const product = await makeProduct("EXCEL-SEARCH", { price: 1000, stock: 2 });
+    searchMode = "one";
+    searchId = "4410";
+    searchPrice = 1000;
+    searchQuantity = 2;
+    searchVisible = 1;
+    setGiniApprovedUpdatePinForTests({
+      sku: "EXCEL-SEARCH",
+      productId: String(product._id),
+      price: null,
+      quantity: 5,
+    });
+    calls = [];
+    const updated = await startGiniChangedSync({
+      confirm: true,
+      sku: "EXCEL-SEARCH",
+      expectedChanges: [{ field: "quantity", old: 2, new: 5 }],
+    });
+    assert.equal(updated.ok, true);
+    assert.equal(updated.giniProductId, "4410");
+    assert.equal(puts().length, 1);
+    assert.equal(puts()[0].body, "{\"quantity\":5}");
+    assert.equal(remote.get(giniSkuKey("EXCEL-SEARCH")).is_visible, 1);
+    assert.equal(remote.get(giniSkuKey("EXCEL-SEARCH")).price, 1000);
+  });
+
+  it("refuses a second owner, a second remote id, a saved id conflict, and a visibility change", async () => {
+    enableUpdateWrites();
+    setGiniPilotLockForTests(true);
+    const product = await makeProduct("EXCEL-DUP", { price: 1000, stock: 2 });
+    await makeProduct("EXCEL-DUP", { price: 1000, stock: 2 });
+    setGiniApprovedUpdatePinForTests({
+      sku: "EXCEL-DUP",
+      productId: String(product._id),
+      price: 1200,
+      quantity: null,
+    });
+    remote.set(giniSkuKey("EXCEL-DUP"), { id: "4500", sku: "EXCEL-DUP", price: 1000, quantity: 2, is_visible: 1 });
+    await assert.rejects(
+      () => startGiniChangedSync({
+        confirm: true,
+        sku: "EXCEL-DUP",
+        expectedChanges: [{ field: "price", old: 1000, new: 1200 }],
+      }),
+      (err) => err.code === "duplicate_brownstore_sku"
+    );
+    assert.equal(puts().length, 0);
+
+    await Product.deleteMany({ itemCode: "EXCEL-DUP" });
+    const sole = await makeProduct("EXCEL-DUP", { price: 1000, stock: 2 });
+    setGiniApprovedUpdatePinForTests({
+      sku: "EXCEL-DUP",
+      productId: String(sole._id),
+      price: 1200,
+      quantity: null,
+    });
+    remote.delete(giniSkuKey("EXCEL-DUP"));
+    searchMode = "duplicate";
+    await assert.rejects(
+      () => startGiniChangedSync({
+        confirm: true,
+        sku: "EXCEL-DUP",
+        expectedChanges: [{ field: "price", old: 1000, new: 1200 }],
+      }),
+      (err) => err.code === "duplicate_remote_sku"
+    );
+    assert.equal(puts().length, 0);
+
+    searchMode = "";
+    remote.set(giniSkuKey("EXCEL-DUP"), { id: "4500", sku: "EXCEL-DUP", price: 1000, quantity: 2, is_visible: 1 });
+    await GiniSyncSendState.create({
+      partner: "gini",
+      productId: String(sole._id),
+      sku: "EXCEL-DUP",
+      skuKey: giniSkuKey("EXCEL-DUP"),
+      giniProductId: "1111",
+      payloadHash: "kept",
+      jobId: "older-job",
+      confirmedAt: new Date(),
+    });
+    await assert.rejects(
+      () => startGiniChangedSync({
+        confirm: true,
+        sku: "EXCEL-DUP",
+        expectedChanges: [{ field: "price", old: 1000, new: 1200 }],
+      }),
+      (err) => err.code === "confirmed_send_id_mismatch"
+    );
+    assert.equal(puts().length, 0);
+    assert.equal((await GiniSyncSendState.findOne({ sku: "EXCEL-DUP" }).lean()).giniProductId, "1111");
+
+    await GiniSyncSendState.deleteMany({});
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    putMode = "visibility";
+    const drifted = await startGiniChangedSync({
+      confirm: true,
+      sku: "EXCEL-DUP",
+      expectedChanges: [{ field: "price", old: 1000, new: 1200 }],
+    });
+    assert.equal(drifted.ok, false);
+    assert.equal(drifted.code, "visibility_changed");
+    assert.equal(puts().length, 1);
+    assert.equal(calls.filter((item) => item.method === "PUT").length, 1);
+  });
+
+  it("keeps a completed pilot refused when it is written into the new pin", async () => {
+    enableUpdateWrites();
+    setGiniPilotLockForTests(true);
+    setGiniApprovedUpdatePinForTests({
+      sku: GINI_COMPLETED_TSF01_UPDATE.sku,
+      productId: GINI_COMPLETED_TSF01_UPDATE.productId,
+      price: 400000,
+      quantity: null,
+    });
+    await assert.rejects(
+      () => startGiniChangedSync({
+        confirm: true,
+        sku: GINI_COMPLETED_TSF01_UPDATE.sku,
+        expectedChanges: [{ field: "price", old: 381000, new: 400000 }],
+      }),
+      (err) => err.code === "completed_pilot_replay_refused"
+    );
+    assert.equal(puts().length, 0);
   });
 
   it("does not enable update gates in source or environment files", () => {
