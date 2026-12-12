@@ -26,8 +26,9 @@ import { productionSecretError } from "./utils/productionSecrets.js";
 import {
   consumeSafeStartupControl,
   databaseConnectionOptions,
+  maintenanceStartupControlPath,
   prepareSafeDatabaseConnection,
-  readSafeStartupControl,
+  readStartupControls,
   runStartup,
   safeStartupControlPath,
 } from "./utils/safeStartup.js";
@@ -118,8 +119,11 @@ async function connectDatabase(mode) {
 
   const { MongoMemoryServer } = await import("mongodb-memory-server");
   const memory = await MongoMemoryServer.create();
-  if (mode === "safe") await mongoose.connect(memory.getUri("brownstore"), databaseConnectionOptions(mode, {}));
-  else await mongoose.connect(memory.getUri("brownstore"));
+  if (mode === "safe" || mode === "maintenance") {
+    await mongoose.connect(memory.getUri("brownstore"), databaseConnectionOptions(mode, {}));
+  } else {
+    await mongoose.connect(memory.getUri("brownstore"));
+  }
   setMongoMode("memory");
   console.warn(
     "MongoDB Memory Server connected — credentials, sync jobs, and barcodes are temporary until local MongoDB is available"
@@ -148,10 +152,14 @@ async function importFileCache() {
 }
 
 const safeStartupFile = safeStartupControlPath();
+const maintenanceStartupFile = maintenanceStartupControlPath();
 
 async function start() {
   await runStartup({
-    readControl: () => readSafeStartupControl(safeStartupFile),
+    readControl: () => readStartupControls({
+      safePath: safeStartupFile,
+      maintenancePath: maintenanceStartupFile,
+    }),
     consumeControl: async () => {
       const removed = await consumeSafeStartupControl(safeStartupFile);
       if (!removed.consumed) {

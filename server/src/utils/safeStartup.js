@@ -1,9 +1,10 @@
 /**
- * One-boot startup switch. Absent control means today's startup.
- * A valid control skips seeding, production send-all resume, empty-catalog
- * import, and automatic index creation. Catalog sync still runs.
- * The control is a file, not an HTTP field, and it is removed only after
- * a safe boot finishes so the next process start is normal.
+ * Startup controls are files, not HTTP fields.
+ * An absent one-boot file means today's startup. A valid one-boot file skips
+ * seeding, production send-all resume, empty-catalog import, and automatic
+ * index creation, then removes itself. Catalog sync still runs on that boot.
+ * Maintenance mode is separate and disabled when its file is absent. A valid
+ * maintenance file stays in place across restarts and also skips catalog sync.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -14,14 +15,23 @@ export const SAFE_STARTUP_SENTINEL = "one-boot";
 export const SAFE_STARTUP_NOT_ZERO_WRITE =
   "Safe startup is enabled for this boot only. This is not a zero-write startup: catalog synchronization still runs. Admin seeding, partner seeding, production send-all resume, empty-catalog import, and automatic index creation are skipped.";
 
+export const MAINTENANCE_STARTUP_BASENAME = "maintenance-startup.on";
+export const MAINTENANCE_STARTUP_SENTINEL = "maintain";
+export const MAINTENANCE_STARTUP_ACTIVE =
+  "Maintenance startup is enabled and stays enabled until its control file is removed. Admin seeding, partner seeding, production send-all resume, empty-catalog import, automatic index creation, and catalog synchronization are skipped.";
+
 const MAX_CONTROL_BYTES = 16;
 
 export function safeStartupControlPath(fromDir = path.dirname(fileURLToPath(import.meta.url))) {
   return path.resolve(fromDir, "../../safe-startup.once");
 }
 
+export function maintenanceStartupControlPath(fromDir = path.dirname(fileURLToPath(import.meta.url))) {
+  return path.resolve(fromDir, "../../maintenance-startup.on");
+}
+
 export function databaseConnectionOptions(mode, base) {
-  if (mode !== "safe") return base;
+  if (mode !== "safe" && mode !== "maintenance") return base;
   return { ...base, autoIndex: false };
 }
 
@@ -29,11 +39,11 @@ export function prepareSafeDatabaseConnection(mongooseLib) {
   mongooseLib.set("autoIndex", false);
 }
 
-function acceptedSentinel(text) {
-  return text === SAFE_STARTUP_SENTINEL || text === `${SAFE_STARTUP_SENTINEL}\n` || text === `${SAFE_STARTUP_SENTINEL}\r\n`;
+function acceptedSentinel(text, sentinel) {
+  return text === sentinel || text === `${sentinel}\n` || text === `${sentinel}\r\n`;
 }
 
-export async function readSafeStartupControl(filePath, io = fs.promises) {
+async function readControlFile(filePath, sentinel, enabledMode, io) {
   let stat;
   try {
     stat = await io.stat(filePath);
@@ -43,8 +53,31 @@ export async function readSafeStartupControl(filePath, io = fs.promises) {
   }
   if (!stat.isFile() || stat.size > MAX_CONTROL_BYTES) return { mode: "invalid" };
   const text = await io.readFile(filePath, "utf8");
-  if (!acceptedSentinel(text)) return { mode: "invalid" };
-  return { mode: "safe" };
+  if (!acceptedSentinel(text, sentinel)) return { mode: "invalid" };
+  return { mode: enabledMode };
+}
+
+export async function readSafeStartupControl(filePath, io = fs.promises) {
+  return readControlFile(filePath, SAFE_STARTUP_SENTINEL, "safe", io);
+}
+
+export async function readMaintenanceControl(filePath, io = fs.promises) {
+  const decision = await readControlFile(filePath, MAINTENANCE_STARTUP_SENTINEL, "maintenance", io);
+  if (decision.mode === "normal") return { mode: "disabled" };
+  return decision;
+}
+
+/**
+ * Maintenance wins when its file is valid. A malformed file of either kind
+ * refuses startup. Neither reader opens a database connection.
+ */
+export async function readStartupControls({ safePath, maintenancePath, io = fs.promises } = {}) {
+  const maintenance = await readMaintenanceControl(maintenancePath, io);
+  if (maintenance.mode === "invalid") return { mode: "invalid", control: "maintenance" };
+  const safe = await readSafeStartupControl(safePath, io);
+  if (safe.mode === "invalid") return { mode: "invalid", control: "safe" };
+  if (maintenance.mode === "maintenance") return { mode: "maintenance" };
+  return { mode: safe.mode };
 }
 
 export async function consumeSafeStartupControl(filePath, io = fs.promises) {
@@ -84,8 +117,11 @@ export function whenListening(server) {
  */
 export async function runStartup(deps) {
   const decision = await deps.readControl();
-  if (decision.mode !== "normal" && decision.mode !== "safe") {
-    throw new Error("Safe startup control is invalid. Refusing to start.");
+  if (decision.mode !== "normal" && decision.mode !== "safe" && decision.mode !== "maintenance") {
+    const message = decision.control === "maintenance"
+      ? "Maintenance startup control is invalid. Refusing to start."
+      : "Safe startup control is invalid. Refusing to start.";
+    throw new Error(message);
   }
   await deps.armOwnershipWindow();
   const secretError = deps.productionSecretError();
@@ -93,20 +129,24 @@ export async function runStartup(deps) {
   if (decision.mode === "safe") {
     deps.prepareDatabase();
     deps.report(SAFE_STARTUP_NOT_ZERO_WRITE);
+  } else if (decision.mode === "maintenance") {
+    deps.prepareDatabase();
+    deps.report(MAINTENANCE_STARTUP_ACTIVE);
   }
   await deps.connectDatabase(decision.mode);
-  if (decision.mode !== "safe") {
+  if (decision.mode === "normal") {
     await deps.seedAdmin();
     await deps.seedPartners();
     await deps.resumeProductionSendAll();
   }
   const server = deps.listen();
-  if (decision.mode !== "safe") {
+  if (decision.mode === "normal") {
     await deps.importEmptyCatalogIfNeeded();
     deps.startCatalogSync();
     return decision;
   }
   await whenListening(server);
+  if (decision.mode === "maintenance") return decision;
   deps.startCatalogSync();
   await deps.consumeControl();
   return decision;

@@ -10,5 +10,6 @@ coverage/
 server/data/
 server/ibsher-catalog-sync.paused
 server/safe-startup.once
+server/maintenance-startup.on
 _design-ref/
 

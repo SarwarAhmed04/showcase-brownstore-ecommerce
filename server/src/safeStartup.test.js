@@ -5,13 +5,19 @@ import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MAINTENANCE_STARTUP_ACTIVE,
+  MAINTENANCE_STARTUP_BASENAME,
+  MAINTENANCE_STARTUP_SENTINEL,
   SAFE_STARTUP_BASENAME,
   SAFE_STARTUP_NOT_ZERO_WRITE,
   SAFE_STARTUP_SENTINEL,
   consumeSafeStartupControl,
   databaseConnectionOptions,
+  maintenanceStartupControlPath,
   prepareSafeDatabaseConnection,
+  readMaintenanceControl,
   readSafeStartupControl,
+  readStartupControls,
   runStartup,
   safeStartupControlPath,
 } from "./utils/safeStartup.js";
@@ -241,10 +247,131 @@ test("ordinary admin requests cannot enable the control", () => {
     if (!name.endsWith(".js")) continue;
     const text = fs.readFileSync(path.join(routesDir, name), "utf8");
     assert.equal(text.includes(SAFE_STARTUP_BASENAME), false, name);
+    assert.equal(text.includes(MAINTENANCE_STARTUP_BASENAME), false, name);
     assert.equal(text.includes("readSafeStartupControl"), false, name);
+    assert.equal(text.includes("readMaintenanceControl"), false, name);
+    assert.equal(text.includes("readStartupControls"), false, name);
   }
   assert.equal(safeStartupControlPath().endsWith(`${path.sep}server${path.sep}${SAFE_STARTUP_BASENAME}`), true);
+  assert.equal(maintenanceStartupControlPath().endsWith(`${path.sep}server${path.sep}${MAINTENANCE_STARTUP_BASENAME}`), true);
   assert.equal(helper.includes("GINI_BULK_WRITES_ENABLED"), false);
   assert.equal(helper.includes("GINI_UPDATE_WRITES_ENABLED"), false);
   assert.equal(helper.includes("performGiniRequest"), false);
+  assert.equal(helper.includes("unlink"), true);
+  const gitignore = fs.readFileSync(new URL("../../.gitignore", import.meta.url), "utf8");
+  assert.equal(gitignore.includes(`server/${MAINTENANCE_STARTUP_BASENAME}`), true);
+  assert.equal(gitignore.includes("server/ibsher-catalog-sync.paused"), true);
+});
+
+test("a missing maintenance control leaves normal and one-boot startup unchanged", async () => {
+  const dir = tempDir();
+  const maintenance = path.join(dir, MAINTENANCE_STARTUP_BASENAME);
+  const once = path.join(dir, SAFE_STARTUP_BASENAME);
+  try {
+    const normal = await readStartupControls({ safePath: once, maintenancePath: maintenance });
+    assert.equal(normal.mode, "normal");
+    assert.equal((await readMaintenanceControl(maintenance)).mode, "disabled");
+    const harness = callsFor(normal);
+    await runStartup(harness.deps);
+    assert.deepEqual(harness.calls, [
+      "read",
+      "ownership",
+      "secret",
+      ["connect", "normal"],
+      "seed-admin",
+      "seed-partners",
+      "resume-send-all",
+      "listen",
+      "import-cache",
+      "catalog-sync",
+    ]);
+    assert.equal(harness.calls.includes("prepare-database"), false);
+
+    await fs.promises.writeFile(once, SAFE_STARTUP_SENTINEL, "utf8");
+    const safe = await readStartupControls({ safePath: once, maintenancePath: maintenance });
+    assert.equal(safe.mode, "safe");
+    const safeHarness = callsFor(safe);
+    safeHarness.deps.consumeControl = async () => {
+      safeHarness.calls.push("consume");
+      const removed = await consumeSafeStartupControl(once);
+      assert.equal(removed.consumed, true);
+    };
+    await runStartup(safeHarness.deps);
+    assert.equal(fs.existsSync(once), false);
+    assert.equal(fs.existsSync(maintenance), false);
+    assert.equal(safeHarness.calls.includes("catalog-sync"), true);
+    assert.equal(safeHarness.calls.includes("seed-admin"), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("maintenance mode survives repeated startups and skips catalog sync", async () => {
+  const dir = tempDir();
+  const maintenance = path.join(dir, MAINTENANCE_STARTUP_BASENAME);
+  const once = path.join(dir, SAFE_STARTUP_BASENAME);
+  await fs.promises.writeFile(maintenance, `${MAINTENANCE_STARTUP_SENTINEL}\n`, "utf8");
+  await fs.promises.writeFile(once, `${SAFE_STARTUP_SENTINEL}\n`, "utf8");
+  try {
+    for (const sample of [MAINTENANCE_STARTUP_SENTINEL, `${MAINTENANCE_STARTUP_SENTINEL}\n`, `${MAINTENANCE_STARTUP_SENTINEL}\r\n`]) {
+      await fs.promises.writeFile(maintenance, sample, "utf8");
+      assert.equal((await readMaintenanceControl(maintenance)).mode, "maintenance");
+    }
+    await fs.promises.writeFile(maintenance, `${MAINTENANCE_STARTUP_SENTINEL}\n`, "utf8");
+    for (let boot = 0; boot < 3; boot += 1) {
+      const decision = await readStartupControls({ safePath: once, maintenancePath: maintenance });
+      assert.equal(decision.mode, "maintenance");
+      const harness = callsFor(decision);
+      harness.deps.consumeControl = async () => {
+        harness.calls.push("consume");
+      };
+      const result = await runStartup(harness.deps);
+      assert.equal(result.mode, "maintenance");
+      assert.equal(harness.reports[0], MAINTENANCE_STARTUP_ACTIVE);
+      assert.equal(harness.calls.includes("seed-admin"), false);
+      assert.equal(harness.calls.includes("seed-partners"), false);
+      assert.equal(harness.calls.includes("resume-send-all"), false);
+      assert.equal(harness.calls.includes("import-cache"), false);
+      assert.equal(harness.calls.includes("catalog-sync"), false);
+      assert.equal(harness.calls.includes("consume"), false);
+      const connectAt = harness.calls.findIndex((item) => Array.isArray(item) && item[0] === "connect");
+      assert.deepEqual(harness.calls[connectAt], ["connect", "maintenance"]);
+      assert.ok(harness.calls.indexOf("prepare-database") < connectAt);
+      const options = databaseConnectionOptions("maintenance", { serverSelectionTimeoutMS: 8000 });
+      assert.equal(options.autoIndex, false);
+      assert.equal(options.serverSelectionTimeoutMS, 8000);
+    }
+    assert.equal(await fs.promises.readFile(maintenance, "utf8"), `${MAINTENANCE_STARTUP_SENTINEL}\n`);
+    assert.equal(await fs.promises.readFile(once, "utf8"), `${SAFE_STARTUP_SENTINEL}\n`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a malformed maintenance control refuses startup before connect and stays in place", async () => {
+  const dir = tempDir();
+  const maintenance = path.join(dir, MAINTENANCE_STARTUP_BASENAME);
+  const once = path.join(dir, SAFE_STARTUP_BASENAME);
+  const samples = ["true", "1", "yes", "maintain ", "maintain\n\n", "MAINTAIN", "maintenance", ""];
+  try {
+    for (const sample of samples) {
+      await fs.promises.writeFile(maintenance, sample, "utf8");
+      await fs.promises.writeFile(once, SAFE_STARTUP_SENTINEL, "utf8");
+      const decision = await readStartupControls({ safePath: once, maintenancePath: maintenance });
+      assert.equal(decision.mode, "invalid", JSON.stringify(sample));
+      assert.equal(decision.control, "maintenance");
+      const harness = callsFor(decision);
+      await assert.rejects(() => runStartup(harness.deps), /Maintenance startup control is invalid/);
+      assert.deepEqual(harness.calls, ["read"]);
+      assert.equal(await fs.promises.readFile(maintenance, "utf8"), sample);
+      assert.equal(await fs.promises.readFile(once, "utf8"), SAFE_STARTUP_SENTINEL);
+    }
+    await fs.promises.writeFile(maintenance, "maintain-and-more-text", "utf8");
+    assert.equal((await readMaintenanceControl(maintenance)).mode, "invalid");
+    await fs.promises.mkdir(path.join(dir, "not-a-file"), { recursive: true });
+    const directory = path.join(dir, "not-a-file");
+    assert.equal((await readMaintenanceControl(directory)).mode, "invalid");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
