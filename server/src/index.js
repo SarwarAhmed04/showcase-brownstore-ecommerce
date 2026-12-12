@@ -32,6 +32,7 @@ import {
   runStartup,
   safeStartupControlPath,
 } from "./utils/safeStartup.js";
+import { formatGiniWriteGateStartupLine } from "./utils/giniWriteGateStatus.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -155,6 +156,7 @@ const safeStartupFile = safeStartupControlPath();
 const maintenanceStartupFile = maintenanceStartupControlPath();
 
 async function start() {
+  console.log(formatGiniWriteGateStartupLine());
   await runStartup({
     readControl: () => readStartupControls({
       safePath: safeStartupFile,

@@ -47,3 +47,14 @@ export function giniWriteGateStatus(env = process.env) {
     otherWriteGateEnabled: OTHER_WRITE_GATES.some((name) => enabled(env, name)),
   };
 }
+
+export const GINI_WRITE_GATES_STARTUP = "GINI_WRITE_GATES_STARTUP";
+
+export function formatGiniWriteGateStartupLine(env = process.env) {
+  const status = giniWriteGateStatus(env);
+  return `${GINI_WRITE_GATES_STARTUP} ${JSON.stringify({
+    updateWritesEnabled: status.updateWritesEnabled === true,
+    allowLiveUpdateWrites: status.allowLiveUpdateWrites === true,
+    otherWriteGateEnabled: status.otherWriteGateEnabled === true,
+  })}`;
+}

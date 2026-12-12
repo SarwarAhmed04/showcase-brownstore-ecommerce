@@ -11,7 +11,13 @@ import { User } from "./models/User.js";
 import { isPrimaryAdmin } from "./utils/adminUser.js";
 import { isRegularAdminPlatformBlocked } from "./utils/platformAccess.js";
 import { giniWriteGateRouter, sendGiniWriteGateStatus } from "./routes/giniWriteGateStatus.js";
-import { OTHER_WRITE_GATES, giniWriteGateStatus, isLoopbackAddress } from "./utils/giniWriteGateStatus.js";
+import {
+  GINI_WRITE_GATES_STARTUP,
+  OTHER_WRITE_GATES,
+  formatGiniWriteGateStartupLine,
+  giniWriteGateStatus,
+  isLoopbackAddress,
+} from "./utils/giniWriteGateStatus.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-write-gate-status-test-secret";
 
@@ -181,6 +187,44 @@ describe("Gini write-gate status", () => {
     const blockAt = admin.indexOf("isRegularAdminPlatformBlocked", requireAt);
     const gateAt = admin.indexOf("adminRouter.use(giniWriteGateRouter)", blockAt);
     assert.equal(requireAt > mounted && blockAt > requireAt && gateAt > blockAt, true);
+  });
+});
+
+describe("Gini write-gate startup log", () => {
+  it("prints only the three booleans after the startup marker", () => {
+    const sentinel = "gate-startup-sentinel";
+    const line = formatGiniWriteGateStartupLine({
+      GINI_UPDATE_WRITES_ENABLED: "true",
+      GINI_ALLOW_LIVE_UPDATE_WRITES: "TRUE",
+      GINI_BULK_WRITES_ENABLED: "true",
+      MONGODB_URI: sentinel,
+      JWT_SECRET: sentinel,
+      GINI_CLIENT_SECRET: sentinel,
+    });
+    assert.match(line, /^GINI_WRITE_GATES_STARTUP \{.*\}$/);
+    const body = JSON.parse(line.slice(GINI_WRITE_GATES_STARTUP.length).trim());
+    assert.deepEqual(Object.keys(body), STATUS_KEYS);
+    assert.equal(body.updateWritesEnabled, true);
+    assert.equal(body.allowLiveUpdateWrites, false);
+    assert.equal(body.otherWriteGateEnabled, true);
+    for (const value of Object.values(body)) assert.equal(typeof value, "boolean");
+    assert.equal(line.includes(sentinel), false);
+    assert.equal(line.includes("TRUE"), false);
+    assert.equal(line.includes("MONGODB_URI"), false);
+    assert.equal(line.includes("JWT_SECRET"), false);
+  });
+
+  it("is logged from the running process after configuration loads and before startup work", () => {
+    const index = fs.readFileSync(new URL("./index.js", import.meta.url), "utf8");
+    const dotenvAt = index.indexOf('import "dotenv/config"');
+    const logAt = index.indexOf("console.log(formatGiniWriteGateStartupLine());");
+    const startupAt = index.indexOf("await runStartup(");
+    assert.equal(dotenvAt >= 0 && logAt > dotenvAt && startupAt > logAt, true);
+    assert.equal(index.includes("console.log(process.env"), false);
+    const route = fs.readFileSync(new URL("./routes/giniWriteGateStatus.js", import.meta.url), "utf8");
+    assert.equal(route.includes("isLoopbackAddress(req.socket?.remoteAddress)"), true);
+    assert.equal(route.includes("localDiagnosticHost"), true);
+    assert.equal(route.includes("hasForwardedHeader"), true);
   });
 });
 
