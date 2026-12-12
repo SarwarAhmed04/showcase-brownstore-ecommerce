@@ -32,6 +32,7 @@ import { GINI_HISTORICAL_HOLD_SKUS, GINI_REFERENCE_SKUS, isGiniHistoricalHoldSku
 import { attemptIndexesEnforced, giniSkuCreateAttemptIndexesMatch, previewIndexCreationProcedure, previewIndexesEnforced } from "./utils/giniSkuCreateIndexes.js";
 import { createPilotForeignWritesEnabled, giniSyncOneWritesEnabled } from "./utils/giniSkuCreateGates.js";
 import { GINI_SAFETY_STOCK } from "./utils/platformExcel/gini.js";
+import { applyCommissionRate } from "./utils/commission.js";
 import { canConfirmGiniSkuCreate } from "../../client/src/components/admin/platform/giniSkuCreateDisplay.js";
 import { GINI_PRODUCTS_PATH } from "./utils/giniSyncOnePlan.js";
 
@@ -41,6 +42,9 @@ const SECRET = "sku-create-secret-not-for-output";
 const CLIENT_ID = "1423abcd2bee";
 const CANDIDATE_ID = "6ac61c73d59261fbdd385beb";
 const CANDIDATE_SKU = "11819";
+const STORE_PRICE = 2250;
+const GINI_SELLING_PRICE = 2750;
+const APPROVED_COMMISSION_PERCENT = 22.22;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00]);
 const LIVE_TREE = {
   data: [{ id: 16, name: "Home", slug: "home", is_active: 1, subcategories: [{ id: 88, name: "Blenders", slug: "blenders", is_active: 1 }] }],
@@ -103,7 +107,7 @@ function confirmationData(product, mode) {
   const data = {
     id: mode === "mismatch" ? "7777" : product.id,
     sku: product.sku,
-    price: mode === "bad-price" ? 1 : mode === "string-price" ? "2250" : product.price,
+    price: mode === "bad-price" ? 1 : mode === "string-price" ? String(GINI_SELLING_PRICE) : product.price,
     quantity: product.quantity,
     category_id: product.category_id,
     subcategory_id: product.subcategory_id,
@@ -210,7 +214,7 @@ async function makeProduct(overrides = {}) {
     itemCode: overrides.itemCode ?? CANDIDATE_SKU,
     name: { en: "Black Cable", ar: "كابل أسود", ku: "کێبڵ" },
     description: { en: "A black cable.", ar: "كابل أسود قصير", ku: "کێبڵ" },
-    price: overrides.price ?? 2250,
+    price: overrides.price ?? STORE_PRICE,
     discountPrice: 0,
     brand: { name: "Brown" },
     category: { _id: "cat-beauty", name: { en: "Beauty & Personal Care" } },
@@ -297,7 +301,7 @@ describe("GINI historical hold and SKU-scoped gates", () => {
     assert.deepEqual(GINI_APPROVED_CREATE_PIN, {
       sku: "11819",
       productId: "6ac61c73d59261fbdd385beb",
-      price: 2250,
+      price: 2750,
       quantity: 65,
       categoryId: 16,
       subcategoryId: 88,
@@ -307,6 +311,10 @@ describe("GINI historical hold and SKU-scoped gates", () => {
     assert.equal(isApprovedCreateTarget("11819", "6ac61c73d59261fbdd385beb"), true);
     assert.equal(isApprovedCreateTarget("11820", "6ac61c73d59261fbdd385beb"), false);
     assert.equal(isApprovedCreateTarget("11819", "6ac61c73d59261fbdd385bea"), false);
+    assert.equal(applyCommissionRate(STORE_PRICE, APPROVED_COMMISSION_PERCENT), GINI_SELLING_PRICE);
+    assert.notEqual(applyCommissionRate(STORE_PRICE, 10), GINI_SELLING_PRICE);
+    assert.equal(source.includes("partnerPricePreview"), true);
+    assert.equal(source.includes(String(APPROVED_COMMISSION_PERCENT)), false);
     assert.equal(source.includes("process.env"), false);
     assert.equal(/PILOT_UNLOCK|CREATE_PIN_BYPASS|GINI_CREATE_PILOT/.test(source), false);
     assert.equal(source.includes('method: "POST"'), true);
@@ -536,6 +544,13 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
       GiniSkuCreateAttempt.deleteMany({}),
       GiniSyncSendState.deleteMany({}),
     ]);
+    await Commission.create({
+      partner: "gini",
+      scope: "all",
+      targetId: "*",
+      percentage: APPROVED_COMMISSION_PERCENT,
+      isActive: true,
+    });
   });
 
   it("requires an admin and does not create from the preview", async () => {
@@ -554,7 +569,8 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     assert.equal(preview.json.productId, CANDIDATE_ID);
     assert.equal(preview.json.remote.code, "verified_missing");
     assert.equal(preview.json.payloadPreview.sku, "11819");
-    assert.equal(preview.json.payloadPreview.price, 2250);
+    assert.equal(product.price, STORE_PRICE);
+    assert.equal(preview.json.payloadPreview.price, GINI_SELLING_PRICE);
     assert.equal(preview.json.payloadPreview.quantity, 65);
     assert.equal(preview.json.payloadPreview.category_id, 16);
     assert.equal(preview.json.payloadPreview.subcategory_id, 88);
@@ -721,7 +737,7 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     assert.equal(posts().length, 1);
     assert.equal(postedSku(posts()[0].options), CANDIDATE_SKU);
     assert.equal(formField(posts()[0].options, "is_visible"), "0");
-    assert.equal(formField(posts()[0].options, "price"), "2250");
+    assert.equal(formField(posts()[0].options, "price"), String(GINI_SELLING_PRICE));
     assert.equal(formField(posts()[0].options, "quantity"), "65");
     assert.equal(formField(posts()[0].options, "category_id"), "16");
     assert.equal(formField(posts()[0].options, "subcategory_id"), "88");
@@ -972,6 +988,26 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
       assert.equal(replay.json.code, "sku_create_uncertain", mode);
       assert.equal(posts().length, 0, mode);
     }
+  });
+
+  it("fails closed when commission no longer produces the approved Gini price", async () => {
+    const product = await makeProduct({ _id: CANDIDATE_ID });
+    assert.equal(product.price, STORE_PRICE);
+    await Commission.updateOne({ partner: "gini", scope: "all" }, { $set: { percentage: 10 } });
+    calls = [];
+    const changed = await previewOf(product);
+    assert.equal(changed.status, 409);
+    assert.equal(changed.json.code, "create_pilot_mismatch");
+    assert.equal(posts().length, 0);
+    assert.equal(calls.some((item) => item.url.includes("/products")), false);
+
+    await Commission.deleteMany({ partner: "gini" });
+    calls = [];
+    const removed = await previewOf(product);
+    assert.equal(removed.status, 409);
+    assert.equal(removed.json.code, "create_pilot_mismatch");
+    assert.equal(posts().length, 0);
+    assert.equal(calls.some((item) => item.url.includes("/products")), false);
   });
 
   it("rejects a duplicate lock and an unauthenticated send", async () => {

@@ -33,7 +33,8 @@ import { buildGiniCreateForm, downloadGiniProductImage } from "./giniSyncOne.js"
 export const GINI_APPROVED_CREATE_PIN = Object.freeze({
   sku: "11819",
   productId: "6ac61c73d59261fbdd385beb",
-  price: 2250,
+  // Gini selling price. This must equal partnerPricePreview, which keeps the existing commission calculation.
+  price: 2750,
   quantity: 65,
   categoryId: 16,
   subcategoryId: 88,
