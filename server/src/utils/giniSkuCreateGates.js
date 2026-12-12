@@ -43,3 +43,11 @@ const CREATE_PILOT_FORBIDDEN_GATES = Object.freeze([
 export function createPilotForeignWritesEnabled(env = process.env) {
   return CREATE_PILOT_FORBIDDEN_GATES.some((name) => env[name] === "true");
 }
+
+/** Request-time CREATE pilot booleans. Values and names of other variables are never returned. */
+export function giniSkuCreateWriteGateStatus(env = process.env) {
+  return {
+    createWritesEnabled: giniSkuCreateWritesEnabled(env) === true,
+    foreignWriteGatesEnabled: createPilotForeignWritesEnabled(env) === true,
+  };
+}
