@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import { after, before, describe, it } from "node:test";
 import express from "express";
 import jwt from "jsonwebtoken";
@@ -53,8 +54,8 @@ function response() {
   };
 }
 
-function request(remoteAddress) {
-  return { socket: { remoteAddress } };
+function request(remoteAddress, headers = { host: "127.0.0.1:5000" }) {
+  return { socket: { remoteAddress }, headers, ip: "203.0.113.9" };
 }
 
 function assertBooleanStatus(body) {
@@ -136,6 +137,25 @@ describe("Gini write-gate status", () => {
       assert.equal(returned, undefined);
       assert.equal(fetches, 0);
       assertBooleanStatus(allowed.body);
+      for (const host of ["127.0.0.1", "localhost", "127.0.0.1:5000", "localhost:5000"]) {
+        const direct = response();
+        sendGiniWriteGateStatus(request("::ffff:127.0.0.1", { host }), direct);
+        assert.equal(direct.statusCode, 200, host);
+      }
+      const publicHost = response();
+      sendGiniWriteGateStatus(request("127.0.0.1", { host: "api.brownstore.net" }), publicHost);
+      assert.equal(publicHost.statusCode, 403);
+      for (const name of ["x-forwarded-for", "x-real-ip", "forwarded"]) {
+        const proxied = response();
+        sendGiniWriteGateStatus(request("127.0.0.1", { host: "127.0.0.1:5000", [name]: "203.0.113.8" }), proxied);
+        assert.equal(proxied.statusCode, 403, name);
+      }
+      const spoofedIp = response();
+      sendGiniWriteGateStatus(
+        { socket: { remoteAddress: "203.0.113.8" }, headers: { host: "127.0.0.1" }, ip: "127.0.0.1" },
+        spoofedIp
+      );
+      assert.equal(spoofedIp.statusCode, 403);
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -154,6 +174,7 @@ describe("Gini write-gate status", () => {
       assert.equal(source.includes("startGini"), false);
       assert.equal(source.includes("launchGini"), false);
       assert.equal(source.includes("pilotLock"), false);
+      assert.equal(source.includes("req.ip"), false);
     }
     const mounted = admin.indexOf("export const adminRouter");
     const requireAt = admin.indexOf("adminRouter.use(requireAdmin)", mounted);
@@ -203,25 +224,37 @@ describe("Gini write-gate authorization", () => {
     await memory.stop();
   });
 
-  async function call(headers = {}) {
+  function call(headers = {}) {
     const { port } = server.address();
     process.env.GINI_UPDATE_WRITES_ENABLED = "true";
     process.env.GINI_ALLOW_LIVE_UPDATE_WRITES = "true";
     process.env.MONGODB_URI = SECRET;
-    const response = await fetch(`http://127.0.0.1:${port}/api/admin/platforms/gini/writes-gate?unused=1`, {
-      headers,
+    const requestHeaders = { host: "127.0.0.1:5000", ...headers };
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port,
+          path: "/api/admin/platforms/gini/writes-gate?unused=1",
+          headers: requestHeaders,
+        },
+        (res) => {
+          let text = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => {
+            text += chunk;
+          });
+          res.on("end", () => {
+            resolve({ status: res.statusCode, text, json: JSON.parse(text) });
+          });
+        }
+      );
+      req.on("error", reject);
+      req.end();
     });
-    const text = await response.text();
-    return { status: response.status, text, json: JSON.parse(text) };
   }
 
-  it("requires a primary admin on localhost and returns booleans only", async () => {
-    const anonymous = await call();
-    assert.equal(anonymous.status, 401);
-    const missing = await call({ Authorization: "Bearer not-a-token" });
-    assert.equal(missing.status, 401);
-    const regular = await call({ Authorization: `Bearer ${regularToken}` });
-    assert.equal(regular.status, 403);
+  it("returns the three booleans to a primary admin on direct loopback", async () => {
     const primary = await call({ Authorization: `Bearer ${primaryToken}` });
     assert.equal(primary.status, 200);
     assertBooleanStatus(primary.json);
@@ -231,5 +264,37 @@ describe("Gini write-gate authorization", () => {
     assert.equal(primary.text.includes(SECRET), false);
     assert.equal(primary.text.includes(primaryToken), false);
     assert.equal(primary.text.includes("unused"), false);
+  });
+
+  it("rejects a public Host header", async () => {
+    const result = await call({
+      Authorization: `Bearer ${primaryToken}`,
+      host: "api.brownstore.net",
+    });
+    assert.equal(result.status, 403);
+    assert.equal(Object.hasOwn(result.json, "updateWritesEnabled"), false);
+  });
+
+  it("rejects any forwarding header", async () => {
+    for (const name of ["X-Forwarded-For", "X-Real-IP", "Forwarded"]) {
+      const result = await call({
+        Authorization: `Bearer ${primaryToken}`,
+        [name]: "203.0.113.8",
+      });
+      assert.equal(result.status, 403, name);
+      assert.equal(Object.hasOwn(result.json, "updateWritesEnabled"), false);
+    }
+  });
+
+  it("rejects a missing session", async () => {
+    const anonymous = await call();
+    assert.equal(anonymous.status, 401);
+    const missing = await call({ Authorization: "Bearer not-a-token" });
+    assert.equal(missing.status, 401);
+  });
+
+  it("rejects a non-primary admin", async () => {
+    const regular = await call({ Authorization: `Bearer ${regularToken}` });
+    assert.equal(regular.status, 403);
   });
 });
