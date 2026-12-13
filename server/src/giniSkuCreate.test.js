@@ -15,17 +15,19 @@ import { PlatformTaxonomyConfig } from "./models/PlatformTaxonomyConfig.js";
 import { GiniSyncSendState } from "./models/GiniSyncSendState.js";
 import { GiniSkuCreateAttempt } from "./models/GiniSkuCreateAttempt.js";
 import { GiniSkuCreatePreview } from "./models/GiniSkuCreatePreview.js";
-import { GINI_CATEGORIES_PATH, GINI_PING_PATH } from "./utils/giniSigner.js";
+import { GINI_CATEGORIES_PATH, GINI_PING_PATH, canonicalMultipartBody, signGiniRequest } from "./utils/giniSigner.js";
 import { GINI_DEFAULT_BASE_URL, setGiniFetch } from "./services/giniConnection.js";
 import { setGiniMediaFetch } from "./services/giniSyncOne.js";
 import {
   assessGiniMerchantIdentity,
   existingGiniWriteGatesEnabled,
   GINI_APPROVED_CREATE_PIN,
+  GINI_BLOCKED_CREATE_PILOT,
   giniSkuCreateAttemptIndexesEnforced,
   giniSkuCreatePreviewIndexesEnforced,
   giniSkuCreateWritesEnabled,
   isApprovedCreateTarget,
+  isBlockedCreatePilot,
 } from "./services/giniSkuCreate.js";
 import { classifyGiniBulk } from "./utils/giniSyncEvaluate.js";
 import { GINI_HISTORICAL_HOLD_SKUS, GINI_REFERENCE_SKUS, isGiniHistoricalHoldSku } from "./utils/giniHistoricalHold.js";
@@ -40,11 +42,13 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-sku-create-test-secret"
 
 const SECRET = "sku-create-secret-not-for-output";
 const CLIENT_ID = "1423abcd2bee";
-const CANDIDATE_ID = "6ac61c73d59261fbdd385beb";
-const CANDIDATE_SKU = "11819";
-const STORE_PRICE = 2250;
-const GINI_SELLING_PRICE = 2750;
-const APPROVED_COMMISSION_PERCENT = 22.22;
+const CANDIDATE_ID = "6ab76c9bf5a4cb275fae3e9d";
+const CANDIDATE_SKU = "8096";
+const LOCKED_ID = "6ac61c73d59261fbdd385beb";
+const LOCKED_SKU = "11819";
+const STORE_PRICE = 3250;
+const GINI_SELLING_PRICE = 3750;
+const APPROVED_COMMISSION_PERCENT = 15.38;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00]);
 const LIVE_TREE = {
   data: [{ id: 16, name: "Home", slug: "home", is_active: 1, subcategories: [{ id: 88, name: "Blenders", slug: "blenders", is_active: 1 }] }],
@@ -203,7 +207,7 @@ async function call(method, urlPath, { body, auth = true } = {}) {
   return { status: response.status, json, raw: JSON.stringify(json) };
 }
 
-function simpleVariant(stockQuantity = 65, images = [{ url: "/uploads/products/patch.webp", isMain: true }]) {
+function simpleVariant(stockQuantity = 13, images = [{ url: "/uploads/products/patch.webp", isMain: true }]) {
   return [{ color: { en: "black", ar: "", ku: "" }, images, sizes: [{ size: "one", stockQuantity }] }];
 }
 
@@ -298,21 +302,39 @@ describe("GINI historical hold and SKU-scoped gates", () => {
     const source = fs.readFileSync(new URL("./services/giniSkuCreate.js", import.meta.url), "utf8");
     assert.equal(source.includes("ZJP00.000BK"), false);
     assert.equal(source.includes("6aae476f023c0be610d48024"), false);
+    assert.deepEqual(GINI_BLOCKED_CREATE_PILOT, {
+      sku: LOCKED_SKU,
+      productId: LOCKED_ID,
+    });
     assert.deepEqual(GINI_APPROVED_CREATE_PIN, {
-      sku: "11819",
-      productId: "6ac61c73d59261fbdd385beb",
-      price: 2750,
-      quantity: 65,
+      sku: "8096",
+      productId: "6ab76c9bf5a4cb275fae3e9d",
+      price: 3750,
+      quantity: 13,
       categoryId: 16,
       subcategoryId: 88,
       imageCount: 1,
       isVisible: 0,
     });
-    assert.equal(isApprovedCreateTarget("11819", "6ac61c73d59261fbdd385beb"), true);
-    assert.equal(isApprovedCreateTarget("11820", "6ac61c73d59261fbdd385beb"), false);
-    assert.equal(isApprovedCreateTarget("11819", "6ac61c73d59261fbdd385bea"), false);
+    assert.equal(isApprovedCreateTarget("8096", "6ab76c9bf5a4cb275fae3e9d"), true);
+    assert.equal(isApprovedCreateTarget(" 8096 ", "6ab76c9bf5a4cb275fae3e9d"), true);
+    assert.equal(isApprovedCreateTarget("8096", "6ab76c9bf5a4cb275fae3e9e"), false);
+    assert.equal(isApprovedCreateTarget("8097", "6ab76c9bf5a4cb275fae3e9d"), false);
+    assert.equal(isApprovedCreateTarget("11819", "6ac61c73d59261fbdd385beb"), false);
+    assert.equal(isApprovedCreateTarget(" 11819 ", "6ab76c9bf5a4cb275fae3e9d"), false);
+    assert.equal(isApprovedCreateTarget("8096", "6AC61C73D59261FBDD385BEB"), false);
+    assert.equal(isApprovedCreateTarget("OTHER", "other-product"), false);
+    assert.equal(isBlockedCreatePilot("11819", "6ab76c9bf5a4cb275fae3e9d"), true);
+    assert.equal(isBlockedCreatePilot(" 11819 ", "6ab76c9bf5a4cb275fae3e9d"), true);
+    assert.equal(isBlockedCreatePilot("8096", " 6ac61c73d59261fbdd385beb "), true);
+    assert.equal(isBlockedCreatePilot("8096", "6AC61C73D59261FBDD385BEB"), true);
+    assert.equal(isBlockedCreatePilot("8096", "6ab76c9bf5a4cb275fae3e9d"), false);
     assert.equal(applyCommissionRate(STORE_PRICE, APPROVED_COMMISSION_PERCENT), GINI_SELLING_PRICE);
-    assert.notEqual(applyCommissionRate(STORE_PRICE, 10), GINI_SELLING_PRICE);
+    assert.notEqual(applyCommissionRate(STORE_PRICE, 0), GINI_SELLING_PRICE);
+    const previewFn = source.indexOf("export async function previewGiniSkuCreate");
+    const sendFn = source.indexOf("export async function sendGiniSkuCreate");
+    assert.equal(source.indexOf("refuseBlockedCreatePilot", previewFn) < source.indexOf("isApprovedCreateTarget", previewFn), true);
+    assert.equal(source.indexOf("refuseBlockedCreatePilot", sendFn) < source.indexOf("isApprovedCreateTarget", sendFn), true);
     assert.equal(source.includes("partnerPricePreview"), true);
     assert.equal(source.includes(String(APPROVED_COMMISSION_PERCENT)), false);
     assert.equal(source.includes("process.env"), false);
@@ -568,10 +590,10 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     assert.equal(preview.json.sku, CANDIDATE_SKU);
     assert.equal(preview.json.productId, CANDIDATE_ID);
     assert.equal(preview.json.remote.code, "verified_missing");
-    assert.equal(preview.json.payloadPreview.sku, "11819");
+    assert.equal(preview.json.payloadPreview.sku, "8096");
     assert.equal(product.price, STORE_PRICE);
     assert.equal(preview.json.payloadPreview.price, GINI_SELLING_PRICE);
-    assert.equal(preview.json.payloadPreview.quantity, 65);
+    assert.equal(preview.json.payloadPreview.quantity, 13);
     assert.equal(preview.json.payloadPreview.category_id, 16);
     assert.equal(preview.json.payloadPreview.subcategory_id, 88);
     assert.equal(preview.json.payloadPreview.is_visible, 0);
@@ -621,7 +643,7 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     assert.equal(calls.some((item) => item.url.includes("/products")), false);
     await Product.deleteMany({});
     calls = [];
-    const renamed = await makeProduct({ _id: CANDIDATE_ID, itemCode: "NOT-11819" });
+    const renamed = await makeProduct({ _id: CANDIDATE_ID, itemCode: "NOT-8096" });
     const identity = await previewOf(renamed, CANDIDATE_SKU);
     assert.equal(identity.status, 409);
     assert.equal(identity.json.code, "sku_identity_conflict");
@@ -738,7 +760,21 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     assert.equal(postedSku(posts()[0].options), CANDIDATE_SKU);
     assert.equal(formField(posts()[0].options, "is_visible"), "0");
     assert.equal(formField(posts()[0].options, "price"), String(GINI_SELLING_PRICE));
-    assert.equal(formField(posts()[0].options, "quantity"), "65");
+    assert.equal(formField(posts()[0].options, "quantity"), "13");
+    assert.equal(posts()[0].options.headers["X-SIGNATURE-VERSION"], "2");
+    const multipartBody = await canonicalMultipartBody(posts()[0].options.body);
+    const signed = signGiniRequest({
+      method: "POST",
+      path: GINI_PRODUCTS_PATH,
+      query: "",
+      body: multipartBody,
+      timestamp: posts()[0].options.headers["X-TIMESTAMP"],
+      clientSecret: SECRET,
+    });
+    assert.equal(posts()[0].options.headers["X-SIGNATURE"], signed.signature);
+    assert.match(signed.body, /images%5B0%5D=/);
+    assert.equal(signed.body.includes("images%5B%5D"), false);
+    assert.equal(created.raw.includes(signed.signature), false);
     assert.equal(formField(posts()[0].options, "category_id"), "16");
     assert.equal(formField(posts()[0].options, "subcategory_id"), "88");
     assert.equal(formField(posts()[0].options, "security_stock"), String(GINI_SAFETY_STOCK));
@@ -906,9 +942,9 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     }
     await expectMismatch({ price: 2000 });
     await expectMismatch({ variants: simpleVariant(10) });
-    await expectMismatch({ variants: simpleVariant(65, []) });
+    await expectMismatch({ variants: simpleVariant(13, []) });
     await expectMismatch({
-      variants: simpleVariant(65, [
+      variants: simpleVariant(13, [
         { url: "/uploads/products/patch.webp", isMain: true },
         { url: "/uploads/products/other.webp", isMain: false },
       ]),
@@ -993,7 +1029,7 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
   it("fails closed when commission no longer produces the approved Gini price", async () => {
     const product = await makeProduct({ _id: CANDIDATE_ID });
     assert.equal(product.price, STORE_PRICE);
-    await Commission.updateOne({ partner: "gini", scope: "all" }, { $set: { percentage: 10 } });
+    await Commission.updateOne({ partner: "gini", scope: "all" }, { $set: { percentage: 30 } });
     calls = [];
     const changed = await previewOf(product);
     assert.equal(changed.status, 409);
@@ -1010,19 +1046,61 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     assert.equal(calls.some((item) => item.url.includes("/products")), false);
   });
 
+  it("refuses SKU 11819 before any Gini read and leaves its uncertain attempt unchanged", async () => {
+    const locked = await GiniSkuCreateAttempt.create({
+      skuKey: LOCKED_SKU,
+      productId: LOCKED_ID,
+      sku: LOCKED_SKU,
+      status: "uncertain",
+      errorCode: "gini_create_failed",
+      httpStatus: 401,
+      giniProductId: "",
+    });
+    const requests = [
+      { sku: LOCKED_SKU, productId: LOCKED_ID },
+      { sku: " 11819 ", productId: CANDIDATE_ID },
+      { sku: CANDIDATE_SKU, productId: "6AC61C73D59261FBDD385BEB" },
+      { sku: LOCKED_SKU, productId: CANDIDATE_ID },
+    ];
+    for (const body of requests) {
+      calls = [];
+      const preview = await call("POST", "/api/admin/platforms/gini/sku-create/preview", { body });
+      assert.equal(preview.status, 409);
+      assert.equal(preview.json.code, "create_pilot_refused");
+      assert.equal(calls.some((item) => item.url.includes("/products")), false);
+      enableSkuGates();
+      const sent = await call("POST", "/api/admin/platforms/gini/sku-create/send", {
+        body: { ...body, confirm: true, expectedCount: 1, previewToken: "none" },
+      });
+      assert.equal(sent.status, 409);
+      assert.equal(sent.json.code, "create_pilot_refused");
+      assert.equal(posts().length, 0);
+      clearGates();
+    }
+    const after = await GiniSkuCreateAttempt.findById(locked._id).lean();
+    assert.equal(after.status, "uncertain");
+    assert.equal(after.errorCode, "gini_create_failed");
+    assert.equal(after.httpStatus, 401);
+    assert.equal(after.giniProductId, "");
+    assert.equal(after.skuKey, LOCKED_SKU);
+    assert.equal(after.productId, LOCKED_ID);
+  });
+
   it("rejects a duplicate lock and an unauthenticated send", async () => {
     await GiniSkuCreateAttempt.create({
-      skuKey: "11819",
-      productId: CANDIDATE_ID,
-      sku: CANDIDATE_SKU,
-      status: "in_progress",
+      skuKey: LOCKED_SKU,
+      productId: LOCKED_ID,
+      sku: LOCKED_SKU,
+      status: "uncertain",
+      errorCode: "gini_create_failed",
+      httpStatus: 401,
     });
     await assert.rejects(
       () =>
         GiniSkuCreateAttempt.create({
-          skuKey: "11819",
+          skuKey: LOCKED_SKU,
           productId: "6aae476f023c0be610d48025",
-          sku: CANDIDATE_SKU,
+          sku: LOCKED_SKU,
           status: "in_progress",
         }),
       (err) => err?.code === 11000
@@ -1031,7 +1109,7 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
       () =>
         GiniSkuCreateAttempt.create({
           skuKey: "other-sku",
-          productId: CANDIDATE_ID,
+          productId: LOCKED_ID,
           sku: "OTHER-SKU",
           status: "uncertain",
         }),

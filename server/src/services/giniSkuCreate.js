@@ -27,15 +27,25 @@ import { findExistingGiniProduct } from "./giniSkuLookup.js";
 import { buildGiniCreateForm, downloadGiniProductImage } from "./giniSyncOne.js";
 
 /**
- * Frozen CREATE pilot. Only this SKU and Brown Store product can be sent.
+ * First CREATE pilot. An uncertain attempt already exists for this pair.
+ * Preview and send refuse either identifier. Nothing here deletes or rewrites that attempt.
+ * No environment variable selects or bypasses this block.
+ */
+export const GINI_BLOCKED_CREATE_PILOT = Object.freeze({
+  sku: "11819",
+  productId: "6ac61c73d59261fbdd385beb",
+});
+
+/**
+ * The only CREATE pilot that may be previewed or sent.
  * No environment variable selects or bypasses this target.
  */
 export const GINI_APPROVED_CREATE_PIN = Object.freeze({
-  sku: "11819",
-  productId: "6ac61c73d59261fbdd385beb",
+  sku: "8096",
+  productId: "6ab76c9bf5a4cb275fae3e9d",
   // Gini selling price. This must equal partnerPricePreview, which keeps the existing commission calculation.
-  price: 2750,
-  quantity: 65,
+  price: 3750,
+  quantity: 13,
   categoryId: 16,
   subcategoryId: 88,
   imageCount: 1,
@@ -57,11 +67,22 @@ function fail(code, status = 409) {
   throw new GiniSkuCreateError(blockerMessage(code), { status, code });
 }
 
+export function isBlockedCreatePilot(sku, productId) {
+  const skuKey = giniSkuKey(sku);
+  const product = String(productId ?? "").trim().toLowerCase();
+  return skuKey === giniSkuKey(GINI_BLOCKED_CREATE_PILOT.sku) || product === GINI_BLOCKED_CREATE_PILOT.productId;
+}
+
 export function isApprovedCreateTarget(sku, productId) {
+  if (isBlockedCreatePilot(sku, productId)) return false;
   return (
     normalizeGiniItemCode(sku) === GINI_APPROVED_CREATE_PIN.sku &&
     String(productId || "") === GINI_APPROVED_CREATE_PIN.productId
   );
+}
+
+function refuseBlockedCreatePilot(sku, productId) {
+  if (isBlockedCreatePilot(sku, productId)) fail("create_pilot_refused", 409);
 }
 
 function exactInteger(value) {
@@ -260,6 +281,7 @@ function blockedPreview(productId, sku, code, extra = {}) {
 
 async function assertApprovedLocalFields(doc, sku, productIdText) {
   const pin = GINI_APPROVED_CREATE_PIN;
+  refuseBlockedCreatePilot(sku, productIdText);
   if (sku !== pin.sku || productIdText !== pin.productId) fail("create_pilot_refused", 409);
   const resolved = toResolvedProduct(doc);
   const rules = await Commission.find({ partner: "gini", isActive: { $ne: false } }).lean();
@@ -281,6 +303,7 @@ async function assertApprovedLocalFields(doc, sku, productIdText) {
 }
 
 async function inspectCandidate(productId, requestedSku) {
+  refuseBlockedCreatePilot(requestedSku, productId);
   if (!isApprovedCreateTarget(requestedSku, productId)) fail("create_pilot_refused", 409);
   const doc = await loadProduct(productId);
   if (!doc) fail("product_not_found", 404);
@@ -342,6 +365,7 @@ function readyToCreate(inspection) {
 }
 
 export async function previewGiniSkuCreate({ sku, productId } = {}) {
+  refuseBlockedCreatePilot(sku, productId);
   if (!isApprovedCreateTarget(sku, productId)) fail("create_pilot_refused", 409);
   if (createPilotForeignWritesEnabled()) fail("existing_write_gates_must_stay_off", 409);
   const inspection = await inspectCandidate(productId, sku);
@@ -421,6 +445,7 @@ async function confirmCreatedProduct(sku, createdId) {
 }
 
 export async function sendGiniSkuCreate({ sku, productId, confirm = false, previewToken = "", expectedCount } = {}) {
+  refuseBlockedCreatePilot(sku, productId);
   if (confirm !== true) fail("confirm_required", 400);
   if (expectedCount !== 1) fail("expected_count_required", 400);
   if (!isApprovedCreateTarget(sku, productId)) fail("create_pilot_refused", 409);
