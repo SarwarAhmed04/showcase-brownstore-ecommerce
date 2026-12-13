@@ -1043,7 +1043,7 @@ async function postCreate(doc, evaluation, shared) {
   const form = buildGiniCreateForm(evaluation.payloadPreview, files);
   let response;
   try {
-    // Verified GINI create signs an empty body and does not use an Idempotency-Key.
+    // GINI create signs the multipart form with signature version 2 and does not use an Idempotency-Key.
     response = await performGiniRequest({ method: "POST", path: GINI_PRODUCTS_PATH, form });
   } catch (err) {
     const recovered = await recoverSku(evaluation.sku, shared);

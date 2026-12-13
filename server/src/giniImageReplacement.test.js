@@ -17,7 +17,7 @@ import { GiniProductUpdateLock } from "./models/GiniProductUpdateLock.js";
 import { GiniSyncJob } from "./models/GiniSyncJob.js";
 import { GiniSyncProductResult } from "./models/GiniSyncProductResult.js";
 import { GiniSyncSendState } from "./models/GiniSyncSendState.js";
-import { GINI_CATEGORIES_PATH, GINI_PING_PATH, signGiniRequest } from "./utils/giniSigner.js";
+import { GINI_CATEGORIES_PATH, GINI_PING_PATH, canonicalMultipartBody, signGiniRequest } from "./utils/giniSigner.js";
 import { normalizeGiniCategories } from "./utils/giniCategoryTree.js";
 import { GINI_DEFAULT_BASE_URL, getGiniConnectionPublic, saveGiniConnection, setGiniFetch, testGiniConnection } from "./services/giniConnection.js";
 import { setGiniMediaFetch } from "./services/giniSyncOne.js";
@@ -574,7 +574,7 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal((await GiniSyncSendState.findOne({ sku: "IMG-BASE" }).lean()).payloadHash, planned.hash);
   });
 
-  it("signs one POST with an empty body and sends the exact live URL plus one file", async () => {
+  it("signs one version 2 POST from the live URL and the transmitted file", async () => {
     enableImageWrites();
     const { product, planned } = await stage("IMG-ONE", [OLD, OTHER]);
     remote.get(giniSkuKey("IMG-ONE")).nextImages = [OTHER, NEW];
@@ -604,14 +604,21 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(post.method, "POST");
     assert.equal(headerValue(post.headers, "content-type"), "");
     assert.equal(headerValue(post.headers, "idempotency-key"), "");
+    const entries = [...post.body.entries()];
+    const filePart = entries.find((entry) => entry[0] === "images[]")?.[1];
+    const fileHash = crypto.createHash("sha256").update(Buffer.from(await filePart.arrayBuffer())).digest("hex");
+    const multipartBody = await canonicalMultipartBody(post.body);
     const signed = signGiniRequest({
       method: "POST",
       path: new URL(post.url).pathname,
-      body: "",
+      query: "",
+      body: multipartBody,
       timestamp: headerValue(post.headers, "x-timestamp"),
       clientSecret: SECRET,
     });
     assert.equal(headerValue(post.headers, "x-signature"), signed.signature);
+    assert.equal(headerValue(post.headers, "x-signature-version"), "2");
+    assert.equal(multipartBody.includes(`images%5B0%5D=${fileHash}`), true);
     const putSignature = signGiniRequest({
       method: "PUT",
       path: signed.path,
@@ -620,7 +627,6 @@ describe("GINI image replacement", { concurrency: 1, timeout: 120000 }, () => {
       clientSecret: SECRET,
     });
     assert.notEqual(signed.signature, putSignature.signature);
-    const entries = [...post.body.entries()];
     assert.deepEqual(
       entries.map((entry) => entry[0]),
       ["_method", "delete_images[]", "images[]"]

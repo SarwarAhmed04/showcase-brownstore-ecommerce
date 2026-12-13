@@ -2,6 +2,7 @@ import { decryptApiKey, encryptApiKey } from "../utils/partnerAuth.js";
 import {
   GINI_CATEGORIES_PATH,
   GINI_PING_PATH,
+  canonicalMultipartBody,
   giniAuthHeaders,
   giniTimestampSeconds,
   signGiniRequest,
@@ -356,6 +357,7 @@ async function giniGet(baseUrl, path, { clientId, clientSecret, timeoutMs, query
   const signed = signGiniRequest({
     method: "GET",
     path,
+    query,
     body: "",
     timestamp,
     clientSecret,
@@ -391,8 +393,8 @@ async function giniGet(baseUrl, path, { clientId, clientSecret, timeoutMs, query
 }
 
 /**
- * Signed GINI request. Multipart callers must pass the form separately:
- * the signature always uses an empty body, matching the GINI file-upload rule.
+ * Signed GINI request. GET and DELETE sign an empty body.
+ * Multipart callers pass the form that is sent. Its text fields and file hashes are the signed body.
  */
 export async function performGiniRequest({
   method = "GET",
@@ -410,10 +412,13 @@ export async function performGiniRequest({
     throw new GiniConnectionError("Connect GINI API first", { status: 409, code: "connection_required" });
   }
   const verb = String(method || "GET").trim().toUpperCase();
+  const sendsForm = verb !== "GET" && verb !== "DELETE" && form;
+  const multipartBody = sendsForm ? await canonicalMultipartBody(form) : "";
   const signed = signGiniRequest({
     method: verb,
     path,
-    body: "",
+    query,
+    body: multipartBody,
     timestamp: giniTimestampSeconds(),
     clientSecret: config.clientSecret,
   });
@@ -461,8 +466,8 @@ export async function performGiniRequest({
 }
 
 /**
- * Signed JSON PUT or PATCH. The raw body string is sent unchanged and is included in the HMAC.
- * Create uploads stay on performGiniRequest, which signs an empty multipart body.
+ * Signed JSON PUT or PATCH. The raw body string is sent unchanged and is the signed body.
+ * Create uploads stay on performGiniRequest, which signs the multipart form that is sent.
  */
 export async function performGiniJsonRequest({ method = "PUT", path, rawBody, timeoutMs = DEFAULT_TIMEOUT_MS, resolvedConfig = null } = {}) {
   const verb = String(method || "").trim().toUpperCase();
@@ -489,6 +494,7 @@ export async function performGiniJsonRequest({ method = "PUT", path, rawBody, ti
   const signed = signGiniRequest({
     method: verb,
     path,
+    query: "",
     body,
     timestamp: giniTimestampSeconds(),
     clientSecret: config.clientSecret,

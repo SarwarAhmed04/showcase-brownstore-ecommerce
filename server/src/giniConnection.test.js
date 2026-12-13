@@ -117,7 +117,7 @@ describe("GINI API connection", { concurrency: 1 }, () => {
     await PlatformTaxonomyConfig.deleteMany({ partner: "gini" });
   });
 
-  it("signs METHOD + PATH + empty GET body + TIMESTAMP as lowercase HMAC-SHA256", () => {
+  it("signs version 2 GET as METHOD + PATH + ? + QUERY + empty body + TIMESTAMP", () => {
     const timestamp = "1739270400";
     const signed = signGiniRequest({
       method: "get",
@@ -126,20 +126,24 @@ describe("GINI API connection", { concurrency: 1 }, () => {
       timestamp,
       clientSecret: SECRET,
     });
-    const signingString = `GET${GINI_PING_PATH}${timestamp}`;
+    const signingString = `GET${GINI_PING_PATH}?page=2${timestamp}`;
     const expected = crypto.createHmac("sha256", SECRET).update(signingString).digest("hex");
     assert.equal(signed.method, "GET");
     assert.equal(signed.path, GINI_PING_PATH);
+    assert.equal(signed.query, "page=2");
     assert.equal(signed.body, "");
+    assert.equal(signed.signatureVersion, "2");
     assert.equal(signed.path.includes("merchant.gini.iq"), false);
     assert.equal(signed.path.includes("?"), false);
+    assert.equal(signingString.includes("?"), true);
     assert.equal(giniRequestPath("/api/v2.0/third-party/ping?page=2#x"), GINI_PING_PATH);
     assert.equal(signed.signature, expected);
+    assert.notEqual(signed.signature, crypto.createHmac("sha256", SECRET).update(`GET${GINI_PING_PATH}${timestamp}`).digest("hex"));
     assert.match(signed.signature, /^[0-9a-f]+$/);
     assert.equal(signed.signature, signed.signature.toLowerCase());
   });
 
-  it("keeps a future JSON body exact and still excludes the host and query", () => {
+  it("keeps a JSON body exact and signs the canonical query after the question mark", () => {
     const body = "{\"name\":\"Cup\"}";
     const signed = signGiniRequest({
       method: "POST",
@@ -150,10 +154,12 @@ describe("GINI API connection", { concurrency: 1 }, () => {
     });
     const expected = crypto
       .createHmac("sha256", SECRET)
-      .update(`POST/api/v2.0/third-party/products${body}1739270401`)
+      .update(`POST/api/v2.0/third-party/products?dry=1${body}1739270401`)
       .digest("hex");
     assert.equal(signed.body, body);
+    assert.equal(signed.query, "dry=1");
     assert.equal(signed.path, "/api/v2.0/third-party/products");
+    assert.equal(signed.path.includes("merchant.gini.iq"), false);
     assert.equal(signed.signature, expected);
   });
 
@@ -313,16 +319,19 @@ describe("GINI API connection", { concurrency: 1 }, () => {
         assert.notEqual(entry.headers["X-TIMESTAMP"], "1");
         assert.match(entry.headers["X-SIGNATURE"], /^[0-9a-f]+$/);
         assert.notEqual(entry.headers["X-SIGNATURE"], "deadbeef");
+        assert.equal(entry.headers["X-SIGNATURE-VERSION"], "2");
         assert.ok(entry.headers["User-Agent"]);
         const signed = signGiniRequest({
           method: "GET",
           path: new URL(entry.url).pathname,
+          query: new URL(entry.url).search,
           body: "",
           timestamp: entry.headers["X-TIMESTAMP"],
           clientSecret: SECRET,
         });
         assert.equal(entry.headers["X-SIGNATURE"], signed.signature);
         assert.equal(response.raw.includes(signed.signature), false);
+        assert.equal(logs.some((line) => line.includes(signed.signature)), false);
         const values = Object.values(entry.headers);
         assert.equal(values.includes(SECRET), false);
         assert.equal(Object.keys(entry.headers).some((key) => /secret/i.test(key)), false);

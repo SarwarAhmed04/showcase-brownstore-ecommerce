@@ -102,6 +102,7 @@ describe("KE20 one-variant stock PATCH", () => {
     const empty = signGiniRequest({ method: "PATCH", path: PATH, body: "", timestamp: captured[0].headers["X-TIMESTAMP"], clientSecret: "secret" });
     const asPut = signGiniRequest({ method: "PUT", path: PATH, body: KE20_STOCK_PATCH_RAW_BODY, timestamp: captured[0].headers["X-TIMESTAMP"], clientSecret: "secret" });
     assert.equal(captured[0].headers["X-SIGNATURE"], signed.signature);
+    assert.equal(captured[0].headers["X-SIGNATURE-VERSION"], "2");
     assert.notEqual(signed.signature, empty.signature);
     assert.notEqual(signed.signature, asPut.signature);
     await assert.rejects(

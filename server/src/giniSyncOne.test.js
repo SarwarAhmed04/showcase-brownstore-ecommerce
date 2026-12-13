@@ -16,7 +16,7 @@ import { GiniSkuCreateAttempt } from "./models/GiniSkuCreateAttempt.js";
 import { GiniSyncOneAudit } from "./models/GiniSyncOneAudit.js";
 import { GiniSyncOnePreview } from "./models/GiniSyncOnePreview.js";
 import { applyCommissionRate } from "./utils/commission.js";
-import { GINI_CATEGORIES_PATH, GINI_PING_PATH, signGiniRequest } from "./utils/giniSigner.js";
+import { GINI_CATEGORIES_PATH, GINI_PING_PATH, canonicalMultipartBody, signGiniRequest } from "./utils/giniSigner.js";
 import { GINI_DEFAULT_BASE_URL, setGiniFetch } from "./services/giniConnection.js";
 import { setGiniMediaFetch } from "./services/giniSyncOne.js";
 import {
@@ -548,7 +548,7 @@ describe("GINI Sync 1 preview and send", { concurrency: 1 }, () => {
     assert.equal(rule.percentage, 10);
   });
 
-  it("rebuilds price, stock, and mapping on send and posts multipart with an empty-body signature", async () => {
+  it("rebuilds price, stock, and mapping on send and posts multipart with a version 2 signature", async () => {
     await connectGini();
     const product = await makeProduct();
     await mapCollection();
@@ -592,15 +592,20 @@ describe("GINI Sync 1 preview and send", { concurrency: 1 }, () => {
     assert.equal(post.url.endsWith(GINI_PRODUCTS_PATH), true);
     assert.equal(post.options.body instanceof FormData, true);
     assert.equal(post.options.headers["Content-Type"], undefined);
+    const multipartBody = await canonicalMultipartBody(post.options.body);
     const signed = signGiniRequest({
       method: "POST",
       path: GINI_PRODUCTS_PATH,
-      body: "",
+      query: "",
+      body: multipartBody,
       timestamp: post.options.headers["X-TIMESTAMP"],
       clientSecret: SECRET,
     });
     assert.equal(post.options.headers["X-SIGNATURE"], signed.signature);
-    assert.equal(signed.body, "");
+    assert.equal(post.options.headers["X-SIGNATURE-VERSION"], "2");
+    assert.equal(signed.query, "");
+    assert.match(signed.body, /images%5B0%5D=/);
+    assert.equal(signed.body.includes("images%5B%5D"), false);
     assert.equal(signed.path, GINI_PRODUCTS_PATH);
     assert.equal(
       Object.keys(post.options.headers).some((name) => name.toLowerCase() === "idempotency-key"),

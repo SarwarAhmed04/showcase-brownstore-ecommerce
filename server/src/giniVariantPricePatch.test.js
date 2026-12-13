@@ -196,6 +196,7 @@ describe("KE20 sequential price PATCH", () => {
     const signed = signGiniRequest({ method: "PATCH", path: KE20_PRICE_PATCH_PATH, body: KE20_BLUE_PRICE_PATCH_RAW_BODY, timestamp: captured[0].headers["X-TIMESTAMP"], clientSecret: "secret" });
     const empty = signGiniRequest({ method: "PATCH", path: KE20_PRICE_PATCH_PATH, body: "", timestamp: captured[0].headers["X-TIMESTAMP"], clientSecret: "secret" });
     assert.equal(captured[0].headers["X-SIGNATURE"], signed.signature);
+    assert.equal(captured[0].headers["X-SIGNATURE-VERSION"], "2");
     assert.notEqual(signed.signature, empty.signature);
     setGiniFetch(null);
     await assert.rejects(

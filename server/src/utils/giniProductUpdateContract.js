@@ -7,9 +7,9 @@ import { GINI_PRODUCTS_PATH, giniSkuKey, normalizeGiniItemCode } from "./giniSyn
  * "Gini API v2 - Third Party" Postman collection:
  * PUT /api/v2.0/third-party/products/{sku} is a partial JSON update.
  * Every documented field is optional. {sku} resolves a SKU or a numeric id.
- * JSON requests sign METHOD + PATH + the exact raw body + TIMESTAMP.
+ * JSON requests sign METHOD + PATH + "?" + the exact raw body + TIMESTAMP.
  * Price and quantity stay on a signed JSON PUT.
- * One image replacement is a separate multipart POST signed with an empty body:
+ * One image replacement is a separate multipart POST signed as version 2:
  * _method=PUT, delete_images[] is the exact live image URL, and images[] is one file.
  * Success for a field update is HTTP 200 with data.id and data.sku. There is no Idempotency-Key.
  */

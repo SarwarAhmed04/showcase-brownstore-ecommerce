@@ -551,7 +551,8 @@ describe("GINI update contract helpers", () => {
     });
     assert.equal(signed.method, "POST");
     assert.equal(signed.body, "");
-    assert.equal(signed.signature, crypto.createHmac("sha256", SECRET).update(`POST${signed.path}1700000000`).digest("hex"));
+    assert.equal(signed.signature, crypto.createHmac("sha256", SECRET).update(`POST${signed.path}?1700000000`).digest("hex"));
+    assert.equal(signed.signatureVersion, "2");
     const asPut = signGiniRequest({
       method: "PUT",
       path: signed.path,
