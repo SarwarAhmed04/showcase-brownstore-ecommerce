@@ -32,13 +32,18 @@ import {
   assessGiniImageChange,
   classifyGiniImageReplacement,
   approvedPinRemoteContract,
+  approvedPriceQuantityContract,
   describeApprovedUpdatePin,
   explainGiniPriceQuantityChange,
   giniApprovedPinChanges,
   giniPartialUpdateBody,
   pinnedProductMismatch,
   readGiniProductSnapshot,
+  GINI_APPROVED_PRICE_QUANTITY_PIN,
   GINI_APPROVED_UPDATE_PIN,
+  GINI_BLOCKED_PILOT_UPDATE,
+  GINI_COMPLETED_PILOT_UPDATE,
+  GINI_HISTORICAL_PILOT_UPDATE,
   GINI_CHANGED_SYNC_FIELDS,
   GINI_COMPLETED_TSF01_UPDATE,
   GINI_PUT_DOCUMENTED_FIELDS,
@@ -354,6 +359,28 @@ describe("GINI update contract helpers", () => {
     assert.equal(readGiniProductSnapshot({ status: 200, json: { data: { id: "595503", sku: "(TMODELT364GF01)", price: "29000", quantity: 1, is_visible: 0 } } }).ok, false);
     assert.equal(readGiniProductSnapshot({ status: 200, json: { data: { id: "595503", sku: "(TMODELT364GF01)", price: 29000, stock: 1, is_visible: 0 } } }).ok, false);
     assert.equal(readGiniProductSnapshot({ status: 200, json: { data: { id: "595503", sku: "(TMODELT364GF01)", price: 29000, quantity: 1, isVisible: 0 } } }).ok, false);
+    const quantityContract = approvedPriceQuantityContract();
+    assert.equal(quantityContract.ok, true);
+    assert.equal(quantityContract.sku, "ZJP00.000BK");
+    assert.equal(quantityContract.productId, "6aae476f023c0be610d48024");
+    assert.equal(quantityContract.giniProductId, "570278");
+    assert.equal(quantityContract.path, "/api/v2.0/third-party/products/570278");
+    assert.equal(quantityContract.rawBody, "{\"price\":51000,\"quantity\":7}");
+    assert.equal(quantityContract.rawBody.includes("is_visible"), false);
+    assert.equal(Object.hasOwn(GINI_APPROVED_PRICE_QUANTITY_PIN, "expectedVisibility"), false);
+    assert.equal(approvedPriceQuantityContract(GINI_APPROVED_UPDATE_PIN), null);
+    assert.equal(approvedPinRemoteContract(GINI_APPROVED_PRICE_QUANTITY_PIN), null);
+    const signedQuantity = signGiniRequest({
+      method: "PUT",
+      path: quantityContract.path,
+      body: quantityContract.rawBody,
+      timestamp: "1700000000",
+      clientSecret: SECRET,
+    });
+    assert.equal(signedQuantity.signatureVersion, "2");
+    assert.equal(signedQuantity.method, "PUT");
+    assert.equal(signedQuantity.path, "/api/v2.0/third-party/products/570278");
+    assert.equal(signedQuantity.body, "{\"price\":51000,\"quantity\":7}");
     const change = giniApprovedPinChanges(GINI_APPROVED_UPDATE_PIN, { price: 29000, quantity: 1 });
     assert.equal(change.ok, true);
     assert.equal(change.rawBody, "{\"price\":27000}");
@@ -1289,6 +1316,212 @@ describe("GINI changed sync", { concurrency: 1, timeout: 120000 }, () => {
       (err) => err.code === "completed_pilot_replay_refused"
     );
     assert.equal(puts().length, 0);
+  });
+
+  const QUANTITY_SKU = "ZJP00.000BK";
+  const QUANTITY_PRODUCT = "6aae476f023c0be610d48024";
+  const QUANTITY_GINI = "570278";
+  const QUANTITY_BODY = "{\"price\":51000,\"quantity\":7}";
+  const QUANTITY_CHANGES = [
+    { field: "price", old: 43250, new: 51000 },
+    { field: "quantity", old: 10, new: 7 },
+  ];
+
+  async function stageQuantityPilot(remoteOverrides = {}) {
+    enableUpdateWrites();
+    setGiniPilotLockForTests(true);
+    await makeProduct(QUANTITY_SKU, { _id: QUANTITY_PRODUCT, price: 51000, stock: 7 });
+    await GiniSyncSendState.create({
+      partner: "gini",
+      productId: QUANTITY_PRODUCT,
+      sku: QUANTITY_SKU,
+      skuKey: giniSkuKey(QUANTITY_SKU),
+      giniProductId: QUANTITY_GINI,
+      payloadHash: "frozen-hash-not-advanced",
+      jobId: "existing-create",
+      confirmedAt: new Date(),
+    });
+    remote.set(giniSkuKey(QUANTITY_SKU), {
+      id: QUANTITY_GINI,
+      sku: QUANTITY_SKU,
+      price: 43250,
+      quantity: 10,
+      is_visible: 1,
+      ...remoteOverrides,
+    });
+    calls = [];
+  }
+
+  function startQuantityPilot(expectedChanges = QUANTITY_CHANGES) {
+    return startGiniChangedSync({ confirm: true, sku: QUANTITY_SKU, expectedChanges });
+  }
+
+  it("sends one price-and-quantity PUT to remote id 570278 and keeps the read visibility", async () => {
+    await stageQuantityPilot();
+    const updated = await startQuantityPilot();
+    assert.equal(updated.ok, true);
+    assert.equal(updated.sentToGini, 1);
+    assert.equal(updated.giniProductId, QUANTITY_GINI);
+    assert.equal(puts().length, 1);
+    assert.equal(puts()[0].body, QUANTITY_BODY);
+    assert.equal(String(puts()[0].body).includes("is_visible"), false);
+    assert.equal(puts()[0].url.endsWith("/api/v2.0/third-party/products/570278"), true);
+    assert.equal(puts()[0].url.includes(QUANTITY_SKU), false);
+    assert.equal(headerValue(puts()[0].headers, "X-SIGNATURE-VERSION"), "2");
+    assert.equal(calls.filter((item) => item.method === "PUT").length, 1);
+    const live = remote.get(giniSkuKey(QUANTITY_SKU));
+    assert.equal(live.price, 51000);
+    assert.equal(live.quantity, 7);
+    assert.equal(live.is_visible, 1);
+    assert.equal(live.id, QUANTITY_GINI);
+    const state = await GiniSyncSendState.findOne({ sku: QUANTITY_SKU }).lean();
+    assert.equal(state.payloadHash, "frozen-hash-not-advanced");
+    assert.equal(state.giniProductId, QUANTITY_GINI);
+    const audit = await GiniProductUpdateAudit.findOne({ sku: QUANTITY_SKU }).lean();
+    assert.equal(audit.confirmsPayloadHash, false);
+    assert.equal(audit.nextPayloadHash, "");
+    assert.equal(audit.method, "PUT");
+    assert.equal(audit.path, "/api/v2.0/third-party/products/570278");
+  });
+
+  it("refuses the price-and-quantity pilot for the wrong live values, commission, stock, owner, or send-state", async () => {
+    await stageQuantityPilot({ price: 40000 });
+    await assert.rejects(() => startQuantityPilot(), (err) => err.code === "pilot_live_price_mismatch");
+    assertNoPut();
+
+    await Product.deleteMany({});
+    await GiniSyncSendState.deleteMany({});
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    await stageQuantityPilot({ quantity: 4 });
+    await assert.rejects(() => startQuantityPilot(), (err) => err.code === "pilot_live_quantity_mismatch");
+    assertNoPut();
+
+    await Product.deleteMany({});
+    await GiniSyncSendState.deleteMany({});
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    await stageQuantityPilot();
+    await Commission.create({ partner: "gini", scope: "all", targetId: "*", percentage: 10, isActive: true });
+    await assert.rejects(() => startQuantityPilot(), (err) => err.code === "pilot_price_mismatch");
+    assertNoPut();
+
+    await Commission.deleteMany({});
+    await Product.updateOne({ _id: QUANTITY_PRODUCT }, { $set: { "variants.0.sizes.0.stockQuantity": 8 } });
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    await assert.rejects(() => startQuantityPilot(), (err) => err.code === "pilot_stock_mismatch");
+    assertNoPut();
+
+    await Product.updateOne({ _id: QUANTITY_PRODUCT }, { $set: { "variants.0.sizes.0.stockQuantity": 7 } });
+    await makeProduct(QUANTITY_SKU, { price: 51000, stock: 7 });
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    await assert.rejects(() => startQuantityPilot(), (err) => err.code === "duplicate_brownstore_sku");
+    assertNoPut();
+
+    await Product.deleteMany({ _id: { $ne: QUANTITY_PRODUCT } });
+    await GiniSyncSendState.updateOne({ productId: QUANTITY_PRODUCT }, { $set: { giniProductId: "111111" } });
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    await assert.rejects(() => startQuantityPilot(), (err) => err.code === "confirmed_send_id_mismatch");
+    assertNoPut();
+
+    await GiniSyncSendState.deleteMany({});
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    await assert.rejects(() => startQuantityPilot(), (err) => err.code === "confirmed_send_missing");
+    assertNoPut();
+  });
+
+  it("rejects every other SKU and does not replay a finished or uncertain pilot", async () => {
+    enableUpdateWrites();
+    setGiniPilotLockForTests(true);
+    for (const sku of ["11819", "8096", "EXCEL-1"]) {
+      await assert.rejects(
+        () => startGiniChangedSync({
+          confirm: true,
+          sku,
+          expectedChanges: QUANTITY_CHANGES,
+        }),
+        (err) => err.code === "pilot_sku_not_allowed" || err.code === "historical_pilot_replay_refused" || err.code === "completed_pilot_replay_refused" || err.code === "blocked_pilot_replay_refused"
+      );
+    }
+    for (const sku of [GINI_HISTORICAL_PILOT_UPDATE.sku, GINI_BLOCKED_PILOT_UPDATE.sku, GINI_COMPLETED_PILOT_UPDATE.sku, GINI_COMPLETED_TSF01_UPDATE.sku]) {
+      await assert.rejects(
+        () => startGiniChangedSync({ confirm: true, sku, expectedChanges: QUANTITY_CHANGES }),
+        (err) => err.code === "historical_pilot_replay_refused" || err.code === "blocked_pilot_replay_refused" || err.code === "completed_pilot_replay_refused"
+      );
+    }
+    await stageQuantityPilot();
+    await GiniProductUpdateAudit.create({
+      partner: "gini",
+      sku: QUANTITY_SKU,
+      skuKey: giniSkuKey(QUANTITY_SKU),
+      giniProductId: QUANTITY_GINI,
+      method: "PUT",
+      status: "uncertain",
+      requestSent: true,
+      confirmsPayloadHash: false,
+    });
+    calls = [];
+    await assert.rejects(() => startQuantityPilot(), (err) => err.code === "update_uncertain");
+    assertNoPut();
+  });
+
+  it("does not send the price-and-quantity pilot unless both update gates are true and foreign gates are off", async () => {
+    await stageQuantityPilot();
+    disableUpdateWrites();
+    process.env.GINI_UPDATE_WRITES_ENABLED = "true";
+    await assert.rejects(() => startQuantityPilot(), (err) => err.code === "update_writes_disabled");
+    assertNoPut();
+    enableUpdateWrites();
+    process.env.GINI_BULK_WRITES_ENABLED = "true";
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    await assert.rejects(() => startQuantityPilot(), (err) => err.code === "foreign_write_gate");
+    assertNoPut();
+    delete process.env.GINI_BULK_WRITES_ENABLED;
+  });
+
+  it("does not send a second PUT when the price-and-quantity confirmation is lost or mismatched", async () => {
+    await stageQuantityPilot();
+    putMode = "timeout";
+    const lost = await startQuantityPilot();
+    assert.equal(lost.ok, false);
+    assert.equal(lost.sentToGini, 1);
+    assert.equal(puts().length, 1);
+    assert.equal(remote.get(giniSkuKey(QUANTITY_SKU)).price, 43250);
+    assert.equal(remote.get(giniSkuKey(QUANTITY_SKU)).quantity, 10);
+    assert.equal((await GiniSyncSendState.findOne({ sku: QUANTITY_SKU }).lean()).payloadHash, "frozen-hash-not-advanced");
+
+    await Product.deleteMany({});
+    await GiniSyncSendState.deleteMany({});
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    await GiniProductUpdateAudit.deleteMany({});
+    await stageQuantityPilot();
+    putMode = "timeout-applied";
+    const recovered = await startQuantityPilot();
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.sentToGini, 1);
+    assert.equal(puts().length, 1);
+    assert.equal(remote.get(giniSkuKey(QUANTITY_SKU)).is_visible, 1);
+    assert.equal((await GiniSyncSendState.findOne({ sku: QUANTITY_SKU }).lean()).payloadHash, "frozen-hash-not-advanced");
+
+    await Product.deleteMany({});
+    await GiniSyncSendState.deleteMany({});
+    await GiniProductUpdateJob.deleteMany({});
+    await GiniProductUpdateLock.deleteMany({});
+    await GiniProductUpdateAudit.deleteMany({});
+    await stageQuantityPilot();
+    putMode = "visibility";
+    const drifted = await startQuantityPilot();
+    assert.equal(drifted.ok, false);
+    assert.equal(drifted.sentToGini, 1);
+    assert.equal(drifted.code, "pilot_live_visibility_mismatch");
+    assert.equal(puts().length, 1);
+    assert.equal(calls.filter((item) => item.method === "PUT").length, 1);
   });
 
   it("does not enable update gates in source or environment files", () => {

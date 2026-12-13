@@ -102,7 +102,7 @@ export const GINI_PILOT_ALLOWLIST = Object.freeze([
 export const GINI_PILOT_UPDATE = GINI_PILOT_ALLOWLIST[0];
 export const GINI_PILOT_UPDATE_BODY = GINI_PILOT_UPDATE.body;
 /**
- * The only SKU the locked update sender may change.
+ * The locked price-only pilot. It is not replaced by the price-and-quantity pilot.
  * This prepares one price change. It does not turn write gates on and does not send.
  * A completed pilot cannot be approved by filling this in: replay protection still refuses it.
  * quantity stays null so the PUT body omits quantity.
@@ -222,6 +222,58 @@ export function approvedPinRemoteContract(pin = giniApprovedUpdatePin()) {
     plannedPrice: 27000,
     expectedQuantity: pin.expectedQuantity,
     expectedVisibility: pin.expectedVisibility,
+    rawBody,
+    path,
+  };
+}
+
+/**
+ * The only price-and-quantity pilot. Visibility is not stored here:
+ * the sender reads it from the pre-PUT GET and must not write it.
+ */
+export const GINI_PRICE_QUANTITY_UPDATE_BODY = "{\"price\":51000,\"quantity\":7}";
+export const GINI_APPROVED_PRICE_QUANTITY_PIN = Object.freeze({
+  sku: "ZJP00.000BK",
+  productId: "6aae476f023c0be610d48024",
+  giniProductId: "570278",
+  currentPrice: 43250,
+  currentQuantity: 10,
+  price: 51000,
+  quantity: 7,
+});
+
+export function approvedPriceQuantityContract(pin = GINI_APPROVED_PRICE_QUANTITY_PIN) {
+  if (pin !== GINI_APPROVED_PRICE_QUANTITY_PIN) return null;
+  const id = pin.giniProductId;
+  const path = typeof id === "string" && /^[0-9]+$/.test(id) ? `${GINI_PRODUCTS_PATH}/${id}` : "";
+  const changes = [
+    { field: "price", old: pin.currentPrice, new: pin.price },
+    { field: "quantity", old: pin.currentQuantity, new: pin.quantity },
+  ];
+  const rawBody = giniPartialUpdateBody(changes);
+  const ok = pin.sku === "ZJP00.000BK"
+    && pin.productId === "6aae476f023c0be610d48024"
+    && id === "570278"
+    && path === `${GINI_PRODUCTS_PATH}/570278`
+    && pin.currentPrice === 43250
+    && pin.currentQuantity === 10
+    && pin.price === 51000
+    && pin.quantity === 7
+    && rawBody === GINI_PRICE_QUANTITY_UPDATE_BODY
+    && rawBody === "{\"price\":51000,\"quantity\":7}"
+    && !rawBody.includes("is_visible")
+    && !Object.hasOwn(pin, "expectedVisibility");
+  if (!ok) return { ok: false };
+  return {
+    ok: true,
+    sku: pin.sku,
+    productId: pin.productId,
+    giniProductId: id,
+    currentPrice: pin.currentPrice,
+    currentQuantity: pin.currentQuantity,
+    price: pin.price,
+    quantity: pin.quantity,
+    changes,
     rawBody,
     path,
   };
