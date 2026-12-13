@@ -11,7 +11,12 @@ import { User } from "./models/User.js";
 import { isPrimaryAdmin } from "./utils/adminUser.js";
 import { isRegularAdminPlatformBlocked } from "./utils/platformAccess.js";
 import { giniWriteGateRouter, sendGiniSkuCreateWriteGateStatus } from "./routes/giniWriteGateStatus.js";
-import { giniSkuCreateWriteGateStatus } from "./utils/giniSkuCreateGates.js";
+import {
+  GINI_SKU_CREATE_GATES_STARTUP,
+  formatGiniSkuCreateWriteGateStartupLine,
+  giniSkuCreateWriteGateStatus,
+} from "./utils/giniSkuCreateGates.js";
+import { GINI_WRITE_GATES_STARTUP, formatGiniWriteGateStartupLine } from "./utils/giniWriteGateStatus.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-sku-create-write-gate-test-secret";
 
@@ -225,6 +230,106 @@ describe("Gini CREATE write-gate status", () => {
       assert.equal(source.includes("startGini"), false);
       assert.equal(source.includes("launchGini"), false);
     }
+  });
+});
+
+describe("Gini CREATE startup gate log", () => {
+  const SECRET_SENTINEL = "sku-create-startup-sentinel";
+
+  function parsedLine(env) {
+    const line = formatGiniSkuCreateWriteGateStartupLine(env);
+    assert.match(line, /^GINI_SKU_CREATE_GATES_STARTUP \{.*\}$/);
+    const body = JSON.parse(line.slice(GINI_SKU_CREATE_GATES_STARTUP.length).trim());
+    assert.deepEqual(Object.keys(body), STATUS_KEYS);
+    for (const value of Object.values(body)) assert.equal(typeof value, "boolean");
+    assert.deepEqual(body, giniSkuCreateWriteGateStatus(env));
+    assert.equal(line.includes(SECRET_SENTINEL), false);
+    assert.equal(line.includes("JWT_SECRET"), false);
+    assert.equal(line.includes("MONGODB_URI"), false);
+    assert.equal(line.includes("GINI_CLIENT_SECRET"), false);
+    return { line, body };
+  }
+
+  it("prints exactly the two booleans from the existing status function", () => {
+    const { body } = parsedLine({
+      GINI_SKU_CREATE_WRITES_ENABLED: "true",
+      GINI_ALLOW_LIVE_SKU_CREATE: "true",
+      JWT_SECRET: SECRET_SENTINEL,
+      MONGODB_URI: SECRET_SENTINEL,
+      GINI_CLIENT_SECRET: SECRET_SENTINEL,
+    });
+    assert.equal(body.createWritesEnabled, true);
+    assert.equal(body.foreignWriteGatesEnabled, false);
+  });
+
+  it("requires both CREATE flags to equal the exact string true", () => {
+    const secrets = { JWT_SECRET: SECRET_SENTINEL, MONGODB_URI: SECRET_SENTINEL, GINI_CLIENT_SECRET: SECRET_SENTINEL };
+    assert.equal(parsedLine({ ...secrets, GINI_SKU_CREATE_WRITES_ENABLED: "true", GINI_ALLOW_LIVE_SKU_CREATE: "TRUE" }).body.createWritesEnabled, false);
+    assert.equal(parsedLine({ ...secrets, GINI_SKU_CREATE_WRITES_ENABLED: "TRUE", GINI_ALLOW_LIVE_SKU_CREATE: "true" }).body.createWritesEnabled, false);
+    assert.equal(parsedLine({ ...secrets, GINI_SKU_CREATE_WRITES_ENABLED: "true" }).body.createWritesEnabled, false);
+    assert.equal(parsedLine({ ...secrets, GINI_ALLOW_LIVE_SKU_CREATE: "true" }).body.createWritesEnabled, false);
+    assert.equal(parsedLine({ ...secrets, GINI_SKU_CREATE_WRITES_ENABLED: "yes", GINI_ALLOW_LIVE_SKU_CREATE: "1" }).body.createWritesEnabled, false);
+    const enabled = parsedLine({ ...secrets, GINI_SKU_CREATE_WRITES_ENABLED: "true", GINI_ALLOW_LIVE_SKU_CREATE: "true" });
+    assert.equal(enabled.body.createWritesEnabled, true);
+    assert.equal(enabled.line.includes("TRUE"), false);
+    assert.equal(enabled.line.includes("yes"), false);
+  });
+
+  it("detects each foreign write gate without printing its name or value", () => {
+    for (const name of FOREIGN_FLAGS) {
+      const { line, body } = parsedLine({
+        [name]: "true",
+        GINI_SKU_CREATE_WRITES_ENABLED: "true",
+        GINI_ALLOW_LIVE_SKU_CREATE: "true",
+        JWT_SECRET: SECRET_SENTINEL,
+        MONGODB_URI: SECRET_SENTINEL,
+        GINI_CLIENT_SECRET: SECRET_SENTINEL,
+      });
+      assert.equal(body.foreignWriteGatesEnabled, true, name);
+      assert.equal(body.createWritesEnabled, true, name);
+      assert.equal(line.includes(name), false, name);
+      assert.equal(parsedLine({ [name]: "TRUE", JWT_SECRET: SECRET_SENTINEL }).body.foreignWriteGatesEnabled, false, name);
+      assert.equal(parsedLine({ [name]: "yes", MONGODB_URI: SECRET_SENTINEL }).body.foreignWriteGatesEnabled, false, name);
+    }
+    assert.equal(parsedLine({
+      GINI_SKU_CREATE_WRITES_ENABLED: "true",
+      GINI_ALLOW_LIVE_SKU_CREATE: "true",
+    }).body.foreignWriteGatesEnabled, false);
+  });
+
+  it("leaves the three-boolean startup line unchanged and logs the CREATE line once after it", () => {
+    const existing = formatGiniWriteGateStartupLine({
+      GINI_UPDATE_WRITES_ENABLED: "true",
+      GINI_ALLOW_LIVE_UPDATE_WRITES: "TRUE",
+      GINI_BULK_WRITES_ENABLED: "true",
+      MONGODB_URI: SECRET_SENTINEL,
+      JWT_SECRET: SECRET_SENTINEL,
+      GINI_CLIENT_SECRET: SECRET_SENTINEL,
+    });
+    assert.match(existing, /^GINI_WRITE_GATES_STARTUP \{.*\}$/);
+    const existingBody = JSON.parse(existing.slice(GINI_WRITE_GATES_STARTUP.length).trim());
+    assert.deepEqual(Object.keys(existingBody), ["updateWritesEnabled", "allowLiveUpdateWrites", "otherWriteGateEnabled"]);
+    assert.equal(existingBody.updateWritesEnabled, true);
+    assert.equal(existingBody.allowLiveUpdateWrites, false);
+    assert.equal(existingBody.otherWriteGateEnabled, true);
+    assert.equal(existing.includes(SECRET_SENTINEL), false);
+
+    const index = fs.readFileSync(new URL("./index.js", import.meta.url), "utf8");
+    const gates = fs.readFileSync(new URL("./utils/giniSkuCreateGates.js", import.meta.url), "utf8");
+    const dotenvAt = index.indexOf('import "dotenv/config"');
+    const writeCall = "console.log(formatGiniWriteGateStartupLine());";
+    const createCall = "console.log(formatGiniSkuCreateWriteGateStartupLine());";
+    const logAt = index.indexOf(writeCall);
+    const createLogAt = index.indexOf(createCall);
+    const startupAt = index.indexOf("await runStartup(");
+    assert.equal(dotenvAt >= 0 && logAt > dotenvAt && createLogAt > logAt && startupAt > createLogAt, true);
+    assert.equal(index.slice(logAt + writeCall.length, createLogAt).trim(), "");
+    assert.equal(index.split(writeCall).length - 1, 1);
+    assert.equal(index.split(createCall).length - 1, 1);
+    assert.equal(index.includes("console.log(process.env"), false);
+    const formatter = gates.slice(gates.indexOf("export function formatGiniSkuCreateWriteGateStartupLine"));
+    assert.equal(formatter.includes("giniSkuCreateWriteGateStatus(env)"), true);
+    assert.equal(formatter.includes('=== "true"'), false);
   });
 });
 

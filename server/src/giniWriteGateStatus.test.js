@@ -218,8 +218,11 @@ describe("Gini write-gate startup log", () => {
     const index = fs.readFileSync(new URL("./index.js", import.meta.url), "utf8");
     const dotenvAt = index.indexOf('import "dotenv/config"');
     const logAt = index.indexOf("console.log(formatGiniWriteGateStartupLine());");
+    const createLogAt = index.indexOf("console.log(formatGiniSkuCreateWriteGateStartupLine());");
     const startupAt = index.indexOf("await runStartup(");
-    assert.equal(dotenvAt >= 0 && logAt > dotenvAt && startupAt > logAt, true);
+    assert.equal(dotenvAt >= 0 && logAt > dotenvAt && createLogAt > logAt && startupAt > createLogAt, true);
+    assert.equal(index.split("console.log(formatGiniWriteGateStartupLine());").length - 1, 1);
+    assert.equal(index.split("console.log(formatGiniSkuCreateWriteGateStartupLine());").length - 1, 1);
     assert.equal(index.includes("console.log(process.env"), false);
     const route = fs.readFileSync(new URL("./routes/giniWriteGateStatus.js", import.meta.url), "utf8");
     assert.equal(route.includes("isLoopbackAddress(req.socket?.remoteAddress)"), true);

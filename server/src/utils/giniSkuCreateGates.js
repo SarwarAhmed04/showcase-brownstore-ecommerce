@@ -51,3 +51,14 @@ export function giniSkuCreateWriteGateStatus(env = process.env) {
     foreignWriteGatesEnabled: createPilotForeignWritesEnabled(env) === true,
   };
 }
+
+export const GINI_SKU_CREATE_GATES_STARTUP = "GINI_SKU_CREATE_GATES_STARTUP";
+
+/** Boot log of the same two booleans. Raw environment values are never included. */
+export function formatGiniSkuCreateWriteGateStartupLine(env = process.env) {
+  const status = giniSkuCreateWriteGateStatus(env);
+  return `${GINI_SKU_CREATE_GATES_STARTUP} ${JSON.stringify({
+    createWritesEnabled: status.createWritesEnabled === true,
+    foreignWriteGatesEnabled: status.foreignWriteGatesEnabled === true,
+  })}`;
+}
