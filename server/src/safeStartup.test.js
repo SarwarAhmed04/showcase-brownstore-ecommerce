@@ -14,6 +14,7 @@ import {
   consumeSafeStartupControl,
   databaseConnectionOptions,
   maintenanceStartupControlPath,
+  persistentConnectionRequired,
   prepareSafeDatabaseConnection,
   readMaintenanceControl,
   readSafeStartupControl,
@@ -100,11 +101,31 @@ test("a missing control keeps the current startup order", async () => {
     ]);
     assert.deepEqual(harness.reports, []);
     const base = { serverSelectionTimeoutMS: 8000 };
-    assert.equal(databaseConnectionOptions("normal", base), base);
+    const normal = databaseConnectionOptions("normal", base);
+    assert.equal(normal.autoIndex, false);
+    assert.equal(normal.serverSelectionTimeoutMS, 8000);
     assert.equal(Object.hasOwn(base, "autoIndex"), false);
+    assert.notEqual(normal, base);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("leaving maintenance still disables automatic index creation", () => {
+  for (const mode of ["normal", "safe", "maintenance"]) {
+    const base = { serverSelectionTimeoutMS: 8000 };
+    const options = databaseConnectionOptions(mode, base);
+    assert.equal(options.autoIndex, false);
+    assert.equal(options.serverSelectionTimeoutMS, 8000);
+    assert.equal(Object.hasOwn(base, "autoIndex"), false);
+  }
+  const source = fs.readFileSync(new URL("./index.js", import.meta.url), "utf8");
+  assert.equal(source.includes("autoIndex"), false);
+  assert.equal(persistentConnectionRequired({ code: 18, codeName: "AuthenticationFailed", message: "mongodb://secret" }, { production: false, configured: false }), true);
+  assert.equal(persistentConnectionRequired({ codeName: "AuthenticationFailed" }, { production: true, configured: true }), true);
+  assert.equal(persistentConnectionRequired({ code: "ECONNREFUSED" }, { production: false, configured: false }), false);
+  assert.equal(source.includes("MongoDB connection failed:"), false);
+  assert.equal(source.includes("Local MongoDB unavailable:"), false);
 });
 
 test("the one-boot control skips writes except catalog sync and then removes itself", async () => {

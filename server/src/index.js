@@ -27,6 +27,7 @@ import {
   consumeSafeStartupControl,
   databaseConnectionOptions,
   maintenanceStartupControlPath,
+  persistentConnectionRequired,
   prepareSafeDatabaseConnection,
   readStartupControls,
   runStartup,
@@ -112,20 +113,16 @@ async function connectDatabase(mode) {
     console.log("MongoDB connected");
     return;
   } catch (err) {
-    if (isProd || configured) {
-      console.error("MongoDB connection failed:", err.message);
-      throw err;
+    if (persistentConnectionRequired(err, { production: isProd, configured: Boolean(configured) })) {
+      console.error("MongoDB connection failed");
+      throw new Error("MongoDB connection failed");
     }
-    console.warn("Local MongoDB unavailable:", err.message);
+    console.warn("Local MongoDB unavailable");
   }
 
   const { MongoMemoryServer } = await import("mongodb-memory-server");
   const memory = await MongoMemoryServer.create();
-  if (mode === "safe" || mode === "maintenance") {
-    await mongoose.connect(memory.getUri("brownstore"), databaseConnectionOptions(mode, {}));
-  } else {
-    await mongoose.connect(memory.getUri("brownstore"));
-  }
+  await mongoose.connect(memory.getUri("brownstore"), databaseConnectionOptions(mode, {}));
   setMongoMode("memory");
   console.warn(
     "MongoDB Memory Server connected — credentials, sync jobs, and barcodes are temporary until local MongoDB is available"

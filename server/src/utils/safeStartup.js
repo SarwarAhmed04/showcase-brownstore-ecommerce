@@ -30,9 +30,15 @@ export function maintenanceStartupControlPath(fromDir = path.dirname(fileURLToPa
   return path.resolve(fromDir, "../../maintenance-startup.on");
 }
 
-export function databaseConnectionOptions(mode, base) {
-  if (mode !== "safe" && mode !== "maintenance") return base;
+/** Index builds stay an administrator action in every startup mode, including after maintenance mode is removed. */
+export function databaseConnectionOptions(_mode, base = {}) {
   return { ...base, autoIndex: false };
+}
+
+export function persistentConnectionRequired(error, { production = false, configured = false } = {}) {
+  const code = Number.isInteger(error?.code) ? error.code : Number.isInteger(error?.cause?.code) ? error.cause.code : null;
+  const codeName = error?.codeName || error?.cause?.codeName || "";
+  return production === true || configured === true || code === 18 || codeName === "AuthenticationFailed";
 }
 
 export function prepareSafeDatabaseConnection(mongooseLib) {
