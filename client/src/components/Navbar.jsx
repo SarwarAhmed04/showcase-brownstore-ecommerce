@@ -10,7 +10,7 @@ import { useScrolled } from '../lib/hooks'
 import { imgUrl } from '../lib/img'
 import { useStore } from '../store'
 
-export const PHONE = '+964 7738029000'
+export const PHONE = '+964 7704296060'
 export const EMAIL = 'info@brownstore.net'
 
 const LANGS = [
