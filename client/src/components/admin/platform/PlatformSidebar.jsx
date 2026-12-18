@@ -83,6 +83,7 @@ export function platformSectionsFor(partnerSlug, elryanSections = null) {
       ["connection", "giniApiConnection"],
       ["syncOne", "giniSyncOneTitle"],
       ["variantSync", "giniVariantSyncTitle"],
+      ["skuOwnership", "giniSkuOwnershipTitle"],
       ["syncAll", "giniSyncAllTitle"],
       ...PLATFORM_SECTIONS,
     ]);

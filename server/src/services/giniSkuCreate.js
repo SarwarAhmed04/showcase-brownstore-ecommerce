@@ -11,6 +11,7 @@ import { loadEligibilityContext, taxonomyValuesForProduct } from "../utils/platf
 import { toResolvedProduct } from "../utils/productView.js";
 import { isGiniHistoricalHoldSku } from "../utils/giniHistoricalHold.js";
 import { createPilotForeignWritesEnabled, existingGiniWriteGatesEnabled, giniSkuCreateWritesEnabled } from "../utils/giniSkuCreateGates.js";
+import { skuCreatePilotBlocker } from "../utils/giniSkuCreatePilotSafety.js";
 import { GINI_SAFETY_STOCK } from "../utils/platformExcel/gini.js";
 import { giniLiveCategoryFields } from "../utils/giniProductUpdateContract.js";
 import { attemptIndexesEnforced, previewIndexesEnforced } from "../utils/giniSkuCreateIndexes.js";
@@ -23,6 +24,7 @@ import {
 import { GINI_PRODUCTS_PATH, giniSkuKey, listGiniImageUrls, normalizeGiniItemCode } from "../utils/giniSyncOnePlan.js";
 import { loadProtectedVariantSkuKeys } from "../utils/giniVariantGuard.js";
 import { fetchGiniCategoryTree, performGiniRequest, resolveGiniConfig } from "./giniConnection.js";
+import { prepareGiniPathOwnership } from "../utils/giniSkuOwnershipGuard.js";
 import { findExistingGiniProduct } from "./giniSkuLookup.js";
 import { buildGiniCreateForm, downloadGiniProductImage } from "./giniSyncOne.js";
 
@@ -53,6 +55,7 @@ export const GINI_APPROVED_CREATE_PIN = Object.freeze({
 });
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
+const OPERATOR_GRANT = Symbol("brownstore.skuCreateOperator");
 const EXPECTED_HOST = "merchant.gini.iq";
 const EXPECTED_CLIENT_MASK = "1423...2bee";
 export class GiniSkuCreateError extends Error {
@@ -83,6 +86,16 @@ export function isApprovedCreateTarget(sku, productId) {
 
 function refuseBlockedCreatePilot(sku, productId) {
   if (isBlockedCreatePilot(sku, productId)) fail("create_pilot_refused", 409);
+}
+
+async function assertPilotSafety() {
+  const code = await skuCreatePilotBlocker();
+  if (code) fail(code, 409);
+}
+
+function refuseStickyCreateGates() {
+  const code = giniSkuCreateWritesEnabled() ? "create_gates_must_stay_off" : "";
+  if (code) fail(code, 409);
 }
 
 function exactInteger(value) {
@@ -364,10 +377,13 @@ function readyToCreate(inspection) {
   );
 }
 
-export async function previewGiniSkuCreate({ sku, productId } = {}) {
+export async function previewGiniSkuCreate(args = {}) {
+  const ownership = prepareGiniPathOwnership("create", args);
+  if (ownership.handled) return ownership;
+  const { sku, productId } = args;
   refuseBlockedCreatePilot(sku, productId);
   if (!isApprovedCreateTarget(sku, productId)) fail("create_pilot_refused", 409);
-  if (createPilotForeignWritesEnabled()) fail("existing_write_gates_must_stay_off", 409);
+  await assertPilotSafety();
   const inspection = await inspectCandidate(productId, sku);
   if (inspection.held) return blockedPreview(inspection.productId, inspection.sku, "historical_sku_hold");
   if (!readyToCreate(inspection)) {
@@ -444,13 +460,17 @@ async function confirmCreatedProduct(sku, createdId) {
   return confirmationCode(shown.json.data, createdId);
 }
 
-export async function sendGiniSkuCreate({ sku, productId, confirm = false, previewToken = "", expectedCount } = {}) {
+export async function sendGiniSkuCreate(args = {}) {
+  const ownership = prepareGiniPathOwnership("create", args);
+  if (ownership.handled) return ownership;
+  const { sku, productId, confirm = false, previewToken = "", expectedCount, operatorGrant, claimCreate } = args;
   refuseBlockedCreatePilot(sku, productId);
+  if (!isApprovedCreateTarget(sku, productId)) fail("create_pilot_refused", 409);
+  if (operatorGrant !== OPERATOR_GRANT || typeof claimCreate !== "function") fail("create_operator_required", 409);
   if (confirm !== true) fail("confirm_required", 400);
   if (expectedCount !== 1) fail("expected_count_required", 400);
-  if (!isApprovedCreateTarget(sku, productId)) fail("create_pilot_refused", 409);
-  if (!giniSkuCreateWritesEnabled()) fail("sku_create_writes_disabled", 409);
-  if (createPilotForeignWritesEnabled()) fail("existing_write_gates_must_stay_off", 409);
+  refuseStickyCreateGates();
+  await assertPilotSafety();
   if (!(await giniSkuCreateAttemptIndexesEnforced())) fail("sku_create_indexes_unavailable", 409);
   if (!(await giniSkuCreatePreviewIndexesEnforced())) fail("sku_create_preview_indexes_unavailable", 409);
 
@@ -495,8 +515,8 @@ export async function sendGiniSkuCreate({ sku, productId, confirm = false, previ
     fail(err?.code || "invalid_image", 409);
   }
 
-  if (!giniSkuCreateWritesEnabled()) fail("sku_create_writes_disabled", 409);
-  if (createPilotForeignWritesEnabled()) fail("existing_write_gates_must_stay_off", 409);
+  refuseStickyCreateGates();
+  await assertPilotSafety();
   const merchantNow = await requireMerchant();
   if (merchantNow.host !== preview.merchantHost || merchantNow.clientMask !== preview.clientMask) fail("merchant_not_confirmed", 409);
   const fresh = await inspectCandidate(inspection.productId, inspection.sku);
@@ -513,85 +533,90 @@ export async function sendGiniSkuCreate({ sku, productId, confirm = false, previ
   }
 
   if (!(await giniSkuCreatePreviewIndexesEnforced())) fail("sku_create_preview_indexes_unavailable", 409);
-  const claimed = await GiniSkuCreatePreview.findOneAndUpdate(
-    {
-      token,
-      productId: inspection.productId,
-      sku: inspection.sku,
-      productCount: 1,
-      consumedAt: null,
-      expiresAt: { $gt: new Date() },
-    },
-    { $set: { consumedAt: new Date() } },
-    { new: true }
-  );
-  if (!claimed) fail("preview_required", 409);
-  if (!(await giniSkuCreateAttemptIndexesEnforced())) fail("sku_create_indexes_unavailable", 409);
+  if (claimCreate() !== true) fail("create_in_progress", 409);
 
   let attempt;
-  try {
-    attempt = await GiniSkuCreateAttempt.create({
-      skuKey: inspection.skuKey,
+  const claimed = await GiniSkuCreatePreview.findOneAndUpdate(
+      {
+        token,
+        productId: inspection.productId,
+        sku: inspection.sku,
+        productCount: 1,
+        consumedAt: null,
+        expiresAt: { $gt: new Date() },
+      },
+      { $set: { consumedAt: new Date() } },
+      { new: true }
+    );
+    if (!claimed) fail("preview_required", 409);
+    if (!(await giniSkuCreateAttemptIndexesEnforced())) fail("sku_create_indexes_unavailable", 409);
+    try {
+      attempt = await GiniSkuCreateAttempt.create({
+        skuKey: inspection.skuKey,
+        productId: inspection.productId,
+        sku: inspection.sku,
+        status: "in_progress",
+        previewToken: token,
+        payloadHash: inspection.payloadHash,
+      });
+    } catch (err) {
+      if (err?.code === 11000) fail("sku_create_in_progress", 409);
+      throw err;
+    }
+
+    let response;
+    try {
+      response = await performGiniRequest({
+        method: "POST",
+        path: GINI_PRODUCTS_PATH,
+        form: buildGiniCreateForm(hiddenPayload, files),
+      });
+    } catch {
+      await markUncertain(attempt, "sku_create_uncertain", 0);
+    }
+
+    const createdId = createdIdentity(response, inspection.skuKey);
+    if (!createdId) {
+      await markUncertain(attempt, response?.status ? "gini_create_failed" : "sku_create_uncertain", response?.status || 0);
+    }
+
+    const confirmation = await confirmCreatedProduct(inspection.sku, createdId);
+    if (confirmation) await markUncertain(attempt, confirmation, response.status, createdId);
+
+    try {
+      await GiniSyncSendState.create({
+        partner: "gini",
+        productId: inspection.productId,
+        sku: inspection.sku,
+        skuKey: inspection.skuKey,
+        giniProductId: createdId,
+        originalGiniProductId: createdId,
+        payloadHash: hiddenHash,
+        createPayloadHash: hiddenHash,
+        jobId: String(attempt._id),
+        confirmedAt: new Date(),
+      });
+    } catch (err) {
+      if (err?.code === 11000) await markUncertain(attempt, "confirmed_send_exists", response.status, createdId);
+      throw err;
+    }
+    await GiniSkuCreateAttempt.updateOne(
+      { _id: attempt._id },
+      { $set: { status: "confirmed", giniProductId: createdId, httpStatus: response.status, errorCode: "" } }
+    );
+    return {
+      ok: true,
+      sentToGini: 1,
+      productCount: 1,
       productId: inspection.productId,
       sku: inspection.sku,
-      status: "in_progress",
-      previewToken: token,
-      payloadHash: inspection.payloadHash,
-    });
-  } catch (err) {
-    if (err?.code === 11000) fail("sku_create_in_progress", 409);
-    throw err;
-  }
-
-  let response;
-  try {
-    response = await performGiniRequest({
-      method: "POST",
-      path: GINI_PRODUCTS_PATH,
-      form: buildGiniCreateForm(hiddenPayload, files),
-    });
-  } catch {
-    await markUncertain(attempt, "sku_create_uncertain", 0);
-  }
-
-  const createdId = createdIdentity(response, inspection.skuKey);
-  if (!createdId) {
-    await markUncertain(attempt, response?.status ? "gini_create_failed" : "sku_create_uncertain", response?.status || 0);
-  }
-
-  const confirmation = await confirmCreatedProduct(inspection.sku, createdId);
-  if (confirmation) await markUncertain(attempt, confirmation, response.status, createdId);
-
-  try {
-    await GiniSyncSendState.create({
-      partner: "gini",
-      productId: inspection.productId,
-      sku: inspection.sku,
-      skuKey: inspection.skuKey,
       giniProductId: createdId,
-      originalGiniProductId: createdId,
-      payloadHash: hiddenHash,
-      createPayloadHash: hiddenHash,
-      jobId: String(attempt._id),
-      confirmedAt: new Date(),
-    });
-  } catch (err) {
-    if (err?.code === 11000) await markUncertain(attempt, "confirmed_send_exists", response.status, createdId);
-    throw err;
-  }
-  await GiniSkuCreateAttempt.updateOne(
-    { _id: attempt._id },
-    { $set: { status: "confirmed", giniProductId: createdId, httpStatus: response.status, errorCode: "" } }
-  );
-  return {
-    ok: true,
-    sentToGini: 1,
-    productCount: 1,
-    productId: inspection.productId,
-    sku: inspection.sku,
-    giniProductId: createdId,
-    httpStatus: response.status,
-    code: "",
-    message: "GINI product created and confirmed by a matching live read.",
-  };
+      httpStatus: response.status,
+      code: "",
+      message: "GINI product created and confirmed by a matching live read.",
+    };
+}
+
+export function createOperatorSender() {
+  return (options) => sendGiniSkuCreate({ ...options, operatorGrant: OPERATOR_GRANT });
 }

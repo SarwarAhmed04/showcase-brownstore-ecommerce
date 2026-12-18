@@ -35,6 +35,7 @@ import {
 } from "./utils/safeStartup.js";
 import { formatGiniWriteGateStartupLine } from "./utils/giniWriteGateStatus.js";
 import { formatGiniSkuCreateWriteGateStartupLine } from "./utils/giniSkuCreateGates.js";
+import { startSkuCreateOperator } from "./utils/giniSkuCreateOperator.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -156,6 +157,16 @@ const maintenanceStartupFile = maintenanceStartupControlPath();
 async function start() {
   console.log(formatGiniWriteGateStartupLine());
   console.log(formatGiniSkuCreateWriteGateStartupLine());
+  let operator = { listening: false, reason: "operator_unavailable" };
+  try {
+    operator = await startSkuCreateOperator();
+  } catch {
+    operator = { listening: false, reason: "operator_unavailable" };
+  }
+  console.log(`GINI_SKU_CREATE_OPERATOR ${JSON.stringify({
+    listening: operator.listening === true,
+    reason: typeof operator.reason === "string" ? operator.reason : "operator_unavailable",
+  })}`);
   await runStartup({
     readControl: () => readStartupControls({
       safePath: safeStartupFile,

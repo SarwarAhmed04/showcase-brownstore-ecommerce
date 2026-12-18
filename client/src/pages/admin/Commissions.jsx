@@ -19,6 +19,7 @@ import GiniSyncOneProduct from "../../components/admin/platform/GiniSyncOneProdu
 import GiniSkuCreatePanel from "../../components/admin/platform/GiniSkuCreatePanel";
 import GiniVariantTestPanel from "../../components/admin/platform/GiniVariantTestPanel";
 import GiniVariantSyncPanel from "../../components/admin/platform/GiniVariantSyncPanel";
+import GiniSkuOwnershipPage from "../../components/admin/platform/GiniSkuOwnershipPage";
 import MiswagApiConnection from "../../components/admin/platform/MiswagApiConnection";
 import { ElryanModuleLoadNotice } from "../../components/admin/platform/ElryanPanelErrorBoundary";
 
@@ -2158,6 +2159,8 @@ function PartnerCommission({ partnerSlug, t, lang }) {
       {tab === "connection" && partnerSlug === "gini" ? <GiniApiConnection t={t} /> : null}
 
       {tab === "variantSync" && partnerSlug === "gini" ? <GiniVariantSyncPanel /> : null}
+
+      {tab === "skuOwnership" && partnerSlug === "gini" ? <GiniSkuOwnershipPage /> : null}
 
       {tab === "syncOne" && partnerSlug === "gini" ? (
         <>

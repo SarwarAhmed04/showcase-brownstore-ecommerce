@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
 import express from "express";
 import mongoose from "mongoose";
@@ -32,7 +34,15 @@ import {
 import { classifyGiniBulk } from "./utils/giniSyncEvaluate.js";
 import { GINI_HISTORICAL_HOLD_SKUS, GINI_REFERENCE_SKUS, isGiniHistoricalHoldSku } from "./utils/giniHistoricalHold.js";
 import { attemptIndexesEnforced, giniSkuCreateAttemptIndexesMatch, previewIndexCreationProcedure, previewIndexesEnforced } from "./utils/giniSkuCreateIndexes.js";
-import { createPilotForeignWritesEnabled, giniSyncOneWritesEnabled } from "./utils/giniSkuCreateGates.js";
+import { createPilotForeignWritesEnabled, giniSyncOneWritesEnabled, NON_CREATE_GATE_NAMES } from "./utils/giniSkuCreateGates.js";
+import { issueSkuCreatePermit, resetSkuCreatePermits, skuCreatePermitOpen } from "./utils/giniSkuCreatePermit.js";
+import {
+  operatorExchange,
+  resetSkuCreateOperator,
+  skuCreateAuthorizationOpen,
+  startSkuCreateOperator,
+  stopSkuCreateOperator,
+} from "./utils/giniSkuCreateOperator.js";
 import { GINI_SAFETY_STOCK } from "./utils/platformExcel/gini.js";
 import { applyCommissionRate } from "./utils/commission.js";
 import { canConfirmGiniSkuCreate } from "../../client/src/components/admin/platform/giniSkuCreateDisplay.js";
@@ -137,6 +147,9 @@ function installFetch() {
     if (target.split("?")[0].endsWith(GINI_CATEGORIES_PATH)) return mockResponse(200, LIVE_TREE);
     if (method === "POST" && target.split("?")[0].endsWith(GINI_PRODUCTS_PATH)) {
       if (!allowPost) throw new Error(`GINI write attempted: ${target}`);
+      if (remoteMode === "post-401") return mockResponse(401, { message: "unauthorized" });
+      if (remoteMode === "post-timeout") throw Object.assign(new Error("timeout"), { codeName: "timeout" });
+      if (remoteMode === "post-exception") throw new Error("unexpected");
       if (remoteMode === "lost") throw new Error("connection lost before a GINI response");
       const sku = postedSku(options);
       const visible = formField(options, "is_visible");
@@ -233,9 +246,29 @@ function posts() {
   return calls.filter((item) => item.method === "POST" && item.url.includes(GINI_PRODUCTS_PATH));
 }
 
+let activePermit = "";
+let operatorSocket = "";
+const maintenanceFile = path.join(os.tmpdir(), `brownstore-maintain-${process.pid}.on`);
+const missingPauseFile = path.join(os.tmpdir(), `brownstore-no-pause-${process.pid}`);
+const approvalFile = path.join(os.tmpdir(), `brownstore-approval-${process.pid}.txt`);
+const PREVIEW_PHRASE = "preview-approval-phrase-local-only";
+const CREATE_PHRASE = "create-approval-phrase-local-only";
+
+function approvalStat() {
+  return { uid: 1000, mode: 0o100600, isFile: () => true, isSymbolicLink: () => false };
+}
+
+function armPilotControls() {
+  fs.writeFileSync(maintenanceFile, "maintain\n");
+  process.env.BROWNSTORE_MAINTENANCE_FILE = maintenanceFile;
+  process.env.BROWNSTORE_PAUSE_FILE = missingPauseFile;
+  process.env.IBSHER_CATALOG_SYNC_PAUSED = "true";
+}
+
 function enableSkuGates() {
-  process.env.GINI_SKU_CREATE_WRITES_ENABLED = "true";
-  process.env.GINI_ALLOW_LIVE_SKU_CREATE = "true";
+  delete process.env.GINI_SKU_CREATE_WRITES_ENABLED;
+  delete process.env.GINI_ALLOW_LIVE_SKU_CREATE;
+  activePermit = "";
   allowPost = true;
 }
 
@@ -264,6 +297,13 @@ function clearGates() {
   delete process.env.GINI_ALLOW_OWNERSHIP_SAVE;
   delete process.env.ELRYAN_PRODUCT_WRITES_ENABLED;
   delete process.env.ELRYAN_ALLOW_LIVE_PRODUCT_WRITES;
+  delete process.env.GINI_KE20_PRICE_PATCH_ENABLED;
+  delete process.env.GINI_ALLOW_LIVE_KE20_PRICE_PATCH;
+  delete process.env.GINI_EI8888_PRICE_PATCH_ENABLED;
+  delete process.env.GINI_ALLOW_LIVE_EI8888_PRICE_PATCH;
+  activePermit = "";
+  resetSkuCreatePermits();
+  resetSkuCreateOperator();
   allowPost = false;
 }
 
@@ -273,17 +313,32 @@ async function previewOf(product, sku = product.itemCode) {
   });
 }
 
-async function sendOf(product, previewToken, extra = {}) {
-  return call("POST", "/api/admin/platforms/gini/sku-create/send", {
-    body: {
-      sku: extra.sku || product.itemCode,
-      productId: extra.productId || String(product._id),
-      confirm: extra.confirm !== undefined ? extra.confirm : true,
-      previewToken,
-      expectedCount: extra.expectedCount !== undefined ? extra.expectedCount : 1,
-      limit: extra.limit,
-    },
+async function stageOperator(product, extra = {}) {
+  return operatorExchange(operatorSocket, {
+    action: "preview",
+    approval: PREVIEW_PHRASE,
+    sku: extra.sku || product.itemCode,
+    productId: extra.productId || String(product._id),
   });
+}
+
+async function sendOf(product, previewToken, extra = {}) {
+  if (extra.http || extra.confirm === false || (extra.expectedCount !== undefined && extra.expectedCount !== 1)) {
+    return call("POST", "/api/admin/platforms/gini/sku-create/send", {
+      body: {
+        sku: extra.sku || product.itemCode,
+        productId: extra.productId || String(product._id),
+        confirm: extra.confirm !== undefined ? extra.confirm : true,
+        previewToken,
+        expectedCount: extra.expectedCount !== undefined ? extra.expectedCount : 1,
+      },
+    });
+  }
+  if (extra.restage !== false && !skuCreateAuthorizationOpen()) {
+    const staged = await stageOperator(product, extra);
+    if (!staged.json.ok && staged.json.code !== "preview_already_issued") return staged;
+  }
+  return operatorExchange(operatorSocket, { action: "create", approval: CREATE_PHRASE });
 }
 
 describe("GINI historical hold and SKU-scoped gates", () => {
@@ -359,6 +414,7 @@ describe("GINI historical hold and SKU-scoped gates", () => {
       assert.equal(handler.includes("elryan"), false);
       assert.equal(handler.includes("ibsher"), false);
     }
+    assert.equal(NON_CREATE_GATE_NAMES.length, 26);
     assert.equal(createPilotForeignWritesEnabled({}), false);
     assert.equal(
       createPilotForeignWritesEnabled({ GINI_SKU_CREATE_WRITES_ENABLED: "true", GINI_ALLOW_LIVE_SKU_CREATE: "true" }),
@@ -387,6 +443,10 @@ describe("GINI historical hold and SKU-scoped gates", () => {
       "GINI_ALLOW_OWNERSHIP_SAVE",
       "ELRYAN_PRODUCT_WRITES_ENABLED",
       "ELRYAN_ALLOW_LIVE_PRODUCT_WRITES",
+      "GINI_KE20_PRICE_PATCH_ENABLED",
+      "GINI_ALLOW_LIVE_KE20_PRICE_PATCH",
+      "GINI_EI8888_PRICE_PATCH_ENABLED",
+      "GINI_ALLOW_LIVE_EI8888_PRICE_PATCH",
     ]) {
       assert.equal(createPilotForeignWritesEnabled({ [name]: "true" }), true);
       assert.equal(createPilotForeignWritesEnabled({ [name]: "TRUE" }), false);
@@ -532,6 +592,7 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     await GiniSkuCreatePreview.createIndexes();
     assert.equal(await giniSkuCreateAttemptIndexesEnforced(), true);
     assert.equal(await giniSkuCreatePreviewIndexesEnforced(), true);
+    armPilotControls();
     server = await listen(app());
     installFetch();
     installMedia();
@@ -542,10 +603,30 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
       body: { baseUrl: GINI_DEFAULT_BASE_URL, clientId: CLIENT_ID, clientSecret: SECRET },
     });
     assert.equal(tested.json.status, "connected");
+    fs.writeFileSync(
+      approvalFile,
+      `preview ${crypto.createHash("sha256").update(PREVIEW_PHRASE).digest("hex")}\ncreate ${crypto.createHash("sha256").update(CREATE_PHRASE).digest("hex")}\n`
+    );
+    const started = await startSkuCreateOperator({
+      approvalFile,
+      directory: path.join(os.tmpdir(), `brownstore-operator-${process.pid}`),
+      socketPath: `\\\\.\\pipe\\brownstore-sku-create-${process.pid}`,
+      euid: 1000,
+      statApprovalFile: approvalStat,
+      readPeer: async () => ({ ok: true, uid: 1000, gid: 1000, pid: process.pid }),
+    });
+    assert.equal(started.listening, true);
+    operatorSocket = started.socketPath;
   });
 
   after(async () => {
     clearGates();
+    delete process.env.BROWNSTORE_MAINTENANCE_FILE;
+    delete process.env.BROWNSTORE_PAUSE_FILE;
+    delete process.env.IBSHER_CATALOG_SYNC_PAUSED;
+    fs.rmSync(maintenanceFile, { force: true });
+    fs.rmSync(approvalFile, { force: true });
+    await stopSkuCreateOperator();
     setGiniFetch(null);
     setGiniMediaFetch(null);
     if (server) await new Promise((resolve) => server.close(resolve));
@@ -555,6 +636,7 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
 
   beforeEach(async () => {
     clearGates();
+    armPilotControls();
     remoteMode = "missing";
     liveProduct = null;
     calls = [];
@@ -672,9 +754,10 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     calls = [];
     const preview = await previewOf(approved);
     assert.equal(preview.json.canCreate, true);
+    await stageOperator(approved);
     remoteMode = "incomplete";
     enableSkuGates();
-    const sent = await sendOf(approved, preview.json.previewToken);
+    const sent = await sendOf(approved, preview.json.previewToken, { restage: false });
     assert.equal(sent.status, 409);
     assert.equal(sent.json.code, "search_pagination_incomplete");
     assert.equal(posts().length, 0);
@@ -683,23 +766,27 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
   it("keeps the SKU gates independent and refuses a stale preview or a count other than one", async () => {
     const product = await makeProduct({ _id: CANDIDATE_ID });
     const preview = await previewOf(product);
-    const blocked = await sendOf(product, preview.json.previewToken);
+    const blocked = await sendOf(product, preview.json.previewToken, { http: true });
     assert.equal(blocked.status, 409);
-    assert.equal(blocked.json.code, "sku_create_writes_disabled");
-    process.env.GINI_SKU_CREATE_WRITES_ENABLED = "TRUE";
+    assert.equal(blocked.json.code, "create_operator_required");
+    process.env.GINI_SKU_CREATE_WRITES_ENABLED = "true";
     process.env.GINI_ALLOW_LIVE_SKU_CREATE = "true";
     allowPost = true;
-    assert.equal((await sendOf(product, preview.json.previewToken)).json.code, "sku_create_writes_disabled");
+    assert.equal((await sendOf(product, preview.json.previewToken)).json.code, "create_gates_must_stay_off");
+    delete process.env.GINI_SKU_CREATE_WRITES_ENABLED;
+    delete process.env.GINI_ALLOW_LIVE_SKU_CREATE;
     enableSkuGates();
     process.env.GINI_BULK_WRITES_ENABLED = "true";
     process.env.GINI_ALLOW_LIVE_BULK_WRITES = "true";
     assert.equal((await sendOf(product, preview.json.previewToken)).json.code, "existing_write_gates_must_stay_off");
     delete process.env.GINI_BULK_WRITES_ENABLED;
     delete process.env.GINI_ALLOW_LIVE_BULK_WRITES;
-    assert.equal((await sendOf(product, preview.json.previewToken, { confirm: false })).status, 400);
-    assert.equal((await sendOf(product, preview.json.previewToken, { expectedCount: 2 })).json.code, "expected_count_required");
+    assert.equal((await sendOf(product, preview.json.previewToken, { confirm: false })).json.code, "create_operator_required");
+    assert.equal((await sendOf(product, preview.json.previewToken, { expectedCount: 2 })).json.code, "create_operator_required");
+    const staged = await stageOperator(product);
+    assert.equal(staged.json.ok, true);
     await Product.updateOne({ _id: product._id }, { $set: { "name.en": "Renamed Cable" } });
-    const stale = await sendOf(product, preview.json.previewToken);
+    const stale = await sendOf(product, preview.json.previewToken, { restage: false });
     assert.equal(stale.json.code, "stale_preview");
     assert.equal(posts().length, 0);
     assert.equal(await GiniSyncSendState.countDocuments({}), 0);
@@ -731,6 +818,7 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     liveProduct = null;
     remoteMode = "missing";
     allowPost = false;
+    resetSkuCreateOperator();
     const again = await previewOf(product);
     remoteMode = "mismatch";
     enableSkuGates();
@@ -796,18 +884,19 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     assert.equal(created.raw.includes(CLIENT_ID), false);
     const duplicate = await sendOf(product, ready.json.previewToken);
     assert.equal(duplicate.status, 409);
-    assert.equal(duplicate.json.code, "existing_gini_product");
+    assert.equal(["existing_gini_product", "create_permit_closed", "confirmed_send_exists"].includes(duplicate.json.code), true);
     assert.equal(posts().length, 1);
     assert.equal(await GiniSyncSendState.countDocuments({}), 1);
   });
 
   it("allows only one of two concurrent sends to post", async () => {
     const product = await makeProduct({ _id: CANDIDATE_ID });
-    const preview = await previewOf(product);
+    const preview = await stageOperator(product);
+    assert.equal(preview.json.ok, true);
     enableSkuGates();
     const [first, second] = await Promise.all([
-      sendOf(product, preview.json.previewToken),
-      sendOf(product, preview.json.previewToken),
+      sendOf(product, "", { restage: false }),
+      sendOf(product, "", { restage: false }),
     ]);
     const outcomes = [first, second];
     assert.equal(outcomes.filter((item) => item.json.ok === true).length, 1);
@@ -823,11 +912,18 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     assert.equal(firstPreview.json.canCreate, true);
     assert.equal(secondPreview.json.canCreate, true);
     assert.notEqual(firstPreview.json.previewToken, secondPreview.json.previewToken);
+    const httpSend = await sendOf(product, firstPreview.json.previewToken, { http: true });
+    assert.equal(httpSend.json.code, "create_operator_required");
+    assert.equal(posts().length, 0);
+    const staged = await stageOperator(product);
+    assert.equal(staged.json.ok, true);
+    const repeated = await stageOperator(product);
+    assert.equal(repeated.json.code, "preview_already_issued");
     enableSkuGates();
     calls = [];
     const [first, second] = await Promise.all([
-      sendOf(product, firstPreview.json.previewToken),
-      sendOf(product, secondPreview.json.previewToken),
+      sendOf(product, "", { restage: false }),
+      sendOf(product, "", { restage: false }),
     ]);
     assert.equal([first, second].filter((item) => item.json.ok === true).length, 1);
     assert.equal(posts().length, 1);
@@ -835,20 +931,24 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     assert.equal(await GiniSyncSendState.countDocuments({ sku: CANDIDATE_SKU }), 1);
     const blocked = [first, second].find((item) => item.json.ok !== true);
     assert.equal(blocked.status, 409);
-    assert.equal(["sku_create_in_progress", "existing_gini_product", "confirmed_send_exists"].includes(blocked.json.code), true);
+    assert.equal(["sku_create_in_progress", "create_in_progress", "existing_gini_product", "confirmed_send_exists", "create_permit_closed"].includes(blocked.json.code), true);
   });
 
   it("refuses an expired preview and a send when the lock indexes are missing", async () => {
     const product = await makeProduct({ _id: CANDIDATE_ID });
-    const preview = await previewOf(product);
-    await GiniSkuCreatePreview.updateOne({ token: preview.json.previewToken }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+    const staged = await stageOperator(product);
+    assert.equal(staged.json.ok, true);
+    const bound = await GiniSkuCreatePreview.findOne({ consumedAt: null }).sort({ createdAt: -1 });
+    await GiniSkuCreatePreview.updateOne({ _id: bound._id }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
     enableSkuGates();
-    const expired = await sendOf(product, preview.json.previewToken);
+    const expired = await sendOf(product, "", { restage: false });
     assert.equal(expired.status, 409);
     assert.equal(expired.json.code, "preview_expired");
     assert.equal(posts().length, 0);
 
-    const fresh = await previewOf(product);
+    resetSkuCreateOperator();
+    const fresh = await stageOperator(product);
+    assert.equal(fresh.json.ok, true);
     const indexes = await GiniSkuCreateAttempt.collection.indexes();
     const names = indexes
       .filter((index) => index.unique === true && ["skuKey", "productId"].includes(Object.keys(index.key || {})[0]))
@@ -858,7 +958,7 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     assert.equal(await giniSkuCreateAttemptIndexesEnforced(), false);
     calls = [];
     try {
-      const missing = await sendOf(product, fresh.json.previewToken);
+      const missing = await sendOf(product, "", { restage: false });
       assert.equal(missing.status, 409);
       assert.equal(missing.json.code, "sku_create_indexes_unavailable");
       assert.equal(posts().length, 0);
@@ -1018,6 +1118,7 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
       calls = [];
       liveProduct = null;
       remoteMode = "missing";
+      resetSkuCreateOperator();
       const again = await previewOf(product);
       const replay = await sendOf(product, again.json.previewToken);
       assert.equal(replay.status, 409, mode);
@@ -1121,5 +1222,99 @@ describe("GINI SKU-scoped create", { concurrency: 1 }, () => {
     });
     assert.equal(hidden.status, 401);
     assert.equal(posts().length, 0);
+  });
+
+  it("previews with all 28 gates disabled and keeps the ten-minute single-use token", async () => {
+    const product = await makeProduct({ _id: CANDIDATE_ID });
+    const preview = await previewOf(product);
+    assert.equal(preview.json.canCreate, true);
+    assert.equal(preview.json.sentToGini, 0);
+    assert.equal(preview.json.writesEnabled, false);
+    assert.equal(posts().length, 0);
+    const expiresIn = new Date(preview.json.expiresAt).getTime() - Date.now();
+    assert.equal(expiresIn > 9 * 60 * 1000 && expiresIn <= 10 * 60 * 1000, true);
+    enableSkuGates();
+    const created = await sendOf(product, preview.json.previewToken);
+    assert.equal(created.json.ok, true);
+    assert.equal(posts().length, 1);
+    const stored = await GiniSkuCreatePreview.findOne({ consumedAt: { $ne: null } }).lean();
+    assert.equal(stored.consumedAt instanceof Date, true);
+    calls = [];
+    const replay = await sendOf(product, preview.json.previewToken);
+    assert.equal(posts().length, 0);
+    assert.equal(replay.json.ok, false);
+  });
+
+  it("closes the single-use permit after 401, timeout, exception, and process loss", async () => {
+    const product = await makeProduct({ _id: CANDIDATE_ID });
+    for (const [mode, code] of [
+      ["post-401", "gini_create_failed"],
+      ["post-timeout", "sku_create_uncertain"],
+      ["post-exception", "sku_create_uncertain"],
+    ]) {
+      await GiniSkuCreateAttempt.deleteMany({});
+      await GiniSkuCreatePreview.deleteMany({});
+      await GiniSyncSendState.deleteMany({});
+      calls = [];
+      liveProduct = null;
+      clearGates();
+      armPilotControls();
+      const preview = await previewOf(product);
+      enableSkuGates();
+      remoteMode = mode;
+      const sent = await sendOf(product, preview.json.previewToken);
+      assert.equal(sent.json.code, code, mode);
+      assert.equal(posts().length, 1, mode);
+      assert.equal(skuCreateAuthorizationOpen(), false, mode);
+      assert.equal(sent.raw.includes(PREVIEW_PHRASE), false, mode);
+      assert.equal(sent.raw.includes(CREATE_PHRASE), false, mode);
+      assert.equal((await GiniSkuCreateAttempt.findOne({ sku: CANDIDATE_SKU }).lean()).status, "uncertain", mode);
+      calls = [];
+      remoteMode = "missing";
+      const second = await sendOf(product, preview.json.previewToken);
+      assert.equal(posts().length, 0, mode);
+      assert.equal(second.json.code === "create_permit_closed" || second.json.code === "sku_create_uncertain" || second.json.code === "preview_required", true, mode);
+    }
+    resetSkuCreateOperator();
+    const issued = issueSkuCreatePermit();
+    assert.equal(skuCreatePermitOpen(issued.id), true);
+    resetSkuCreatePermits();
+    assert.equal(skuCreatePermitOpen(issued.id), false);
+    await stageOperator(product);
+    assert.equal(skuCreateAuthorizationOpen(), true);
+    resetSkuCreateOperator();
+    assert.equal(skuCreateAuthorizationOpen(), false);
+    await GiniSkuCreateAttempt.deleteMany({});
+    await GiniSkuCreatePreview.deleteMany({});
+    calls = [];
+    const preview = await previewOf(product);
+    const interrupted = await sendOf(product, preview.json.previewToken, { http: true });
+    assert.equal(interrupted.json.code, "create_operator_required");
+    assert.equal(posts().length, 0);
+  });
+
+  it("requires maintenance, the IBSHER pause, and every non-create gate", async () => {
+    const product = await makeProduct({ _id: CANDIDATE_ID });
+    delete process.env.IBSHER_CATALOG_SYNC_PAUSED;
+    process.env.BROWNSTORE_PAUSE_FILE = missingPauseFile;
+    const paused = await previewOf(product);
+    assert.equal(paused.json.code, "ibsher_pause_required");
+    process.env.IBSHER_CATALOG_SYNC_PAUSED = "true";
+    process.env.BROWNSTORE_MAINTENANCE_FILE = path.join(os.tmpdir(), `brownstore-missing-maintain-${process.pid}.on`);
+    const maintained = await previewOf(product);
+    assert.equal(maintained.json.code, "maintenance_required");
+    armPilotControls();
+    assert.equal(posts().length, 0);
+    for (const name of ["GINI_KE20_PRICE_PATCH_ENABLED", "GINI_EI8888_PRICE_PATCH_ENABLED"]) {
+      const preview = await previewOf(product);
+      enableSkuGates();
+      process.env[name] = "true";
+      const blocked = await sendOf(product, preview.json.previewToken);
+      assert.equal(blocked.json.code, "existing_write_gates_must_stay_off", name);
+      assert.equal(posts().length, 0, name);
+      delete process.env[name];
+      await GiniSkuCreatePreview.deleteMany({});
+    }
+    assert.equal(NON_CREATE_GATE_NAMES.length, 26);
   });
 });

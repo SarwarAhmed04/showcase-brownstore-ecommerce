@@ -30,6 +30,7 @@ import {
   resyncRowCanSend,
 } from "../utils/giniResyncContract.js";
 import { buildGiniCreateForm, downloadGiniProductImage } from "./giniSyncOne.js";
+import { prepareGiniPathOwnership } from "../utils/giniSkuOwnershipGuard.js";
 import {
   fetchGiniCategoryTree,
   getGiniConnectionPublic,
@@ -974,7 +975,24 @@ export async function startGiniResync({
   scope = "",
   all = false,
   authorizeHistorical = false,
+  ownershipGuard = false,
+  merchantId = "",
+  products = null,
+  ownership = null,
+  productId = "",
+  sku = "",
+  variantParentProtected = false,
 } = {}) {
+  const ownershipDecision = prepareGiniPathOwnership("resync", {
+    ownershipGuard,
+    merchantId,
+    sku: sku || (Array.isArray(skus) ? skus[0] : ""),
+    products,
+    ownership,
+    productId,
+    variantParentProtected,
+  });
+  if (ownershipDecision.handled) return ownershipDecision;
   if (all === true || scope === "all" || scope === "full") {
     fail("Re-sync will not create every confirmed product. Select the SKUs after a fresh preview.", "bulk_resync_refused", 409);
   }

@@ -21,8 +21,13 @@ export function existingGiniWriteGatesEnabled(env = process.env) {
   return EXISTING_EIGHT_GATES.some((name) => env[name] === "true");
 }
 
-/** Every write flag that must stay off while the frozen CREATE pilot is the only allowed send. */
-const CREATE_PILOT_FORBIDDEN_GATES = Object.freeze([
+export const CREATE_GATE_NAMES = Object.freeze([
+  "GINI_SKU_CREATE_WRITES_ENABLED",
+  "GINI_ALLOW_LIVE_SKU_CREATE",
+]);
+
+/** The other 26 write flags. Both price-patch pairs are included. */
+export const NON_CREATE_GATE_NAMES = Object.freeze([
   ...EXISTING_EIGHT_GATES,
   "GINI_SYNC_ONE_WRITES_ENABLED",
   "GINI_ALLOW_LIVE_SYNC_ONE_WRITES",
@@ -38,7 +43,14 @@ const CREATE_PILOT_FORBIDDEN_GATES = Object.freeze([
   "GINI_ALLOW_OWNERSHIP_SAVE",
   "ELRYAN_PRODUCT_WRITES_ENABLED",
   "ELRYAN_ALLOW_LIVE_PRODUCT_WRITES",
+  "GINI_KE20_PRICE_PATCH_ENABLED",
+  "GINI_ALLOW_LIVE_KE20_PRICE_PATCH",
+  "GINI_EI8888_PRICE_PATCH_ENABLED",
+  "GINI_ALLOW_LIVE_EI8888_PRICE_PATCH",
 ]);
+
+/** Every write flag that must stay off while the frozen CREATE pilot is the only allowed send. */
+const CREATE_PILOT_FORBIDDEN_GATES = NON_CREATE_GATE_NAMES;
 
 export function createPilotForeignWritesEnabled(env = process.env) {
   return CREATE_PILOT_FORBIDDEN_GATES.some((name) => env[name] === "true");

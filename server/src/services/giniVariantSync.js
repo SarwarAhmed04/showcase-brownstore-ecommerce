@@ -13,6 +13,7 @@ import { classifyVariantProduct, giniVariantSyncWritesEnabled, proposalConflicts
 import { buildReusableVariantFields, buildVariantParentPreview } from "../utils/giniVariantPayload.js";
 import { giniCatalogText, giniSkuKey, normalizeGiniItemCode } from "../utils/giniSyncOnePlan.js";
 import { explicitRemoteAttributeId } from "../utils/giniVariantTestContract.js";
+import { prepareGiniPathOwnership } from "../utils/giniSkuOwnershipGuard.js";
 
 const CACHE_MS = 15000;
 const VARIANT_PRODUCT_SELECT = "ibsherId itemCode name description price variants category subCategory collectionName brand createdBy isActive";
@@ -346,7 +347,23 @@ export async function runPreparedVariantStageA({
   perform,
   operation,
   form = null,
+  ownershipGuard = false,
+  merchantId = "",
+  products = null,
+  ownership = null,
+  productId = "",
+  variantParentProtected = false,
 } = {}) {
+  const ownershipDecision = prepareGiniPathOwnership("variant", {
+    ownershipGuard,
+    merchantId,
+    sku,
+    products,
+    ownership,
+    productId,
+    variantParentProtected,
+  });
+  if (ownershipDecision.handled) return { ...ownershipDecision, calls: [], sent: false, writeMethods: [] };
   const calls = [];
   if (writesEnabled !== true || !giniVariantSyncWritesEnabled(env)) {
     return { ok: false, sent: false, code: "variant_sync_writes_disabled", writeMethods: [], calls };
@@ -407,7 +424,23 @@ export async function runPreparedVariantStageB({
   perform,
   operation,
   form = null,
+  ownershipGuard = false,
+  merchantId = "",
+  products = null,
+  ownership = null,
+  productId = "",
+  variantParentProtected = false,
 } = {}) {
+  const ownershipDecision = prepareGiniPathOwnership("variant", {
+    ownershipGuard,
+    merchantId,
+    sku,
+    products,
+    ownership,
+    productId,
+    variantParentProtected,
+  });
+  if (ownershipDecision.handled) return { ...ownershipDecision, calls: [], sent: false, writeMethods: [] };
   const calls = [];
   if (writesEnabled !== true || !giniVariantSyncWritesEnabled(env)) {
     return { ok: false, sent: false, code: "variant_sync_writes_disabled", writeMethods: [], calls };

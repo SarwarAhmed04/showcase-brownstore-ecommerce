@@ -27,6 +27,7 @@ import {
   mappingFromTree,
 } from "../utils/giniSyncEvaluate.js";
 import { GINI_PRODUCTS_PATH, giniSkuKey, normalizeGiniItemCode } from "../utils/giniSyncOnePlan.js";
+import { prepareGiniPathOwnership } from "../utils/giniSkuOwnershipGuard.js";
 import { loadProtectedVariantSkuKeys } from "../utils/giniVariantGuard.js";
 import {
   assessGiniImageChange,
@@ -3116,7 +3117,24 @@ export async function startGiniSyncAll({
   scope,
   limit,
   approveFullRun = false,
+  ownershipGuard = false,
+  merchantId = "",
+  products = null,
+  ownership = null,
+  productId = "",
+  sku = "",
+  variantParentProtected = false,
 } = {}) {
+  const ownershipDecision = prepareGiniPathOwnership("bulk", {
+    ownershipGuard,
+    merchantId,
+    sku,
+    products,
+    ownership,
+    productId,
+    variantParentProtected,
+  });
+  if (ownershipDecision.handled) return ownershipDecision;
   if (confirm !== true) {
     throw new GiniBulkError("Confirm the create run after Full Preview.", { status: 400, code: "confirm_required" });
   }

@@ -8,6 +8,7 @@ import { GiniVariantParentOwner } from "../models/GiniVariantParentOwner.js";
 import { GiniVariantPricePatch } from "../models/GiniVariantPricePatch.js";
 import { getGiniConnectionPublic, performGiniJsonRequest, performGiniRequest } from "./giniConnection.js";
 import { giniSkuKey } from "../utils/giniSyncOnePlan.js";
+import { prepareGiniPathOwnership } from "../utils/giniSkuOwnershipGuard.js";
 import { variationCombinations } from "../utils/giniVariantCatalog.js";
 import { quoteVariantGiniPrice } from "../utils/giniVariantPricing.js";
 import {
@@ -107,6 +108,8 @@ function createRunner(pilot, api) {
   }
 
   async function preview(deps = {}) {
+    const ownershipDecision = prepareGiniPathOwnership("price", { ...deps, sku: deps.sku || pilot.parentSku });
+    if (ownershipDecision.handled) return ownershipDecision;
     const writesEnabled = api.writesEnabled(deps.env || process.env);
     const stageRequests = Object.fromEntries(api.stageOrder.map((stage) => [stage, api.request(stage)]));
     let host = deps.host;
@@ -200,7 +203,24 @@ function createRunner(pilot, api) {
     host = "",
     remote = null,
     commissionSnapshot = undefined,
+    ownershipGuard = false,
+    merchantId = "",
+    products = null,
+    ownership: ownershipRecord = null,
+    productId = "",
+    sku = "",
+    variantParentProtected = false,
   } = {}) {
+    const ownershipDecision = prepareGiniPathOwnership("price", {
+      ownershipGuard,
+      merchantId,
+      sku: sku || pilot.parentSku,
+      products,
+      ownership: ownershipRecord,
+      productId,
+      variantParentProtected,
+    });
+    if (ownershipDecision.handled) return ownershipDecision;
     const selected = api.stageName(stage);
     const writesEnabled = api.writesEnabled(env);
     const request = api.request(selected || api.stageOrder[0]);
@@ -309,7 +329,9 @@ function createRunner(pilot, api) {
     });
   }
 
-  async function runAuthorized({ stage = "", confirm = false } = {}) {
+  async function runAuthorized({ stage = "", confirm = false, ...ownershipArgs } = {}) {
+    const ownershipDecision = prepareGiniPathOwnership("price", { ...ownershipArgs, sku: ownershipArgs.sku || pilot.parentSku });
+    if (ownershipDecision.handled) return ownershipDecision;
     if (!api.writesEnabled(process.env)) {
       return run({ stage, confirm, env: process.env });
     }

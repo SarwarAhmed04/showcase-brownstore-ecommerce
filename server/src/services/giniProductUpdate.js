@@ -14,6 +14,7 @@ import { holdCatalogStock, loadCatalogBlocks } from "../utils/catalogBlocks.js";
 import { toResolvedProduct } from "../utils/productView.js";
 import { buildGiniPlanFromParts, isUnresolvedHistoricalGiniSku, mappingFromTree } from "../utils/giniSyncEvaluate.js";
 import { giniSkuKey, normalizeGiniItemCode } from "../utils/giniSyncOnePlan.js";
+import { prepareGiniPathOwnership } from "../utils/giniSkuOwnershipGuard.js";
 import { findExistingGiniProduct } from "./giniSkuLookup.js";
 import { loadProtectedVariantSkuKeys } from "../utils/giniVariantGuard.js";
 import { confirmedFieldsForSend } from "../utils/giniConfirmedFields.js";
@@ -1780,7 +1781,24 @@ export async function startGiniChangedSync({
   scope = "",
   skus = null,
   all = false,
+  ownershipGuard = false,
+  merchantId = "",
+  products = null,
+  ownership = null,
+  productId = "",
+  ownershipPath = "price",
+  variantParentProtected = false,
 } = {}) {
+  const ownershipDecision = prepareGiniPathOwnership(ownershipPath === "stock" ? "stock" : "price", {
+    ownershipGuard,
+    merchantId,
+    sku,
+    products,
+    ownership,
+    productId,
+    variantParentProtected,
+  });
+  if (ownershipDecision.handled) return ownershipDecision;
   if (scope || skus || all === true) fail("Changed Sync updates one selected SKU.", "single_product_required", 400);
   refuseReplay(giniPilotReplayRefusal(sku));
   if (confirm !== true) fail("Confirm the one-product update after Changed Preview.", "confirm_required", 400);

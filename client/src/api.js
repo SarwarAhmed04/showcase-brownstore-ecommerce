@@ -328,6 +328,10 @@ export const api = {
     }),
   giniVariantPilot: () => request("/api/admin/platforms/gini/variant-sync/pilot"),
   giniVariantChangedPreview: () => request("/api/admin/platforms/gini/variant-sync/changed-preview"),
+  giniSkuOwnershipReview: ({ q = "", filter = "", cursor = "", pageSize = 20 } = {}) => {
+    const qs = new URLSearchParams({ q, filter, cursor, pageSize: String(pageSize) });
+    return request(`/api/admin/platforms/gini/sku-ownership?${qs}`);
+  },
   giniVariantOwnershipGroups: ({ query = "", page = 1, pageSize = 10, signal } = {}) => {
     const qs = new URLSearchParams({ query, page: String(page), pageSize: String(pageSize) });
     return request(`/api/admin/platforms/gini/variant-sync/ownership?${qs}`, { signal });

@@ -19,6 +19,7 @@ import {
   sniffImage,
 } from "../utils/giniSyncOnePlan.js";
 import { fetchGiniCategoryTree, performGiniRequest, sanitizeGiniText } from "./giniConnection.js";
+import { prepareGiniPathOwnership } from "../utils/giniSkuOwnershipGuard.js";
 import { findExistingGiniProduct } from "./giniSkuLookup.js";
 import { isGiniHistoricalHoldSku } from "../utils/giniHistoricalHold.js";
 import { loadProtectedVariantSkuKeys } from "../utils/giniVariantGuard.js";
@@ -149,7 +150,10 @@ function publicPreview(plan, previewToken = "") {
   };
 }
 
-export async function previewGiniSyncOne({ productId } = {}) {
+export async function previewGiniSyncOne(args = {}) {
+  const ownership = prepareGiniPathOwnership("sync_one", args);
+  if (ownership.handled) return ownership;
+  const { productId } = args;
   const plan = await buildGiniSyncPlan(productId);
   let previewToken = "";
   if (plan.action === "CREATE") {
@@ -257,7 +261,10 @@ function blockedResult(plan, code) {
   };
 }
 
-export async function sendGiniSyncOne({ productId, confirm = false, previewToken = "" } = {}) {
+export async function sendGiniSyncOne(args = {}) {
+  const ownership = prepareGiniPathOwnership("sync_one", args);
+  if (ownership.handled) return ownership;
+  const { productId, confirm = false, previewToken = "" } = args;
   if (confirm !== true) return blockedResult(null, "confirm_required");
   if (!giniSyncOneWritesEnabled()) return blockedResult(null, "sync_one_writes_disabled");
   const token = String(previewToken || "").trim();

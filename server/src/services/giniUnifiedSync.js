@@ -28,6 +28,7 @@ import {
   selectSellableFlow,
 } from "../utils/giniUnifiedSyncPlan.js";
 import { performGiniJsonRequest, performGiniRequest, fetchGiniCategoryTree } from "./giniConnection.js";
+import { prepareGiniPathOwnership } from "../utils/giniSkuOwnershipGuard.js";
 import { findExistingGiniProduct } from "./giniSkuLookup.js";
 import { buildGiniCreateForm, downloadGiniProductImage } from "./giniSyncOne.js";
 import { runPreparedVariantStageA, runPreparedVariantStageB } from "./giniVariantSync.js";
@@ -1498,7 +1499,10 @@ async function openSync(previewJobId, deps, productIds) {
   return job;
 }
 
-export async function startGiniUnifiedSync({ confirm = false, previewJobId, productIds } = {}, deps = {}) {
+export async function startGiniUnifiedSync(args = {}, deps = {}) {
+  const ownershipDecision = prepareGiniPathOwnership("bulk", args);
+  if (ownershipDecision.handled) return ownershipDecision;
+  const { confirm = false, previewJobId, productIds } = args;
   if (confirm !== true) throw new GiniUnifiedSyncError("Confirm the sync after the preview.", { status: 400, code: "confirm_required" });
   const job = await openSync(previewJobId, deps, productIds);
   activeJobId = String(job._id);

@@ -89,6 +89,7 @@ import { platformManagementRouter } from "./platformManagement.js";
 import { miswagConnectionRouter } from "./miswagConnection.js";
 import { giniConnectionRouter } from "./giniConnection.js";
 import { giniWriteGateRouter } from "./giniWriteGateStatus.js";
+import { giniCommissionTieRouter } from "./giniCommissionTie.js";
 import { vendorControlsRouter } from "./vendorControls.js";
 import {
   applyAvailability,
@@ -111,6 +112,7 @@ adminRouter.use((req, res, next) => {
   return res.status(403).json({ message: "Only the primary admin can use this platform section" });
 });
 adminRouter.use(giniWriteGateRouter);
+adminRouter.use(giniCommissionTieRouter);
 adminRouter.use(platformManagementRouter);
 adminRouter.use(miswagConnectionRouter);
 adminRouter.use(giniConnectionRouter);

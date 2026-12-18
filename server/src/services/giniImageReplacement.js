@@ -22,6 +22,7 @@ import {
 import { getGiniConnectionPublic, GINI_SECRET_UNREADABLE_MESSAGE, performGiniRequest } from "./giniConnection.js";
 import { rebuildGiniChangedPayload } from "./giniSyncAll.js";
 import { confirmedFieldsForSend } from "../utils/giniConfirmedFields.js";
+import { prepareGiniPathOwnership } from "../utils/giniSkuOwnershipGuard.js";
 
 const ACTIVE_CREATE = ["preview_running", "running", "paused", "auth_failed", "rate_limited", "edge_blocked"];
 const HOLDING = ["pending_verification", "uncertain", "rate_limited"];
@@ -207,7 +208,23 @@ export async function startGiniImageReplacement({
   scope = "",
   skus = null,
   all = false,
+  ownershipGuard = false,
+  merchantId = "",
+  products = null,
+  ownership = null,
+  productId = "",
+  variantParentProtected = false,
 } = {}) {
+  const ownershipDecision = prepareGiniPathOwnership("image", {
+    ownershipGuard,
+    merchantId,
+    sku,
+    products,
+    ownership,
+    productId,
+    variantParentProtected,
+  });
+  if (ownershipDecision.handled) return ownershipDecision;
   if (scope || skus || all === true || Array.isArray(deleteImageUrl) || Array.isArray(replacementImageUrl)) {
     fail("Replace one image on one product.", "single_image_required", 400);
   }

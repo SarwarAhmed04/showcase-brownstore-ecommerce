@@ -46,6 +46,7 @@ import {
   startGiniUnifiedSync,
 } from "../services/giniUnifiedSync.js";
 import { listOwnershipGroups, prepareOwnershipSelection, saveOwnershipSelection } from "../services/giniVariantOwnershipSelection.js";
+import { readSkuOwnershipReview } from "../services/giniSkuOwnershipReview.js";
 import { approveVariantPricePilot } from "../services/giniVariantPricePilot.js";
 import { previewEi8888PricePatch, previewKe20PricePatch, refreshEi8888CommissionSnapshot, runAuthorizedEi8888PricePatch, runAuthorizedKe20PricePatch } from "../services/giniVariantPricePatch.js";
 import { previewKe20StockPatch, runAuthorizedKe20StockPatch } from "../services/giniVariantStockPatch.js";
@@ -576,6 +577,21 @@ giniConnectionRouter.post("/platforms/gini/variant-sync/ownership/save", async (
     res.status(status).json(assertNoSecretLeak(result, ""));
   } catch (err) {
     fail(res, err, "Failed to save the ownership selection");
+  }
+});
+
+giniConnectionRouter.get("/platforms/gini/sku-ownership", async (req, res) => {
+  try {
+    const page = await readSkuOwnershipReview({
+      merchantId: req.query.merchantId || "",
+      search: req.query.q || req.query.query || "",
+      filter: req.query.filter || "",
+      cursor: req.query.cursor || "",
+      pageSize: req.query.pageSize || 20,
+    });
+    res.json(assertNoSecretLeak(page, ""));
+  } catch (err) {
+    fail(res, err, "Failed to read duplicate SKU ownership");
   }
 });
 

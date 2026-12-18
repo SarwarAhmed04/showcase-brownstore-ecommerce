@@ -6,6 +6,7 @@ const BLOCKED_PLATFORM_SECTIONS = [
   /^\/platforms\/[^/]+\/sync-all(?:\/|$)/,
   /^\/platforms\/[^/]+\/sync(?:\/|$)/,
   /^\/platforms\/[^/]+\/variant-sync(?:\/|$)/,
+  /^\/platforms\/[^/]+\/sku-ownership(?:\/|$)/,
   /^\/platforms\/[^/]+\/variant-test(?:\/|$)/,
   /^\/platforms\/[^/]+\/sku-create(?:\/|$)/,
   /^\/platforms\/[^/]+\/resync(?:\/|$)/,

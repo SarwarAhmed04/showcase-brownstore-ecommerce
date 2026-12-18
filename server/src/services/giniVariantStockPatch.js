@@ -3,6 +3,7 @@ import { GiniVariantParentOwner } from "../models/GiniVariantParentOwner.js";
 import { GiniVariantStockPatch } from "../models/GiniVariantStockPatch.js";
 import { getGiniConnectionPublic, performGiniJsonRequest, performGiniRequest } from "./giniConnection.js";
 import { giniSkuKey } from "../utils/giniSyncOnePlan.js";
+import { prepareGiniPathOwnership } from "../utils/giniSkuOwnershipGuard.js";
 import { KE20_STOCK_PILOT } from "../utils/giniVariantUpdateContract.js";
 import {
   KE20_REQUIRED_HOST,
@@ -76,6 +77,8 @@ function publicResult(fields) {
 }
 
 export async function previewKe20StockPatch(deps = {}) {
+  const ownershipDecision = prepareGiniPathOwnership("stock", { ...deps, sku: deps.sku || KE20_STOCK_PILOT.parentSku });
+  if (ownershipDecision.handled) return ownershipDecision;
   const performGet = readOnly(deps.performGet || performGiniRequest);
   const writesEnabled = giniVariantStockPatchWritesEnabled(deps.env || process.env);
   const request = ke20ApplyRequest();
@@ -130,7 +133,24 @@ export async function runKe20StockPatch({
   identities = null,
   host = "",
   remote = null,
+  ownershipGuard = false,
+  merchantId = "",
+  products = null,
+  ownership = null,
+  productId = "",
+  sku = "",
+  variantParentProtected = false,
 } = {}) {
+  const ownershipDecision = prepareGiniPathOwnership("stock", {
+    ownershipGuard,
+    merchantId,
+    sku: sku || KE20_STOCK_PILOT.parentSku,
+    products,
+    ownership,
+    productId,
+    variantParentProtected,
+  });
+  if (ownershipDecision.handled) return ownershipDecision;
   const writesEnabled = giniVariantStockPatchWritesEnabled(env);
   const request = direction === "restore" ? ke20RestoreRequest() : ke20ApplyRequest();
   const store = operation;
@@ -152,10 +172,10 @@ export async function runKe20StockPatch({
     }
   }
   const compared = direction === "restore" ? assessKe20Applied(seen.parent, seen.variants) : assessKe20Baseline(seen.parent, seen.variants);
-  const ownership = assessKe20Ownership({ owner, identities });
-  if (!compared.ok || !ownership.ok) {
+  const stockOwnership = assessKe20Ownership({ owner, identities });
+  if (!compared.ok || !stockOwnership.ok) {
     if (store) await store.save({ status: "baseline_blocked", direction, lastCode: "baseline_blocked", rawBody: "" });
-    return closed("baseline_blocked", { blockers: [...compared.blockers, ...ownership.blockers] });
+    return closed("baseline_blocked", { blockers: [...compared.blockers, ...stockOwnership.blockers] });
   }
   if (store) await store.save({ status: "in_progress", direction, rawBody: request.rawBody, lastCode: "in_progress", httpStatus: 0 });
   let response;
@@ -187,7 +207,10 @@ export async function runKe20StockPatch({
   return publicResult({ ok: true, patchAttempted: true, verified: true, code: "verified", writesEnabled, request });
 }
 
-export async function runAuthorizedKe20StockPatch({ direction = "apply", confirm = false } = {}) {
+export async function runAuthorizedKe20StockPatch(args = {}) {
+  const ownershipDecision = prepareGiniPathOwnership("stock", { ...args, sku: args.sku || KE20_STOCK_PILOT.parentSku });
+  if (ownershipDecision.handled) return ownershipDecision;
+  const { direction = "apply", confirm = false } = args;
   const connection = await getGiniConnectionPublic();
   const owner = await GiniVariantParentOwner.findOne({ skuKey: giniSkuKey(KE20_STOCK_PILOT.parentSku) }).lean();
   const identities = await GiniVariantIdentity.find({ parentSkuKey: giniSkuKey(KE20_STOCK_PILOT.parentSku) }).lean();
