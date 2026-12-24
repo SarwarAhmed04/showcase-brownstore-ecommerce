@@ -1,0 +1,926 @@
+import crypto from "node:crypto";
+import mongoose from "mongoose";
+import { Product } from "../models/Product.js";
+import { GiniConnection } from "../models/GiniConnection.js";
+import { GiniCatalogAuditJob } from "../models/GiniCatalogAuditJob.js";
+import { GiniCatalogAuditProduct } from "../models/GiniCatalogAuditProduct.js";
+import { GiniCategorySnapshot } from "../models/GiniCategorySnapshot.js";
+import { GiniCollectionMapping } from "../models/GiniCollectionMapping.js";
+import { GiniVendorMapping } from "../models/GiniVendorMapping.js";
+import { GiniSyncOnePreview } from "../models/GiniSyncOnePreview.js";
+import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
+import {
+  GiniClientError,
+  giniGetProduct,
+  giniListProducts,
+  giniPatchProductStock,
+} from "./giniClient.js";
+import { resolveGiniCredentials } from "./giniConnection.js";
+import { evaluateGiniVendorEligibility } from "./giniVendorMapping.js";
+import { evaluateGiniCollectionEligibility } from "./giniCollectionMapping.js";
+import { loadGiniCommissionRules, previewGiniProductPrice } from "../utils/giniPricing.js";
+import {
+  effectiveParentSku,
+  productAvailability,
+  productImage,
+  productStock,
+} from "../utils/giniSkuGroups.js";
+import { normalizeGiniSku, productDisplayName, vendorFromProduct } from "../utils/giniSkuMatch.js";
+import { productHasGenuineVariants } from "../utils/giniVariantPlan.js";
+import { sanitizeGiniText } from "../utils/giniRedact.js";
+
+const PREVIEW_TTL_MS = 10 * 60 * 1000;
+const SEARCH_LIMIT_MAX = 24;
+const APPROVED_FIELDS = ["price", "quantity"];
+const PRODUCT_SELECT =
+  "_id ibsherId itemCode sku name description price discountPrice ibsherDiscountPrice isActive variants overrides createdBy category subCategory collectionName brand";
+
+const updateLocks = new Set();
+
+export function resetGiniSyncOneLocks() {
+  updateLocks.clear();
+}
+
+function fail(message, status = 400, code = "") {
+  throw new GiniClientError(message, { status, code });
+}
+
+function localizedText(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value.trim();
+  return String(value.en || value.ku || value.ar || "").trim();
+}
+
+function escapeRegex(value) {
+  return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function asInt(value) {
+  const amount = Number(value);
+  return Number.isInteger(amount) ? amount : null;
+}
+
+function asMoney(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? Math.round(amount) : null;
+}
+
+function fingerprintOf(parts) {
+  return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+function publicAttempt(row) {
+  if (!row) return null;
+  return {
+    id: String(row._id),
+    merchantId: row.merchantId,
+    brownstoreProductId: row.brownstoreProductId,
+    remoteProductId: row.remoteProductId || "",
+    sku: row.sku || "",
+    previewId: row.previewId || "",
+    previewTimestamp: row.previewTimestamp,
+    approvedFields: row.approvedFields || [],
+    before: row.before || {},
+    after: row.after || {},
+    requestStatus: row.requestStatus,
+    operation: row.operation || "update_existing",
+    verificationResult: row.verificationResult || "",
+    errorMessage: row.errorMessage || "",
+    administratorId: row.administratorId || "",
+    administratorEmail: row.administratorEmail || "",
+    startedAt: row.startedAt,
+    finishedAt: row.finishedAt,
+    createdAt: row.createdAt,
+  };
+}
+
+async function currentMerchant() {
+  const stored = await GiniConnection.findOne({ singletonKey: "default" }).lean();
+  const merchantId = String(stored?.merchantId || "").trim();
+  if (!merchantId) {
+    fail("Test the Gini connection before syncing a product.", 409, "not_connected");
+  }
+  return {
+    merchantId,
+    merchantName: String(stored?.merchantName || ""),
+    connected: stored?.lastStatus === "connected" && stored?.lastAuthOk === true,
+  };
+}
+
+async function latestAuditId(merchantId) {
+  const current = await GiniCatalogAuditJob.findOne({ merchantId }).sort({ createdAt: -1 }).lean();
+  if (current?._id && (current.catalogReady || current.uniqueCount > 0 || current.page > 0)) {
+    return String(current._id);
+  }
+  return "";
+}
+
+async function loadProduct(productId) {
+  const id = String(productId || "").trim();
+  if (!id) fail("Select exactly one BrownStore product.", 400, "missing_product");
+  const product = mongoose.isValidObjectId(id)
+    ? await Product.findById(id).select(PRODUCT_SELECT).lean()
+    : await Product.findOne({ $or: [{ ibsherId: id }, { itemCode: id }, { sku: id }] })
+        .select(PRODUCT_SELECT)
+        .lean();
+  if (!product) fail("BrownStore product was not found.", 404, "missing_product");
+  return product;
+}
+
+function productCard(product) {
+  const vendor = vendorFromProduct(product);
+  const availability = productAvailability(product);
+  return {
+    productId: String(product._id),
+    ibsherId: String(product.ibsherId || ""),
+    name: productDisplayName(product),
+    sku: effectiveParentSku(product),
+    itemCode: String(product.itemCode || ""),
+    vendorId: vendor.vendorId,
+    vendorName: vendor.vendorName,
+    image: productImage(product),
+    stock: productStock(product),
+    available: availability.available,
+    isActive: availability.isActive,
+  };
+}
+
+export async function searchGiniSyncOneProducts(query = {}) {
+  const q = String(query.q || "").trim();
+  const vendor = String(query.vendor || "").trim();
+  const page = Math.max(1, Number(query.page) || 1);
+  const limit = Math.min(SEARCH_LIMIT_MAX, Math.max(1, Number(query.limit) || 12));
+  if (!q && !vendor) {
+    return { products: [], pagination: { page, limit, total: 0, pages: 0 }, requiresSelection: true };
+  }
+  const filter = {};
+  const and = [];
+  if (q) {
+    const rx = new RegExp(escapeRegex(q), "i");
+    const clauses = [
+      { "name.en": rx },
+      { "name.ku": rx },
+      { "name.ar": rx },
+      { "overrides.name.en": rx },
+      { "overrides.name.ku": rx },
+      { "overrides.name.ar": rx },
+      { sku: rx },
+      { itemCode: rx },
+      { ibsherId: rx },
+      { "overrides.sku": rx },
+      { "createdBy.name": rx },
+    ];
+    if (mongoose.isValidObjectId(q)) clauses.push({ _id: q });
+    and.push({ $or: clauses });
+  }
+  if (vendor) {
+    const vendorRx = new RegExp(escapeRegex(vendor), "i");
+    and.push({ $or: [{ "createdBy.name": vendorRx }, { "createdBy._id": vendor }] });
+  }
+  if (and.length === 1) Object.assign(filter, and[0]);
+  else if (and.length > 1) filter.$and = and;
+  const [total, rows] = await Promise.all([
+    Product.countDocuments(filter),
+    Product.find(filter)
+      .select(PRODUCT_SELECT)
+      .sort({ updatedAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
+  ]);
+  const products = rows.map(productCard);
+  const skuCounts = new Map();
+  for (const row of products) {
+    const key = normalizeGiniSku(row.sku);
+    if (!key) continue;
+    skuCounts.set(key, (skuCounts.get(key) || 0) + 1);
+  }
+  return {
+    products: products.map((row) => ({
+      ...row,
+      sharedOutboundSku: (skuCounts.get(normalizeGiniSku(row.sku)) || 0) > 1,
+    })),
+    pagination: { page, limit, total, pages: Math.ceil(total / limit) || 0 },
+    requiresSelection: true,
+    autoSelected: false,
+  };
+}
+
+async function mappingRevisions(merchantId, product) {
+  const collectionId = String(product?.collectionName?._id || product?.collectionId || "").trim();
+  const [collection, vendors] = await Promise.all([
+    collectionId
+      ? GiniCollectionMapping.findOne({ merchantId, platform: "gini", brownCollectionId: collectionId }).lean()
+      : null,
+    GiniVendorMapping.find({ merchantId, platform: "gini" }).select("groupKey revision status selectedProductId").lean(),
+  ]);
+  return {
+    collectionRevision: Number(collection?.revision || 0),
+    collectionStatus: collection?.status || "",
+    vendorRevisions: vendors.map((row) => `${row.groupKey}:${row.revision}:${row.status}:${row.selectedProductId}`).sort(),
+  };
+}
+
+async function mappedTaxonomy(merchantId, product, collection) {
+  const snapshot = await GiniCategorySnapshot.findOne({ merchantId }).lean();
+  const category = (snapshot?.categories || []).find((row) => String(row.id) === String(collection?.giniCategoryId || ""));
+  const subcategory = (category?.subcategories || []).find(
+    (row) => String(row.id) === String(collection?.giniSubcategoryId || "")
+  );
+  return {
+    giniCategoryId: collection?.giniCategoryId || "",
+    giniCategoryName: category?.name || "",
+    giniSubcategoryId: collection?.giniSubcategoryId || "",
+    giniSubcategoryName: subcategory?.name || "",
+    brownCollectionId: String(product?.collectionName?._id || ""),
+  };
+}
+
+export async function validateGiniSyncOneProduct(productId) {
+  const merchant = await currentMerchant();
+  const product = await loadProduct(productId);
+  const sku = effectiveParentSku(product);
+  const availability = productAvailability(product);
+  const stock = productStock(product);
+  const image = productImage(product);
+  const genuineVariants = productHasGenuineVariants(product);
+  const rules = await loadGiniCommissionRules({ activeOnly: true });
+  const pricing = previewGiniProductPrice(product, rules);
+  const checks = [];
+
+  const add = (id, ok, reason = "") => {
+    checks.push({ id, ok: Boolean(ok), reason: ok ? "" : reason });
+  };
+
+  add("api_connection", merchant.connected, "not_connected");
+  let vendor;
+  try {
+    vendor = await evaluateGiniVendorEligibility(String(product._id));
+  } catch (err) {
+    vendor = { eligible: false, reason: err.code || "vendor_mapping" };
+  }
+  add("vendor_mapping", vendor.eligible, vendor.reason || "vendor_mapping");
+
+  let collection;
+  try {
+    collection = await evaluateGiniCollectionEligibility(product);
+  } catch (err) {
+    collection = { eligible: false, reason: err.code || "collection_mapping" };
+  }
+  add("collection_mapping", collection.eligible, collection.reason || "collection_mapping");
+  add("availability", availability.available, "unavailable");
+  add("sku", Boolean(sku), "missing_sku");
+  add("price", !pricing.priceReview && Number(pricing.finalPrice) > 0, pricing.priceReviewReason || "invalid_price");
+  add(
+    "stock",
+    Number.isInteger(Number(stock)) && Number(stock) >= 0 && Number(stock) <= 500000,
+    "invalid_stock"
+  );
+  add("image", Boolean(image), "missing_image");
+  add("simple_product", !genuineVariants, "genuine_variants");
+  add("commission", !pricing.priceReview, pricing.priceReviewReason || "price_review");
+
+  const taxonomy = await mappedTaxonomy(merchant.merchantId, product, collection);
+  const blocked = checks.some((check) => !check.ok);
+  return {
+    merchant,
+    product: {
+      ...productCard(product),
+      description: localizedText(product?.overrides?.description || product.description),
+      title: productDisplayName(product),
+    },
+    sku,
+    stock: Number(stock),
+    image,
+    genuineVariants,
+    vendor,
+    collection,
+    taxonomy,
+    pricing,
+    noRuleApplies: Boolean(pricing.noRuleApplies),
+    requiresNoRuleAcknowledgment: Boolean(pricing.noRuleApplies),
+    checks,
+    blocked,
+    colorMappingRequired: false,
+    sizeMappingRequired: false,
+  };
+}
+
+function remoteProductFrom(json) {
+  const data = json?.data && !Array.isArray(json.data) ? json.data : json;
+  if (!data || typeof data !== "object") return null;
+  if (data.id == null && !data.sku) return null;
+  return data;
+}
+
+function remoteListFrom(json) {
+  if (Array.isArray(json?.data)) return json.data;
+  if (Array.isArray(json)) return json;
+  return [];
+}
+
+async function readRemoteById(credentials, productId) {
+  try {
+    const result = await giniGetProduct({ ...credentials, timeoutMs: 15000 }, productId);
+    return remoteProductFrom(result.json);
+  } catch (err) {
+    if (err instanceof GiniClientError && (err.httpStatus === 404 || err.code === "not_found")) return null;
+    throw err;
+  }
+}
+
+async function auditReference(merchantId, sku, productId) {
+  const auditId = await latestAuditId(merchantId);
+  if (!auditId) return null;
+  const key = normalizeGiniSku(sku);
+  const rows = await GiniCatalogAuditProduct.find({
+    merchantId,
+    auditId,
+    $or: [{ skuNormalized: key }, { brownstoreProductId: String(productId) }],
+  })
+    .limit(8)
+    .lean();
+  if (!rows.length) return null;
+  const exact = rows.filter((row) => normalizeGiniSku(row.sku) === key);
+  const chosen = exact[0] || rows[0];
+  return {
+    auditId,
+    giniProductId: chosen.giniProductId || "",
+    sku: chosen.sku || "",
+    matchStatus: chosen.matchStatus || "",
+    protectionStatus: chosen.protectionStatus || "unknown",
+    variantStatus: chosen.variantStatus || "pending",
+    provisional: true,
+  };
+}
+
+function remoteHasGenuineVariants(detail) {
+  const variants = Array.isArray(detail?.variants) ? detail.variants : [];
+  return variants.length > 0;
+}
+
+export async function verifyGiniSyncOneRemote(productId) {
+  const local = await validateGiniSyncOneProduct(productId);
+  const credentials = await resolveGiniCredentials();
+  const sku = local.sku;
+  if (!sku) {
+    return {
+      ...local,
+      remoteIdentity: {
+        verified: false,
+        status: "missing_sku",
+        reason: "missing_sku",
+        createBlocked: true,
+      },
+    };
+  }
+
+  const audit = await auditReference(local.merchant.merchantId, sku, local.product.productId);
+  let listed;
+  try {
+    listed = await giniListProducts({ ...credentials, timeoutMs: 15000 }, { sku, per_page: 5 });
+  } catch (err) {
+    return {
+      ...local,
+      remoteIdentity: {
+        verified: false,
+        confirmedAbsent: false,
+        lookupFailed: true,
+        status: "lookup_failed",
+        reason: err.code || "lookup_failed",
+        createBlocked: true,
+        updateBlocked: true,
+        operatingMode: "blocked",
+        merchantId: local.merchant.merchantId,
+        merchantName: local.merchant.merchantName,
+        remoteProductId: "",
+        remoteSku: "",
+        identifiedByName: false,
+      },
+      remoteDetail: null,
+    };
+  }
+  if (!Array.isArray(listed.json?.data) && !Array.isArray(listed.json)) {
+    return {
+      ...local,
+      remoteIdentity: {
+        verified: false,
+        confirmedAbsent: false,
+        lookupFailed: true,
+        status: "lookup_failed",
+        reason: "incomplete_response",
+        createBlocked: true,
+        updateBlocked: true,
+        operatingMode: "blocked",
+        merchantId: local.merchant.merchantId,
+        merchantName: local.merchant.merchantName,
+        remoteProductId: "",
+        remoteSku: "",
+        identifiedByName: false,
+      },
+      remoteDetail: null,
+    };
+  }
+  const matches = remoteListFrom(listed.json).filter((row) => String(row?.sku || "") === sku);
+  const normalizedMatches = remoteListFrom(listed.json).filter(
+    (row) => normalizeGiniSku(row?.sku) === normalizeGiniSku(sku)
+  );
+
+  let status = "verified";
+  let reason = "";
+  if (matches.length > 1 || (matches.length === 0 && normalizedMatches.length > 1)) {
+    status = "ambiguous";
+    reason = "ambiguous_remote_match";
+  } else if (matches.length === 0 && normalizedMatches.length === 1 && String(normalizedMatches[0].sku) !== sku) {
+    status = "normalization_collision";
+    reason = "normalization_collision";
+  } else if (matches.length === 0) {
+    status = "missing";
+    reason = "missing_remote_product";
+  }
+
+  let detail = null;
+  if (status === "verified") {
+    const listedMatch = matches[0];
+    const remoteId = String(listedMatch.id || "");
+    if (audit?.giniProductId && String(audit.giniProductId) !== remoteId) {
+      const byAuditId = await readRemoteById(credentials, audit.giniProductId);
+      if (byAuditId && String(byAuditId.id) !== remoteId) {
+        status = "mismatch";
+        reason = "remote_identity_mismatch";
+      }
+    }
+    if (status === "verified") {
+      detail = (await readRemoteById(credentials, remoteId)) || listedMatch;
+      if (!detail) {
+        status = "missing";
+        reason = "missing_remote_product";
+      } else if (String(detail.sku || "") !== sku) {
+        status = "mismatch";
+        reason = "remote_sku_mismatch";
+      } else if (audit?.matchStatus === "ambiguous") {
+        status = "manual_review";
+        reason = "audit_ambiguous";
+      } else if (remoteHasGenuineVariants(detail)) {
+        status = "remote_variants";
+        reason = "remote_genuine_variants";
+      }
+    }
+  } else if (audit?.giniProductId && status === "missing") {
+    try {
+      const byAuditId = await readRemoteById(credentials, audit.giniProductId);
+      if (byAuditId) {
+        status = "mismatch";
+        reason = "remote_identity_mismatch";
+        detail = byAuditId;
+      }
+    } catch (err) {
+      status = "lookup_failed";
+      reason = err.code || "lookup_failed";
+    }
+  }
+
+  const confirmedAbsent = status === "missing";
+  const lookupFailed = status === "lookup_failed";
+
+  const protectionStatus =
+    audit?.protectionStatus === "protected" || audit?.protectionStatus === "unknown"
+      ? audit.protectionStatus
+      : "unknown";
+
+  return {
+    ...local,
+    remoteIdentity: {
+      verified: status === "verified",
+      confirmedAbsent,
+      lookupFailed,
+      status,
+      reason,
+      createBlocked: !confirmedAbsent,
+      updateBlocked: status !== "verified",
+      operatingMode: status === "verified" ? "update_existing" : confirmedAbsent ? "create_new" : "blocked",
+      merchantId: local.merchant.merchantId,
+      merchantName: local.merchant.merchantName,
+      remoteProductId: detail?.id != null ? String(detail.id) : "",
+      remoteSku: detail?.sku || "",
+      remoteName: detail?.name || "",
+      remoteVariants: Array.isArray(detail?.variants) ? detail.variants.length : 0,
+      visibility: detail?.is_visible,
+      protectionStatus,
+      orderHistory: protectionStatus === "protected" ? "Protected" : "Unknown",
+      auditReference: audit,
+      identifiedByName: false,
+    },
+    remoteDetail: detail
+      ? {
+          id: String(detail.id || ""),
+          sku: detail.sku || "",
+          name: detail.name || "",
+          description: detail.description || "",
+          price: detail.price,
+          quantity: detail.quantity,
+          security_stock: detail.security_stock,
+          is_visible: detail.is_visible,
+          category: detail.category || null,
+          subcategory: detail.subcategory || null,
+          product_brand: detail.product_brand || null,
+          category_id: detail.category_id,
+          subcategory_id: detail.subcategory_id,
+          product_brand_id: detail.product_brand_id,
+          variants: Array.isArray(detail.variants) ? detail.variants : [],
+        }
+      : null,
+  };
+}
+
+function comparisonRows(local, remote) {
+  const proposedPrice = local.pricing.finalPrice;
+  const proposedQty = local.stock;
+  const mappedCategory = local.taxonomy.giniCategoryName || local.taxonomy.giniCategoryId || "";
+  const mappedSubcategory = local.taxonomy.giniSubcategoryName || local.taxonomy.giniSubcategoryId || "";
+  const remoteCategory = remote?.category?.name || (remote?.category_id != null ? String(remote.category_id) : "");
+  const remoteSubcategory =
+    remote?.subcategory?.name || (remote?.subcategory_id != null ? String(remote.subcategory_id) : "");
+  const remoteBrand = remote?.product_brand?.name || (remote?.product_brand_id != null ? String(remote.product_brand_id) : "");
+  return [
+    { field: "title", current: remote?.name ?? null, proposed: local.product.title || null, writable: false },
+    { field: "description", current: remote?.description ?? null, proposed: local.product.description || null, writable: false },
+    { field: "sku", current: remote?.sku ?? null, proposed: remote?.sku ?? null, writable: false, preserved: true },
+    { field: "giniProductId", current: remote?.id ?? null, proposed: remote?.id ?? null, writable: false, preserved: true },
+    {
+      field: "category",
+      current: remoteCategory || null,
+      proposed: mappedCategory || null,
+      writable: false,
+      changed: Boolean(mappedCategory && remoteCategory && mappedCategory !== remoteCategory),
+    },
+    {
+      field: "subcategory",
+      current: remoteSubcategory || null,
+      proposed: mappedSubcategory || null,
+      writable: false,
+      changed: Boolean(mappedSubcategory && remoteSubcategory && mappedSubcategory !== remoteSubcategory),
+    },
+    { field: "brand", current: remoteBrand || null, proposed: remoteBrand || null, writable: false, preserved: true },
+    { field: "price", current: remote?.price ?? null, proposed: proposedPrice, writable: true },
+    { field: "quantity", current: remote?.quantity ?? null, proposed: proposedQty, writable: true },
+    {
+      field: "securityStock",
+      current: remote?.security_stock ?? null,
+      proposed: remote?.security_stock ?? null,
+      writable: false,
+      preserved: true,
+    },
+    {
+      field: "visibility",
+      current: remote?.is_visible ?? null,
+      proposed: remote?.is_visible ?? null,
+      writable: false,
+      preserved: true,
+    },
+    {
+      field: "commission",
+      current: null,
+      proposed: local.pricing.noRuleApplies ? "0%" : `${local.pricing.commissionPercentage}%`,
+      writable: false,
+    },
+    { field: "finalPrice", current: remote?.price ?? null, proposed: proposedPrice, writable: true },
+  ];
+}
+
+async function buildFingerprint(local, remote) {
+  const revisions = await mappingRevisions(local.merchant.merchantId, await loadProduct(local.product.productId));
+  return fingerprintOf({
+    merchantId: local.merchant.merchantId,
+    productId: local.product.productId,
+    sku: local.sku,
+    stock: local.stock,
+    finalPrice: local.pricing.finalPrice,
+    commissionPercentage: local.pricing.commissionPercentage,
+    noRuleApplies: local.pricing.noRuleApplies,
+    winningRuleId: local.pricing.winningRule?.id || "",
+    remoteId: remote?.id || "",
+    remoteSku: remote?.sku || "",
+    remotePrice: remote?.price ?? null,
+    remoteQuantity: remote?.quantity ?? null,
+    remoteVisibility: remote?.is_visible ?? null,
+    ...revisions,
+  });
+}
+
+export async function previewGiniSyncOneProduct(productId, administrator = {}, options = {}) {
+  const verified = await verifyGiniSyncOneRemote(productId);
+  const requestedMode = options.mode || verified.remoteIdentity?.operatingMode || "blocked";
+  if (requestedMode === "create_new" || (requestedMode !== "update_existing" && verified.remoteIdentity?.confirmedAbsent)) {
+    const { previewGiniSyncOneCreateFromRequest } = await import("./giniSyncOneCreate.js");
+    return previewGiniSyncOneCreateFromRequest(productId, administrator, options);
+  }
+  const remote = verified.remoteDetail;
+  const payload = {
+    price: verified.pricing.finalPrice,
+    quantity: verified.stock,
+  };
+  const comparison = comparisonRows(verified, remote);
+  const blocked =
+    verified.blocked ||
+    !verified.remoteIdentity.verified ||
+    verified.pricing.priceReview ||
+    payload.price == null ||
+    payload.quantity == null;
+  const fingerprint = await buildFingerprint(verified, remote);
+  const expiresAt = new Date(Date.now() + PREVIEW_TTL_MS);
+  const preview = await GiniSyncOnePreview.create({
+    merchantId: verified.merchant.merchantId,
+    brownstoreProductId: verified.product.productId,
+    remoteProductId: verified.remoteIdentity.remoteProductId,
+    sku: verified.sku,
+    fingerprint,
+    status: blocked ? "preview_only" : "ready_for_confirmation",
+    payload,
+    comparison,
+    localValidation: {
+      checks: verified.checks,
+      blocked: verified.blocked,
+      noRuleApplies: verified.noRuleApplies,
+      pricing: verified.pricing,
+    },
+    remoteIdentity: verified.remoteIdentity,
+    expiresAt,
+    createdBy: String(administrator.id || ""),
+  });
+
+  const attempt = await GiniSyncOneAttempt.create({
+    merchantId: verified.merchant.merchantId,
+    brownstoreProductId: verified.product.productId,
+    remoteProductId: verified.remoteIdentity.remoteProductId,
+    sku: verified.sku,
+    previewId: String(preview._id),
+    previewTimestamp: preview.createdAt,
+    approvedFields: [],
+    before: { price: remote?.price ?? null, quantity: remote?.quantity ?? null, visibility: remote?.is_visible ?? null },
+    after: { price: payload.price, quantity: payload.quantity, visibility: remote?.is_visible ?? null },
+    requestStatus: blocked ? "preview_only" : "ready_for_confirmation",
+    verificationResult: blocked ? "blocked" : "preview_ready",
+    administratorId: String(administrator.id || ""),
+    administratorEmail: String(administrator.email || ""),
+    startedAt: new Date(),
+    finishedAt: new Date(),
+  });
+
+  return {
+    previewId: String(preview._id),
+    expiresAt,
+    status: preview.status,
+    blocked,
+    merchant: verified.merchant,
+    product: verified.product,
+    checks: verified.checks,
+    pricing: verified.pricing,
+    noRuleApplies: verified.noRuleApplies,
+    requiresNoRuleAcknowledgment: verified.requiresNoRuleAcknowledgment,
+    remoteIdentity: verified.remoteIdentity,
+    comparison,
+    payload,
+    approvedFields: APPROVED_FIELDS,
+    visibilityUnchanged: true,
+    createsProduct: false,
+    confirmation: {
+      merchantId: verified.merchant.merchantId,
+      merchantName: verified.merchant.merchantName,
+      brownstoreProductId: verified.product.productId,
+      brownstoreName: verified.product.name,
+      remoteProductId: verified.remoteIdentity.remoteProductId,
+      sku: verified.sku,
+      currentPrice: remote?.price ?? null,
+      proposedPrice: payload.price,
+      currentStock: remote?.quantity ?? null,
+      proposedStock: payload.quantity,
+      noNewProduct: true,
+      visibilityUnchanged: true,
+    },
+    attempt: publicAttempt(attempt),
+  };
+}
+
+async function loadFreshPreview(previewId) {
+  const preview = await GiniSyncOnePreview.findById(previewId);
+  if (!preview) fail("Update preview was not found.", 404, "missing_preview");
+  if (preview.consumedAt) fail("This preview was already used.", 409, "duplicate_submission");
+  if (preview.expiresAt.getTime() <= Date.now()) fail("This preview has expired. Generate a new preview.", 409, "expired_preview");
+  if (preview.status !== "ready_for_confirmation") {
+    fail("This preview is not ready for confirmation.", 409, "preview_not_ready");
+  }
+  return preview;
+}
+
+async function verifyApplied(credentials, remoteProductId, payload, visibility) {
+  const detail = await readRemoteById(credentials, remoteProductId);
+  if (!detail) {
+    return { ok: false, uncertain: true, detail: null, reason: "readback_missing" };
+  }
+  const priceOk = asMoney(detail.price) === asMoney(payload.price);
+  const qtyOk = asInt(detail.quantity) === asInt(payload.quantity);
+  const visibilityOk = detail.is_visible === visibility || String(detail.is_visible) === String(visibility);
+  return {
+    ok: priceOk && qtyOk && visibilityOk,
+    uncertain: false,
+    detail,
+    reason: priceOk && qtyOk ? (visibilityOk ? "verified" : "visibility_changed") : "readback_mismatch",
+  };
+}
+
+export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}) {
+  if (input.confirm !== true) fail("Explicit administrator confirmation is required.", 400, "confirmation_required");
+  if (input.acknowledgeNoCreate !== true) {
+    fail("Confirm that no new Gini product will be created.", 400, "confirmation_required");
+  }
+  if (input.acknowledgeVisibilityUnchanged !== true) {
+    fail("Confirm that visibility will remain unchanged.", 400, "confirmation_required");
+  }
+
+  const preview = await loadFreshPreview(input.previewId);
+  const merchant = await currentMerchant();
+  if (merchant.merchantId !== preview.merchantId) fail("Merchant isolation check failed.", 409, "merchant_mismatch");
+
+  const lockKey = `${preview.merchantId}:${preview.brownstoreProductId}`;
+  if (updateLocks.has(lockKey)) fail("An update for this product is already in progress.", 409, "concurrent_update");
+  const sending = await GiniSyncOneAttempt.findOne({
+    merchantId: preview.merchantId,
+    brownstoreProductId: preview.brownstoreProductId,
+    requestStatus: "sending",
+  }).lean();
+  if (sending) fail("An update for this product is already in progress.", 409, "concurrent_update");
+
+  updateLocks.add(lockKey);
+  let attempt;
+  try {
+    const local = await validateGiniSyncOneProduct(preview.brownstoreProductId);
+    if (local.blocked) fail("Local validation failed. Generate a new preview.", 409, "validation_failed");
+    if (local.noRuleApplies && input.acknowledgeNoCommissionRule !== true) {
+      fail("Acknowledge the 0% commission before this test update.", 400, "no_rule_acknowledgment_required");
+    }
+    const verified = await verifyGiniSyncOneRemote(preview.brownstoreProductId);
+    if (!verified.remoteIdentity.verified) {
+      fail("Remote identity could not be revalidated.", 409, "identity_failed");
+    }
+    if (
+      verified.remoteIdentity.remoteProductId !== preview.remoteProductId ||
+      verified.sku !== preview.sku ||
+      verified.remoteIdentity.remoteSku !== preview.sku
+    ) {
+      fail("Remote product identity changed after the preview.", 409, "identity_changed");
+    }
+    const fingerprint = await buildFingerprint(verified, verified.remoteDetail);
+    if (fingerprint !== preview.fingerprint) {
+      fail("The preview is no longer current. Generate a new preview.", 409, "preview_changed");
+    }
+
+    const payload = {
+      price: local.pricing.finalPrice,
+      quantity: local.stock,
+    };
+    if (payload.price !== preview.payload.price || payload.quantity !== preview.payload.quantity) {
+      fail("Source price or stock changed after the preview.", 409, "preview_changed");
+    }
+
+    preview.consumedAt = new Date();
+    preview.status = "sending";
+    await preview.save();
+
+    attempt = await GiniSyncOneAttempt.create({
+      merchantId: preview.merchantId,
+      brownstoreProductId: preview.brownstoreProductId,
+      remoteProductId: preview.remoteProductId,
+      sku: preview.sku,
+      previewId: String(preview._id),
+      previewTimestamp: preview.createdAt,
+      approvedFields: APPROVED_FIELDS,
+      before: {
+        price: verified.remoteDetail?.price ?? null,
+        quantity: verified.remoteDetail?.quantity ?? null,
+        visibility: verified.remoteDetail?.is_visible ?? null,
+      },
+      after: {
+        price: payload.price,
+        quantity: payload.quantity,
+        visibility: verified.remoteDetail?.is_visible ?? null,
+      },
+      requestStatus: "sending",
+      administratorId: String(administrator.id || ""),
+      administratorEmail: String(administrator.email || ""),
+      startedAt: new Date(),
+    });
+
+    const credentials = await resolveGiniCredentials();
+    const visibility = verified.remoteDetail?.is_visible;
+    let writeResult = null;
+    try {
+      writeResult = await giniPatchProductStock(
+        { ...credentials, timeoutMs: 15000 },
+        preview.remoteProductId,
+        payload
+      );
+    } catch (err) {
+      const timedOut = err?.code === "timeout" || err?.classification === "timeout" || /timed out/i.test(err?.message || "");
+      if (timedOut) {
+        const readback = await verifyApplied(credentials, preview.remoteProductId, payload, visibility).catch(() => ({
+          ok: false,
+          uncertain: true,
+          detail: null,
+          reason: "timeout_readback_failed",
+        }));
+        attempt.requestStatus = readback.ok ? "verified_success" : "uncertain_outcome";
+        attempt.verificationResult = readback.ok ? "verified_after_timeout" : "uncertain_timeout";
+        attempt.errorMessage = sanitizeGiniText(err.message);
+        attempt.finishedAt = new Date();
+        if (readback.detail) {
+          attempt.after = {
+            price: readback.detail.price,
+            quantity: readback.detail.quantity,
+            visibility: readback.detail.is_visible,
+          };
+        }
+        await attempt.save();
+        preview.status = attempt.requestStatus;
+        await preview.save();
+        return {
+          status: attempt.requestStatus,
+          verified: readback.ok,
+          retried: false,
+          remoteProductId: preview.remoteProductId,
+          attempt: publicAttempt(attempt),
+        };
+      }
+      attempt.requestStatus = "failed";
+      attempt.verificationResult = "write_failed";
+      attempt.errorMessage = sanitizeGiniText(err.message);
+      attempt.finishedAt = new Date();
+      await attempt.save();
+      preview.status = "failed";
+      await preview.save();
+      throw err;
+    }
+
+    attempt.requestStatus = "accepted_or_queued";
+    attempt.verificationResult = "accepted";
+    await attempt.save();
+
+    const acceptedPrice = writeResult?.json?.data?.price;
+    const acceptedQty = writeResult?.json?.data?.quantity;
+    const readback = await verifyApplied(credentials, preview.remoteProductId, payload, visibility);
+    if (readback.ok) {
+      attempt.requestStatus = "verified_success";
+      attempt.verificationResult = "verified";
+      attempt.after = {
+        price: readback.detail.price,
+        quantity: readback.detail.quantity,
+        visibility: readback.detail.is_visible,
+      };
+    } else if (writeResult?.httpStatus === 202) {
+      attempt.requestStatus = "accepted_or_queued";
+      attempt.verificationResult = "queued_unverified";
+    } else {
+      attempt.requestStatus = "failed";
+      attempt.verificationResult = readback.reason;
+      attempt.errorMessage = "The remote product was re-read, but the applied price or quantity did not match the approved values.";
+    }
+    if (acceptedPrice != null || acceptedQty != null) {
+      attempt.after = {
+        ...(attempt.after || {}),
+        acceptedPrice: acceptedPrice ?? null,
+        acceptedQuantity: acceptedQty ?? null,
+      };
+    }
+    attempt.finishedAt = new Date();
+    await attempt.save();
+    preview.status = attempt.requestStatus;
+    await preview.save();
+    return {
+      status: attempt.requestStatus,
+      verified: attempt.requestStatus === "verified_success",
+      retried: false,
+      remoteProductId: preview.remoteProductId,
+      attempt: publicAttempt(attempt),
+    };
+  } catch (err) {
+    if (attempt && attempt.requestStatus === "sending") {
+      attempt.requestStatus = "failed";
+      attempt.errorMessage = sanitizeGiniText(err.message);
+      attempt.finishedAt = new Date();
+      await attempt.save();
+    }
+    throw err;
+  } finally {
+    updateLocks.delete(lockKey);
+  }
+}
+
+export async function listGiniSyncOneAttempts(query = {}) {
+  const merchant = await currentMerchant();
+  const limit = Math.min(24, Math.max(1, Number(query.limit) || 12));
+  const rows = await GiniSyncOneAttempt.find({ merchantId: merchant.merchantId })
+    .sort({ createdAt: -1 })
+    .limit(limit)
+    .lean();
+  return { attempts: rows.map(publicAttempt) };
+}

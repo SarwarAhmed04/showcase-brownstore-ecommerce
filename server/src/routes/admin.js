@@ -91,6 +91,8 @@ import { giniCatalogAuditRouter } from "./giniCatalogAudit.js";
 import { giniVendorMappingRouter } from "./giniVendorMapping.js";
 import { giniCollectionMappingRouter } from "./giniCollectionMapping.js";
 import { giniVariantMappingRouter } from "./giniVariantMapping.js";
+import { giniCommissionRouter } from "./giniCommission.js";
+import { giniSyncOneRouter } from "./giniSyncOne.js";
 import { vendorControlsRouter } from "./vendorControls.js";
 import {
   applyAvailability,
@@ -119,6 +121,8 @@ adminRouter.use(giniCatalogAuditRouter);
 adminRouter.use(giniVendorMappingRouter);
 adminRouter.use(giniCollectionMappingRouter);
 adminRouter.use(giniVariantMappingRouter);
+adminRouter.use(giniCommissionRouter);
+adminRouter.use(giniSyncOneRouter);
 adminRouter.use(vendorControlsRouter);
 
 // Elryan WIP: mount only when the local module file exists.

@@ -330,6 +330,13 @@ export default function GiniVariantsManagement({ t }) {
             <p className="mt-1 text-xs text-brown/55">
               {t.giniRemoteVariantStatus}: {row.remoteVariantStatus === "checked" ? t.giniRemoteChecked : t.giniRemoteUnverified}
             </p>
+            {row.pricing ? (
+              <p className="mt-1 text-xs text-brown/55">
+                {t.giniWinningRule}: {row.pricing.priceReview ? t.giniPriceReviewRequired : row.pricing.winningRule ? `${row.pricing.commissionScope} · ${row.pricing.commissionPercentage}%` : t.giniNoCommissionRule}
+                {" · "}
+                {t.giniFinalPrice}: {row.pricing.finalPrice == null ? "—" : row.pricing.finalPrice}
+              </p>
+            ) : null}
             {row.vendorBlocked ? <p className="mt-1 text-xs text-amber-800">{t.giniVendorBlocked}</p> : null}
             {row.collectionBlocked ? <p className="mt-1 text-xs text-amber-800">{t.giniCollectionBlocked}</p> : null}
             <button type="button" className={`${GHOST} mt-4`} disabled={busy} onClick={() => openPreview(row.productId)}>
@@ -353,6 +360,11 @@ export default function GiniVariantsManagement({ t }) {
           <p className="mt-1 text-xs text-brown/55">
             {t.giniRemoteVariantStatus}: {preview.remoteVariantStatus === "checked" ? t.giniRemoteChecked : t.giniRemoteUnverified}
           </p>
+          {preview.pricing ? (
+            <p className="mt-1 text-xs text-brown/55">
+              {preview.pricing.selectionNote} · {t.giniFinalPrice}: {preview.pricing.finalPrice == null ? "—" : preview.pricing.finalPrice}
+            </p>
+          ) : null}
           <div className="mt-4 grid gap-3">
             {(preview.plan?.rows || []).map((row) => (
               <div key={`${row.variantId}:${row.sizeId}`} className="rounded-2xl bg-cream p-4">
@@ -365,6 +377,19 @@ export default function GiniVariantsManagement({ t }) {
                     <p className="text-xs text-brown/55">
                       {t.giniSourcePriceStock}: {row.price} · {row.stock == null ? "—" : row.stock}
                     </p>
+                    {(() => {
+                      const priced = (preview.variantPricing?.rows || []).find(
+                        (item) => item.variantId === row.variantId && item.sizeId === row.sizeId
+                      );
+                      if (!priced) return null;
+                      return (
+                        <p className="text-xs text-brown/55">
+                          {t.giniBasePrice}: {priced.sourcePrice == null ? "—" : priced.sourcePrice} · {t.giniCommissionPercent}:{" "}
+                          {priced.commissionPercentage}% · {t.giniFinalPrice}: {priced.finalPrice == null ? "—" : priced.finalPrice}
+                          {priced.priceReview ? ` · ${t.giniPriceReviewRequired}` : ""}
+                        </p>
+                      );
+                    })()}
                   </div>
                 </div>
                 <div className="mt-3 grid gap-3 md:grid-cols-[1fr_auto]">

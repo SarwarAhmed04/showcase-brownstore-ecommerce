@@ -10,6 +10,7 @@ export const GINI_PRODUCTS_PATH = "/api/v2.0/third-party/products";
 export const GINI_ORDERS_PATH = "/api/v2.0/third-party/orders";
 export const GINI_CATEGORIES_PATH = "/api/v2.0/third-party/categories";
 export const GINI_ATTRIBUTES_PATH = "/api/v2.0/third-party/attributes";
+export const GINI_PRODUCT_BRANDS_PATH = "/api/v2.0/third-party/product-brands";
 export const GINI_USER_AGENT = "BrownStore-GiniClient/1.0";
 
 let fetchImpl = globalThis.fetch.bind(globalThis);
@@ -124,6 +125,23 @@ export function buildGiniSigningString({ method, path, query = "", body = "", ti
   const payload = body == null ? "" : String(body);
   const ts = String(timestamp || "");
   return `${verb}${requestPath}?${canonical}${payload}${ts}`;
+}
+
+export function sha256Hex(bytes) {
+  return crypto.createHash("sha256").update(bytes).digest("hex");
+}
+
+export function canonicalMultipartBody(fields = [], files = []) {
+  const pairs = [];
+  for (const [key, value] of fields) {
+    if (value == null) continue;
+    pairs.push([String(key), String(value)]);
+  }
+  files.forEach((file, index) => {
+    const key = file.field || `images[${index}]`;
+    pairs.push([key, sha256Hex(file.bytes)]);
+  });
+  return canonicalPairs(pairs);
 }
 
 export function signGiniRequest({ method, path, query = "", body = "", timestamp, clientSecret }) {
@@ -356,6 +374,7 @@ export async function giniRequest({
       serverTime: headerValue(response, "x-server-time"),
       requestId: headerValue(response, "x-request-id"),
       rateLimitRemaining: headerValue(response, "x-ratelimit-remaining"),
+      idempotencyReplayed: headerValue(response, "idempotency-replayed"),
     };
   }
 
@@ -453,4 +472,163 @@ export async function giniGetAttribute(credentials, attributeId) {
     method: "GET",
     path: `${GINI_ATTRIBUTES_PATH}/${encodeURIComponent(String(attributeId))}`,
   });
+}
+
+export async function giniPatchProductStock(credentials, productId, body) {
+  return giniRequest({
+    ...credentials,
+    method: "PATCH",
+    path: `${GINI_PRODUCTS_PATH}/${encodeURIComponent(String(productId))}/stock`,
+    body,
+  });
+}
+
+export async function giniListProductBrands(credentials, query = {}) {
+  return giniRequest({
+    ...credentials,
+    method: "GET",
+    path: GINI_PRODUCT_BRANDS_PATH,
+    query,
+  });
+}
+
+export async function giniCreateProduct(credentials, { fields = [], files = [], idempotencyKey = "" } = {}) {
+  return giniMultipartRequest({
+    ...credentials,
+    method: "POST",
+    path: GINI_PRODUCTS_PATH,
+    fields,
+    files,
+    idempotencyKey,
+  });
+}
+
+export async function giniMultipartRequest({
+  method = "POST",
+  path,
+  query,
+  fields = [],
+  files = [],
+  clientId,
+  clientSecret,
+  timeoutMs = GINI_DEFAULT_TIMEOUT_MS,
+  timestamp,
+  idempotencyKey = "",
+} = {}) {
+  const verb = String(method || "POST").toUpperCase();
+  const validated = validateGiniBaseUrl(GINI_OFFICIAL_HOST);
+  if (!validated.ok) {
+    throw new GiniClientError(validated.message, { code: "invalid_base_url" });
+  }
+  if (!String(clientId || "").trim() || !String(clientSecret || "").trim()) {
+    throw new GiniClientError("Gini API Client ID and Client Secret are required.", {
+      code: "not_configured",
+      status: 400,
+    });
+  }
+
+  const url = joinGiniUrl(path, query);
+  const parsed = new URL(url);
+  const ts = timestamp != null ? String(timestamp) : unixTimestampSeconds();
+  const signedBody = canonicalMultipartBody(fields, files);
+  const signed = signGiniRequest({
+    method: verb,
+    path: parsed.pathname,
+    query: parsed.search,
+    body: signedBody,
+    timestamp: ts,
+    clientSecret,
+  });
+
+  const form = new FormData();
+  for (const [key, value] of fields) {
+    if (value == null) continue;
+    form.append(String(key), String(value));
+  }
+  files.forEach((file, index) => {
+    const key = file.field || `images[${index}]`;
+    const bytes = file.bytes instanceof Uint8Array ? file.bytes : new Uint8Array(file.bytes || []);
+    const blob = new Blob([bytes], { type: file.contentType || "application/octet-stream" });
+    form.append(key, blob, file.filename || `image-${index}.jpg`);
+  });
+
+  const headers = {
+    Accept: "application/json",
+    "User-Agent": GINI_USER_AGENT,
+    "X-API-KEY": String(clientId).trim(),
+    "X-TIMESTAMP": signed.timestamp,
+    "X-SIGNATURE": signed.signature,
+    "X-SIGNATURE-VERSION": GINI_SIGNATURE_VERSION,
+  };
+  if (idempotencyKey) headers["Idempotency-Key"] = String(idempotencyKey);
+
+  const controller = new AbortController();
+  const timeout = Math.max(1000, Number(timeoutMs) || GINI_DEFAULT_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const started = Date.now();
+
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: verb,
+      headers,
+      body: form,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    const timedOut = err?.name === "AbortError";
+    const classified = classifyGiniFailure({ timedOut, networkError: !timedOut });
+    throw new GiniClientError(classified.message, {
+      status: 502,
+      code: classified.code,
+      classification: classified.classification,
+      httpStatus: 0,
+    });
+  }
+  clearTimeout(timer);
+
+  if (response.status >= 300 && response.status < 400) {
+    throw new GiniClientError("Gini returned a redirect that was not followed.", {
+      status: 502,
+      code: "redirect_blocked",
+      classification: "redirect_blocked",
+      httpStatus: response.status,
+    });
+  }
+
+  const parsedBody = await parseResponse(response);
+  const responseMs = Date.now() - started;
+  if (response.status >= 200 && response.status < 300) {
+    return {
+      ok: true,
+      httpStatus: response.status,
+      json: parsedBody.json,
+      responseMs,
+      endpoint: parsed.pathname,
+      serverTime: headerValue(response, "x-server-time"),
+      requestId: headerValue(response, "x-request-id"),
+      rateLimitRemaining: headerValue(response, "x-ratelimit-remaining"),
+      idempotencyReplayed: headerValue(response, "idempotency-replayed"),
+    };
+  }
+
+  const upstreamError =
+    parsedBody.json?.error || parsedBody.json?.message || (parsedBody.json ? "" : parsedBody.text);
+  const classified = classifyGiniFailure({
+    httpStatus: response.status,
+    errorText: sanitizeGiniText(upstreamError, [clientId, clientSecret]),
+    contentType: parsedBody.contentType,
+  });
+  const error = new GiniClientError(classified.message, {
+    status: response.status === 429 ? 429 : response.status === 422 ? 422 : 502,
+    code: classified.code,
+    classification: classified.classification,
+    httpStatus: response.status,
+    details: { upstream: sanitizeGiniText(upstreamError, [clientId, clientSecret]) },
+  });
+  error.responseMs = responseMs;
+  error.endpoint = parsed.pathname;
+  throw error;
 }

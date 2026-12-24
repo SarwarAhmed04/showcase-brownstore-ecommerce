@@ -655,6 +655,73 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
+  giniCommissions: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/commissions${suffix}`);
+  },
+  saveGiniCommission: (body) =>
+    request("/api/admin/platforms/gini/commissions", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  patchGiniCommission: (id, body) =>
+    request(`/api/admin/platforms/gini/commissions/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteGiniCommission: (id) =>
+    request(`/api/admin/platforms/gini/commissions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  giniSyncOneProducts: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/sync-one/products${suffix}`);
+  },
+  validateGiniSyncOne: (productId) =>
+    request("/api/admin/platforms/gini/sync-one/validate", {
+      method: "POST",
+      body: JSON.stringify({ productId }),
+    }),
+  verifyGiniSyncOneRemote: (productId) =>
+    request("/api/admin/platforms/gini/sync-one/verify-remote", {
+      method: "POST",
+      body: JSON.stringify({ productId }),
+    }),
+  previewGiniSyncOne: (productId, options = {}) =>
+    request("/api/admin/platforms/gini/sync-one/preview", {
+      method: "POST",
+      body: JSON.stringify({ productId, ...options }),
+    }),
+  confirmGiniSyncOne: (body) =>
+    request("/api/admin/platforms/gini/sync-one/confirm", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  confirmGiniSyncOneCreate: (body) =>
+    request("/api/admin/platforms/gini/sync-one/confirm-create", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  giniSyncOneAttempts: () => request("/api/admin/platforms/gini/sync-one/attempts"),
+  giniCommissionPreview: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/commissions/preview${suffix}`);
+  },
   miswagConnection: () => request("/api/admin/platforms/miswag/connection"),
   saveMiswagConnection: (body) =>
     request("/api/admin/platforms/miswag/connection", {

@@ -22,6 +22,7 @@ import {
   sizeKeyFromSize,
   validateGiniSku,
 } from "../utils/giniVariantPlan.js";
+import { loadGiniCommissionRules, previewGiniProductPrice, previewGiniVariantPrices } from "../utils/giniPricing.js";
 
 const MAX_RETRIES = 3;
 const ATTRIBUTE_PAGE_SIZE = 15;
@@ -552,7 +553,7 @@ export async function clearGiniSizeMapping(sizeKey) {
   return mappingPublic(existing);
 }
 
-async function loadEligibilityContext(merchantId) {
+export async function loadEligibilityContext(merchantId) {
   const [groups, vendorMappings, collectionMappings, colorMappings, sizeMappings, skuRows, auditProducts] =
     await Promise.all([
       GiniDuplicateSkuGroup.find({ merchantId }).lean(),
@@ -591,7 +592,7 @@ async function loadEligibilityContext(merchantId) {
   };
 }
 
-function vendorEligibility(product, context) {
+export function vendorEligibility(product, context) {
   const keys = [...new Set(collectProductSkuEntries(product).map((entry) => entry.key))];
   for (const key of keys) {
     const group = context.groupsByKey.get(key);
@@ -607,7 +608,7 @@ function vendorEligibility(product, context) {
   return { eligible: true, reason: "unique_or_selected" };
 }
 
-function collectionEligibility(product, context) {
+export function collectionEligibility(product, context) {
   const collectionId = String(product?.collectionName?._id || "").trim();
   if (!collectionId) return { eligible: false, reason: "missing_collection" };
   const mapping = context.collectionById.get(collectionId);
@@ -616,7 +617,7 @@ function collectionEligibility(product, context) {
   return { eligible: true, reason: "mapped_collection" };
 }
 
-function skuConflicts(plan, context, parentSkus, candidateOwners) {
+export function skuConflicts(plan, context, parentSkus, candidateOwners) {
   const conflicts = [];
   const seen = new Set();
   for (const row of plan.rows) {
@@ -672,7 +673,7 @@ async function ensurePlannedSkus(merchantId, plan) {
   }
 }
 
-function readinessFor(plan, context, vendor, collection, conflicts) {
+export function readinessFor(plan, context, vendor, collection, conflicts) {
   const filters = [];
   if (!vendor.eligible || !collection.eligible) filters.push("other_invalid");
   const needsColor =
@@ -778,8 +779,17 @@ export async function listGiniVariantProducts(query = {}) {
     return true;
   });
   const slice = filtered.slice((page - 1) * limit, page * limit);
+  const pageIds = slice.map((row) => row.productId);
+  const [pageProducts, rules] = await Promise.all([
+    pageIds.length ? Product.find({ _id: { $in: pageIds } }).lean() : [],
+    loadGiniCommissionRules(),
+  ]);
+  const productById = new Map(pageProducts.map((product) => [String(product._id), product]));
   return {
-    products: slice.map((row) => ({
+    products: slice.map((row) => {
+      const product = productById.get(row.productId);
+      const pricing = product ? previewGiniProductPrice(product, rules) : null;
+      return {
       productId: row.productId,
       ibsherId: row.ibsherId,
       name: row.name,
@@ -801,7 +811,9 @@ export async function listGiniVariantProducts(query = {}) {
       remoteVariantStatus: row.remoteVariantStatus,
       vendorBlocked: row.vendorEligibility.eligible !== true,
       collectionBlocked: row.collectionEligibility.eligible !== true,
-    })),
+      pricing,
+      };
+    }),
     pagination: { page, limit, total: filtered.length, pages: Math.ceil(filtered.length / limit) || 0 },
     summary: summarizeVariantRows(rows),
   };
@@ -827,9 +839,7 @@ function summarizeVariantRows(rows) {
 
 export async function getGiniVariantPreview(productId) {
   const { merchantId } = await currentMerchant();
-  const product = await Product.findById(productId)
-    .select("_id ibsherId itemCode sku name price discountPrice variants overrides createdBy collectionName isActive")
-    .lean();
+  const product = await Product.findById(productId).lean();
   if (!product) throw new GiniClientError("Product was not found.", { status: 404, code: "product_not_found" });
   const context = await loadEligibilityContext(merchantId);
   const plan = planProductVariants(product, { skus: context.skuByIdentity, assignments: context.assignments });
@@ -845,17 +855,32 @@ export async function getGiniVariantPreview(productId) {
       .filter(([, mapping]) => mapping.status === "active")
       .map(([key, mapping]) => [key, mapping.giniSizeValue])
   );
+  const rules = await loadGiniCommissionRules();
+  const pricing = previewGiniProductPrice(product, rules);
+  const variantPricing = previewGiniVariantPrices(product, plan, rules);
+  const payloadPreview = previewMultipartPayload(plan, {
+    colorAttributeId: attributes.colorAttribute?.id || "",
+    sizeAttributeId: attributes.sizeAttribute?.id || "",
+    colors,
+    sizes,
+  });
+  payloadPreview.variants = payloadPreview.variants.map((item, index) => {
+    const priced = variantPricing.rows[index];
+    return {
+      ...item,
+      price: priced?.priceReview ? null : priced?.finalPrice ?? null,
+      sourcePrice: priced?.sourcePrice ?? null,
+      priceReview: Boolean(priced?.priceReview),
+    };
+  });
   return {
     plan,
     vendorEligibility: vendorEligibility(product, context),
     collectionEligibility: collectionEligibility(product, context),
     remoteVariantStatus: context.auditByProduct.get(String(product._id))?.variantStatus === "checked" ? "checked" : "unverified",
-    payloadPreview: previewMultipartPayload(plan, {
-      colorAttributeId: attributes.colorAttribute?.id || "",
-      sizeAttributeId: attributes.sizeAttribute?.id || "",
-      colors,
-      sizes,
-    }),
+    pricing,
+    variantPricing,
+    payloadPreview,
   };
 }
 

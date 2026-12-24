@@ -19,6 +19,8 @@ import GiniVendorMapping from "../../components/admin/platform/GiniVendorMapping
 import GiniCollectionMapping from "../../components/admin/platform/GiniCollectionMapping";
 import GiniColorMapping from "../../components/admin/platform/GiniColorMapping";
 import GiniVariantsManagement from "../../components/admin/platform/GiniVariantsManagement";
+import GiniCommissionPreview from "../../components/admin/platform/GiniCommissionPreview";
+import GiniSyncOneProduct from "../../components/admin/platform/GiniSyncOneProduct";
 import { ElryanModuleLoadNotice } from "../../components/admin/platform/ElryanPanelErrorBoundary";
 
 /** Lazy Elryan panels. Keep this specifier static so Vite bundles the production chunk. */
@@ -1028,6 +1030,9 @@ function PartnerCommission({ partnerSlug, t, lang }) {
   });
   const [commissions, setCommissions] = useState([]);
   const [commissionSort, setCommissionSort] = useState("date");
+  const [giniRuleQ, setGiniRuleQ] = useState("");
+  const [giniRuleScope, setGiniRuleScope] = useState("");
+  const [giniRuleStatus, setGiniRuleStatus] = useState("");
   const [scope, setScope] = useState("all");
   const [categoryId, setCategoryId] = useState("");
   const [subCategoryId, setSubCategoryId] = useState("");
@@ -1135,10 +1140,21 @@ function PartnerCommission({ partnerSlug, t, lang }) {
     () => new Set(vendorCommissionCounts.keys()),
     [vendorCommissionCounts]
   );
-  const sortedCommissions = useMemo(
-    () => sortCommissionRules(commissions, commissionSort, t, lang),
-    [commissions, commissionSort, t, lang]
-  );
+  const sortedCommissions = useMemo(() => {
+    const sorted = sortCommissionRules(commissions, commissionSort, t, lang);
+    if (partnerSlug !== "gini") return sorted;
+    const q = giniRuleQ.trim().toLowerCase();
+    return sorted.filter((rule) => {
+      if (giniRuleScope && rule.scope !== giniRuleScope) return false;
+      if (giniRuleStatus === "active" && rule.isActive === false) return false;
+      if (giniRuleStatus === "inactive" && rule.isActive !== false) return false;
+      if (!q) return true;
+      const haystack = [rule.scope, rule.targetId, rule.targetName?.en, rule.targetName?.ku, rule.targetName?.ar]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [commissions, commissionSort, t, lang, partnerSlug, giniRuleQ, giniRuleScope, giniRuleStatus]);
   const preview = useMemo(() => {
     if (scope === "filter") return filterPreviewParams(filterSelection);
     if (scope === "category" && categoryId) return { category: categoryId };
@@ -1537,7 +1553,7 @@ function PartnerCommission({ partnerSlug, t, lang }) {
       setError("");
       setMessage("");
       try {
-        await api.saveCommission({
+        const payload = {
           partner: partnerSlug,
           scope,
           vendorId,
@@ -1547,10 +1563,13 @@ function PartnerCommission({ partnerSlug, t, lang }) {
           collectionId: subCategoryId ? collectionId || "" : "",
           percentage: rate,
           isActive: true,
-        });
+        };
+        if (partnerSlug === "gini") await api.saveGiniCommission(payload);
+        else await api.saveCommission(payload);
         setMessage(t.commissionSaved);
         resetForm();
-        await load();
+        if (partnerSlug === "gini") await loadDetail();
+        else await load();
       } catch (err) {
         setError(err.message);
       } finally {
@@ -1577,16 +1596,19 @@ function PartnerCommission({ partnerSlug, t, lang }) {
     setError("");
     setMessage("");
     try {
-      await api.saveCommission({
+      const payload = {
         partner: partnerSlug,
         scope,
         targetId,
         percentage: rate,
         isActive: true,
-      });
+      };
+      if (partnerSlug === "gini") await api.saveGiniCommission(payload);
+      else await api.saveCommission(payload);
       setMessage(t.commissionSaved);
       resetForm();
-      await load();
+      if (partnerSlug === "gini") await loadDetail();
+      else await load();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -1598,7 +1620,10 @@ function PartnerCommission({ partnerSlug, t, lang }) {
     setBusy(true);
     setError("");
     try {
-      const data = await api.patchCommission(rule.id, { isActive: !rule.isActive });
+      const data =
+        partnerSlug === "gini"
+          ? await api.patchGiniCommission(rule.id, { isActive: !rule.isActive })
+          : await api.patchCommission(rule.id, { isActive: !rule.isActive });
       setCommissions((prev) =>
         prev.map((item) => (item.id === data.commission.id ? data.commission : item))
       );
@@ -1615,9 +1640,11 @@ function PartnerCommission({ partnerSlug, t, lang }) {
     setError("");
     setMessage("");
     try {
-      await api.deleteCommission(rule.id);
+      if (partnerSlug === "gini") await api.deleteGiniCommission(rule.id);
+      else await api.deleteCommission(rule.id);
       setMessage(t.commissionDeleted);
-      await load();
+      if (partnerSlug === "gini") await loadDetail();
+      else await load();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -2137,6 +2164,7 @@ function PartnerCommission({ partnerSlug, t, lang }) {
       {tab === "collectionMapping" && partnerSlug === "gini" ? <GiniCollectionMapping t={t} lang={lang} /> : null}
       {tab === "colorMapping" && partnerSlug === "gini" ? <GiniColorMapping t={t} lang={lang} /> : null}
       {tab === "variantsManagement" && partnerSlug === "gini" ? <GiniVariantsManagement t={t} /> : null}
+      {tab === "syncOne" && partnerSlug === "gini" ? <GiniSyncOneProduct t={t} /> : null}
 
       {tab === "connection" && partnerSlug === "gini" ? <GiniApiConnection t={t} /> : null}
 
@@ -2444,7 +2472,38 @@ function PartnerCommission({ partnerSlug, t, lang }) {
               </label>
             ) : null}
           </div>
-          {commissions.length ? (
+          {partnerSlug === "gini" ? (
+            <div className="mt-4 grid gap-3 md:grid-cols-3">
+              <input
+                className="w-full rounded-full border border-brown/10 bg-cream px-4 py-2.5 text-sm font-semibold text-brown outline-none ring-tan/40 focus:ring-2"
+                value={giniRuleQ}
+                placeholder={t.giniCommissionSearch}
+                onChange={(event) => setGiniRuleQ(event.target.value)}
+              />
+              <select
+                className="w-full rounded-full border border-brown/10 bg-cream px-4 py-2.5 text-sm font-semibold text-brown outline-none ring-tan/40 focus:ring-2"
+                value={giniRuleScope}
+                onChange={(event) => setGiniRuleScope(event.target.value)}
+              >
+                <option value="">{t.allCommission}</option>
+                {SCOPES.map((item) => (
+                  <option key={item} value={item}>
+                    {scopeLabel(t, item)}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="w-full rounded-full border border-brown/10 bg-cream px-4 py-2.5 text-sm font-semibold text-brown outline-none ring-tan/40 focus:ring-2"
+                value={giniRuleStatus}
+                onChange={(event) => setGiniRuleStatus(event.target.value)}
+              >
+                <option value="">{t.allCommission}</option>
+                <option value="active">{t.commissionActive}</option>
+                <option value="inactive">{t.commissionInactive}</option>
+              </select>
+            </div>
+          ) : null}
+          {sortedCommissions.length ? (
             <div className="mt-4 divide-y divide-brown/5">
               {sortedCommissions.map((rule) => (
                 <article
@@ -2526,9 +2585,12 @@ function PartnerCommission({ partnerSlug, t, lang }) {
               ))}
             </div>
           ) : (
-            <p className="mt-4 text-sm text-brown/45">{t.noCommissions}</p>
+            <p className="mt-4 text-sm text-brown/45">
+              {commissions.length ? t.giniNoMatchingCommissions : t.noCommissions}
+            </p>
           )}
         </section>
+        {partnerSlug === "gini" ? <GiniCommissionPreview t={t} /> : null}
       </div>
       ) : null}
 

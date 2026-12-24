@@ -1,0 +1,510 @@
+import { useEffect, useState } from "react";
+import { api } from "../../../api";
+import { imgUrl } from "../../../lib/img";
+
+const BUTTON =
+  "rounded-full bg-brown px-4 py-2.5 text-sm font-semibold text-cream disabled:opacity-50";
+const GHOST =
+  "rounded-full bg-white px-4 py-2.5 text-sm font-semibold text-brown ring-1 ring-brown/10 disabled:opacity-50";
+const CONTROL =
+  "w-full rounded-full border border-brown/10 bg-cream px-4 py-2.5 text-sm font-semibold text-brown outline-none ring-tan/40 focus:ring-2";
+
+function productImg(url) {
+  if (!url) return "";
+  if (url.startsWith("/uploads/")) return imgUrl(`/api/media${url}`);
+  return imgUrl(url);
+}
+
+function money(value) {
+  if (value == null || value === "") return "—";
+  return Number(value).toLocaleString("en-IQ");
+}
+
+function display(value) {
+  if (value == null || value === "") return "—";
+  return String(value);
+}
+
+export default function GiniSyncOneProduct({ t }) {
+  const [q, setQ] = useState("");
+  const [vendor, setVendor] = useState("");
+  const [results, setResults] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [validation, setValidation] = useState(null);
+  const [remote, setRemote] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [attempts, setAttempts] = useState([]);
+  const [ackNoRule, setAckNoRule] = useState(false);
+  const [ackNoCreate, setAckNoCreate] = useState(false);
+  const [ackVisibility, setAckVisibility] = useState(false);
+  const [ackCreateOne, setAckCreateOne] = useState(false);
+  const [ackPayload, setAckPayload] = useState(false);
+  const [ackHidden, setAckHidden] = useState(false);
+  const [ackNoExisting, setAckNoExisting] = useState(false);
+  const [ackBrand, setAckBrand] = useState(false);
+  const [ackSecurity, setAckSecurity] = useState(false);
+  const [securityStock, setSecurityStock] = useState("1");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState(null);
+
+  async function loadAttempts() {
+    try {
+      const data = await api.giniSyncOneAttempts();
+      setAttempts(data.attempts || []);
+    } catch {
+      setAttempts([]);
+    }
+  }
+
+  useEffect(() => {
+    loadAttempts();
+  }, []);
+
+  async function search(event) {
+    event?.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const data = await api.giniSyncOneProducts({ q, vendor, limit: 12 });
+      setResults(data.products || []);
+    } catch (err) {
+      setError(err.message || t.giniSyncOneSafeError);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function selectProduct(product) {
+    setSelected(product);
+    setValidation(null);
+    setRemote(null);
+    setPreview(null);
+    setResult(null);
+    setAckNoRule(false);
+    setAckNoCreate(false);
+    setAckVisibility(false);
+    setAckCreateOne(false);
+    setAckPayload(false);
+    setAckHidden(false);
+    setAckNoExisting(false);
+    setAckBrand(false);
+    setAckSecurity(false);
+    setError("");
+  }
+
+  async function run(action) {
+    if (!selected?.productId) return;
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+    } catch (err) {
+      setError(err.message || t.giniSyncOneSafeError);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const createMode = preview?.operation === "create_new" || remote?.remoteIdentity?.operatingMode === "create_new";
+  const updateMode = preview?.operation === "update_existing" || remote?.remoteIdentity?.operatingMode === "update_existing";
+  const previewConsumed = Boolean(preview?.consumed) || Boolean(result) || (preview?.status && preview.status !== "ready_for_confirmation");
+  const confirmEnabled = createMode
+    ? Boolean(preview?.previewId) &&
+      preview?.status === "ready_for_confirmation" &&
+      !preview?.blocked &&
+      !previewConsumed &&
+      ackCreateOne &&
+      ackPayload &&
+      ackHidden &&
+      ackNoExisting &&
+      ackSecurity &&
+      (!preview?.requiresNoRuleAcknowledgment || ackNoRule) &&
+      (!preview?.requiresBrandReview || ackBrand) &&
+      !busy
+    : Boolean(preview?.previewId) &&
+      preview?.status === "ready_for_confirmation" &&
+      !preview?.blocked &&
+      !previewConsumed &&
+      ackNoCreate &&
+      ackVisibility &&
+      (!preview?.requiresNoRuleAcknowledgment || ackNoRule) &&
+      !busy;
+  const completedRemoteId = result?.remoteProductId || result?.attempt?.remoteProductId || preview?.remoteProductId || "";
+
+  return (
+    <div className="space-y-5">
+      <section className="rounded-3xl bg-white p-5 shadow-card">
+        <h2 className="text-lg font-extrabold text-brown">{t.giniSyncOneProduct}</h2>
+        <p className="mt-2 text-sm text-brown/60">{t.giniSyncOneHint}</p>
+        <form className="mt-4 grid gap-3 md:grid-cols-[1fr_220px_auto]" onSubmit={search}>
+          <input
+            className={CONTROL}
+            value={q}
+            onChange={(event) => setQ(event.target.value)}
+            placeholder={t.giniSyncOneSearch}
+          />
+          <input
+            className={CONTROL}
+            value={vendor}
+            onChange={(event) => setVendor(event.target.value)}
+            placeholder={t.giniSyncOneVendor}
+          />
+          <button className={BUTTON} type="submit" disabled={busy}>
+            {t.search || "Search"}
+          </button>
+        </form>
+        <div className="mt-4 grid gap-3">
+          {results.map((product) => (
+            <article key={product.productId} className="flex flex-wrap items-center gap-3 rounded-2xl bg-cream p-3">
+              {product.image ? (
+                <img src={productImg(product.image)} alt="" className="h-14 w-14 rounded-xl object-cover" />
+              ) : (
+                <div className="h-14 w-14 rounded-xl bg-white" />
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="font-bold text-brown">{product.name}</p>
+                <p className="text-xs text-brown/60">
+                  {product.sku} · {product.vendorName || "—"} · {money(product.stock)} ·{" "}
+                  {product.available ? t.available || "Available" : t.unavailable || "Unavailable"}
+                </p>
+                {product.sharedOutboundSku ? <p className="text-xs font-semibold text-brown">{t.giniSyncOneSharedSku}</p> : null}
+              </div>
+              <button className={GHOST} type="button" onClick={() => selectProduct(product)}>
+                {t.giniSyncOneSelect}
+              </button>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      {selected ? (
+        <section className="rounded-3xl bg-white p-5 shadow-card">
+          <h3 className="font-extrabold text-brown">{t.giniSyncOneSelected}</h3>
+          <p className="mt-2 text-sm text-brown/70">
+            {selected.name} · {selected.sku} · {selected.productId}
+          </p>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <button
+              className={GHOST}
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                run(async () => {
+                  setValidation(await api.validateGiniSyncOne(selected.productId));
+                })
+              }
+            >
+              {t.giniSyncOneValidate}
+            </button>
+            <button
+              className={GHOST}
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                run(async () => {
+                  setRemote(await api.verifyGiniSyncOneRemote(selected.productId));
+                })
+              }
+            >
+              {t.giniSyncOneVerifyRemote}
+            </button>
+            <button
+              className={BUTTON}
+              type="button"
+              disabled={busy || remote?.remoteIdentity?.operatingMode === "blocked" || remote?.remoteIdentity?.lookupFailed}
+              onClick={() =>
+                run(async () => {
+                  const mode = remote?.remoteIdentity?.operatingMode || "blocked";
+                  const data = await api.previewGiniSyncOne(selected.productId, {
+                    mode,
+                    securityStock: mode === "create_new" ? Number(securityStock) : undefined,
+                  });
+                  setPreview(data);
+                  setValidation(data);
+                  setRemote(data);
+                  setResult(null);
+                  setAckNoRule(false);
+                  setAckNoCreate(false);
+                  setAckVisibility(false);
+                  setAckCreateOne(false);
+                  setAckPayload(false);
+                  setAckHidden(false);
+                  setAckNoExisting(false);
+                  setAckBrand(false);
+                  setAckSecurity(false);
+                  await loadAttempts();
+                })
+              }
+            >
+              {createMode ? t.giniSyncOneCreatePreview : t.giniSyncOnePreview}
+            </button>
+            {createMode ? (
+              <input
+                className={`${CONTROL} max-w-40`}
+                type="number"
+                min="0"
+                value={securityStock}
+                onChange={(event) => setSecurityStock(event.target.value)}
+                aria-label={t.giniSyncOneSecurityStock}
+              />
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
+      {validation?.checks ? (
+        <section className="rounded-3xl bg-white p-5 shadow-card">
+          <h3 className="font-extrabold text-brown">{t.giniSyncOneChecklist}</h3>
+          <ul className="mt-3 space-y-2 text-sm">
+            {validation.checks.map((check) => (
+              <li key={check.id} className="flex justify-between gap-3 rounded-2xl bg-cream px-3 py-2">
+                <span>{check.id}</span>
+                <span className="font-semibold">{check.ok ? "OK" : check.reason}</span>
+              </li>
+            ))}
+          </ul>
+          {validation.pricing ? (
+            <p className="mt-3 text-sm text-brown/70">
+              {t.giniCommissionPercent}: {validation.pricing.noRuleApplies ? "0%" : `${validation.pricing.commissionPercentage}%`} ·{" "}
+              {t.giniFinalPrice}: {money(validation.pricing.finalPrice)}
+            </p>
+          ) : null}
+        </section>
+      ) : null}
+
+      {remote?.remoteIdentity ? (
+        <section className="rounded-3xl bg-white p-5 shadow-card">
+          <h3 className="font-extrabold text-brown">{t.giniSyncOneRemoteIdentity}</h3>
+          <p className="mt-2 text-sm text-brown/70">
+            {remote.remoteIdentity.status} · ID {display(remote.remoteIdentity.remoteProductId)} · SKU{" "}
+            {display(remote.remoteIdentity.remoteSku)}
+          </p>
+          <p className="mt-1 text-sm text-brown/70">
+            {remote.remoteIdentity.operatingMode === "create_new"
+              ? t.giniSyncOneCreateMode
+              : remote.remoteIdentity.operatingMode === "update_existing"
+                ? t.giniSyncOneUpdateMode
+                : t.giniSyncOneBlockedMode}
+          </p>
+          <p className="mt-1 text-sm text-brown/70">
+            {t.giniSyncOneOrderHistory}: {remote.remoteIdentity.orderHistory || "Unknown"}
+          </p>
+        </section>
+      ) : null}
+
+      {preview ? (
+        <section className="rounded-3xl bg-white p-5 shadow-card">
+          <h3 className="font-extrabold text-brown">{t.giniSyncOneComparison}</h3>
+          <div className="mt-3 overflow-x-auto">
+            <table className="min-w-full text-left text-sm">
+              <thead>
+                <tr className="text-brown/55">
+                  <th className="py-2 pr-4">{t.giniSyncOneField}</th>
+                  <th className="py-2 pr-4">{t.giniSyncOneCurrent}</th>
+                  <th className="py-2">{t.giniSyncOneProposed}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(preview.comparison || []).map((row) => (
+                  <tr key={row.field} className="border-t border-brown/10">
+                    <td className="py-2 pr-4 font-semibold">{row.field}</td>
+                    <td className="py-2 pr-4">{display(row.current)}</td>
+                    <td className="py-2">{display(row.proposed)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {preview.operation === "create_new" ? (
+            <div className="mt-4 grid gap-2 text-sm text-brown/80">
+              <p>
+                {preview.merchant?.merchantName} · {preview.merchant?.merchantId}
+              </p>
+              <p>
+                {t.giniSyncOneOutgoing}: {preview.outgoing?.language || "—"} · {preview.outgoing?.name || "—"}
+              </p>
+              <p>{preview.outgoing?.description || "—"}</p>
+              <p>
+                {t.giniSyncOneSourceBrand}: {preview.product?.sourceBrand || "—"} · {t.giniSyncOneResolvedBrand}:{" "}
+                {preview.brand?.brand ? `${preview.brand.brand.name} (${preview.brand.brand.id})` : "—"}
+              </p>
+              <p>
+                SKU {preview.payload?.sku} · {money(preview.pricing?.sellingPrice ?? preview.pricing?.storePrice)} · {t.giniCommissionPercent}:{" "}
+                {preview.pricing?.noRuleApplies ? "0%" : `${preview.pricing?.commissionPercentage}%`} · {t.giniFinalPrice}:{" "}
+                {money(preview.payload?.price)}
+              </p>
+              <p>
+                {t.giniSyncOneSecurityStock}: {preview.payload?.security_stock} · {preview.payload?.quantity} ·{" "}
+                {preview.taxonomy?.giniCategoryName || preview.payload?.category_id} /{" "}
+                {preview.taxonomy?.giniSubcategoryName || preview.payload?.subcategory_id}
+              </p>
+              <p>
+                {t.giniSyncOneHidden} · {preview.remoteIdentity?.status}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {(preview.images || []).map((image) => (
+                  <figure key={image.field} className="w-24">
+                    <img src={productImg(image.sourceUrl)} alt="" className="h-20 w-20 rounded-xl object-cover" />
+                    <figcaption className="mt-1 text-xs">
+                      {image.cover ? t.giniSyncOneCover : image.field} · {image.size}
+                    </figcaption>
+                  </figure>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          <h4 className="mt-4 font-bold text-brown">{t.giniSyncOnePayload}</h4>
+          <pre className="mt-2 overflow-x-auto rounded-2xl bg-cream p-3 text-xs">{JSON.stringify(preview.payload, null, 2)}</pre>
+          {preview.requiresNoRuleAcknowledgment ? (
+            <label className="mt-3 flex items-start gap-2 text-sm">
+              <input type="checkbox" checked={ackNoRule} onChange={(event) => setAckNoRule(event.target.checked)} />
+              <span>{t.giniSyncOneNoRuleAck}</span>
+            </label>
+          ) : null}
+          {preview.operation === "create_new" ? (
+            <>
+              {preview.requiresBrandReview ? (
+                <p className="mt-3 text-sm text-brown/70">{t.giniSyncOneBrandOmitted}</p>
+              ) : null}
+              {preview.requiresBrandReview ? (
+                <label className="mt-2 flex items-start gap-2 text-sm">
+                  <input type="checkbox" checked={ackBrand} onChange={(event) => setAckBrand(event.target.checked)} />
+                  <span>{t.giniSyncOneBrandAck}</span>
+                </label>
+              ) : null}
+              <label className="mt-2 flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={ackCreateOne} onChange={(event) => setAckCreateOne(event.target.checked)} />
+                <span>{t.giniSyncOneCreateOneAck}</span>
+              </label>
+              <label className="mt-2 flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={ackPayload} onChange={(event) => setAckPayload(event.target.checked)} />
+                <span>{t.giniSyncOnePayloadAck}</span>
+              </label>
+              <label className="mt-2 flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={ackHidden} onChange={(event) => setAckHidden(event.target.checked)} />
+                <span>{t.giniSyncOneHiddenAck}</span>
+              </label>
+              <label className="mt-2 flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={ackNoExisting} onChange={(event) => setAckNoExisting(event.target.checked)} />
+                <span>{t.giniSyncOneNoExistingAck}</span>
+              </label>
+              <label className="mt-2 flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={ackSecurity} onChange={(event) => setAckSecurity(event.target.checked)} />
+                <span>{t.giniSyncOneSecurityAck}</span>
+              </label>
+            </>
+          ) : (
+            <>
+              <label className="mt-2 flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={ackNoCreate} onChange={(event) => setAckNoCreate(event.target.checked)} />
+                <span>{t.giniSyncOneNoCreateAck}</span>
+              </label>
+              <label className="mt-2 flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={ackVisibility} onChange={(event) => setAckVisibility(event.target.checked)} />
+                <span>{t.giniSyncOneVisibilityAck}</span>
+              </label>
+            </>
+          )}
+          {preview.confirmation ? (
+            <p className="mt-3 text-sm text-brown/70">
+              {preview.operation === "create_new"
+                ? `${preview.confirmation.merchantName} · ${preview.confirmation.merchantId} · ${preview.confirmation.sku} · ${money(preview.confirmation.price)} · ${preview.confirmation.quantity} · ${preview.confirmation.imageCount} · ${t.giniSyncOneHidden}`
+                : `${preview.confirmation.merchantName} · ${preview.confirmation.brownstoreName} · ${preview.confirmation.remoteProductId} · ${preview.confirmation.sku} · ${money(preview.confirmation.currentPrice)} → ${money(preview.confirmation.proposedPrice)} · ${money(preview.confirmation.currentStock)} → ${money(preview.confirmation.proposedStock)}`}
+            </p>
+          ) : null}
+          <button
+            className={`${BUTTON} mt-4`}
+            type="button"
+            disabled={!confirmEnabled}
+            hidden={previewConsumed}
+            onClick={() =>
+              run(async () => {
+                const data =
+                  preview.operation === "create_new"
+                    ? await api.confirmGiniSyncOneCreate({
+                        previewId: preview.previewId,
+                        confirm: true,
+                        acknowledgeCreateOne: true,
+                        acknowledgeSkuPriceStockImages: true,
+                        acknowledgeHidden: true,
+                        acknowledgeNoUpdateOrDelete: true,
+                        acknowledgeNoCommissionRule: ackNoRule,
+                        acknowledgeBrandOmitted: ackBrand,
+                        acknowledgeSecurityStock: true,
+                      })
+                    : await api.confirmGiniSyncOne({
+                        previewId: preview.previewId,
+                        confirm: true,
+                        acknowledgeNoCreate: true,
+                        acknowledgeVisibilityUnchanged: true,
+                        acknowledgeNoCommissionRule: ackNoRule,
+                      });
+                setResult(data);
+                setPreview((current) =>
+                  current
+                    ? {
+                        ...current,
+                        status: data.status || "verified_success",
+                        consumed: true,
+                        remoteProductId: data.remoteProductId || data.attempt?.remoteProductId || current.remoteProductId,
+                      }
+                    : current
+                );
+                if (selected?.productId) {
+                  try {
+                    setRemote(await api.verifyGiniSyncOneRemote(selected.productId));
+                  } catch {
+                    // Keep the completed result even if the follow-up lookup fails.
+                  }
+                }
+                await loadAttempts();
+              })
+            }
+          >
+            {preview.operation === "create_new" ? t.giniSyncOneConfirmCreate : t.giniSyncOneConfirm}
+          </button>
+        </section>
+      ) : null}
+
+      {result ? (
+        <section className="rounded-3xl bg-white p-5 shadow-card">
+          <h3 className="font-extrabold text-brown">
+            {result.status === "verified_success"
+              ? preview?.operation === "create_new" || result.attempt?.operation === "create_new"
+                ? t.giniSyncOneCreatedSuccess
+                : t.giniSyncOneUpdatedSuccess
+              : t.giniSyncOneResult}
+          </h3>
+          <p className="mt-2 text-sm">{result.status}</p>
+          {completedRemoteId ? (
+            <p className="mt-1 text-sm font-semibold text-brown">
+              {t.giniSyncOneRemoteId}: {completedRemoteId}
+            </p>
+          ) : null}
+        </section>
+      ) : null}
+
+      {error ? (
+        <section className="rounded-3xl bg-white p-5 shadow-card">
+          <h3 className="font-extrabold text-brown">{t.giniSyncOneSafeError}</h3>
+          <p className="mt-2 text-sm text-brown/70">{error}</p>
+        </section>
+      ) : null}
+
+      <section className="rounded-3xl bg-white p-5 shadow-card">
+        <h3 className="font-extrabold text-brown">{t.giniSyncOneAttempts}</h3>
+        <div className="mt-3 space-y-2">
+          {attempts.map((attempt) => (
+            <article key={attempt.id} className="rounded-2xl bg-cream px-3 py-2 text-sm">
+              <p className="font-semibold">
+                {attempt.operation || "update_existing"} · {attempt.requestStatus} · {attempt.sku} · {attempt.remoteProductId || "—"}
+              </p>
+              {attempt.errorMessage ? <p className="text-brown/60">{attempt.errorMessage}</p> : null}
+            </article>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}
