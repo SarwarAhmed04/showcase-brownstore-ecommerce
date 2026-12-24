@@ -8,6 +8,8 @@ export const GINI_PING_PATH = "/api/v2.0/third-party/ping";
 export const GINI_PROFILE_PATH = "/api/v2.0/third-party/profile";
 export const GINI_PRODUCTS_PATH = "/api/v2.0/third-party/products";
 export const GINI_ORDERS_PATH = "/api/v2.0/third-party/orders";
+export const GINI_CATEGORIES_PATH = "/api/v2.0/third-party/categories";
+export const GINI_ATTRIBUTES_PATH = "/api/v2.0/third-party/attributes";
 export const GINI_USER_AGENT = "BrownStore-GiniClient/1.0";
 
 let fetchImpl = globalThis.fetch.bind(globalThis);
@@ -425,5 +427,30 @@ export async function giniGetOrder(credentials, orderId) {
     ...credentials,
     method: "GET",
     path: `${GINI_ORDERS_PATH}/${encodeURIComponent(String(orderId))}`,
+  });
+}
+
+export async function giniListCategories(credentials) {
+  return giniRequest({
+    ...credentials,
+    method: "GET",
+    path: GINI_CATEGORIES_PATH,
+  });
+}
+
+export async function giniListAttributes(credentials, query = {}) {
+  return giniRequest({
+    ...credentials,
+    method: "GET",
+    path: GINI_ATTRIBUTES_PATH,
+    query,
+  });
+}
+
+export async function giniGetAttribute(credentials, attributeId) {
+  return giniRequest({
+    ...credentials,
+    method: "GET",
+    path: `${GINI_ATTRIBUTES_PATH}/${encodeURIComponent(String(attributeId))}`,
   });
 }

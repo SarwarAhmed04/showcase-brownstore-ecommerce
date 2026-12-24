@@ -582,6 +582,79 @@ export const api = {
     request(`/api/admin/platforms/gini/vendor-mapping/groups/${encodeURIComponent(groupKey)}`, {
       method: "DELETE",
     }),
+  giniCollectionMapping: () => request("/api/admin/platforms/gini/collection-mapping"),
+  giniCollectionMappingCollections: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/collection-mapping/collections${suffix}`);
+  },
+  giniCollectionCategories: () => request("/api/admin/platforms/gini/collection-mapping/categories"),
+  refreshGiniCollectionCategories: () =>
+    request("/api/admin/platforms/gini/collection-mapping/categories/refresh", {
+      method: "POST",
+    }),
+  saveGiniCollectionMapping: (collectionId, body) =>
+    request(`/api/admin/platforms/gini/collection-mapping/collections/${encodeURIComponent(collectionId)}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  clearGiniCollectionMapping: (collectionId) =>
+    request(`/api/admin/platforms/gini/collection-mapping/collections/${encodeURIComponent(collectionId)}`, {
+      method: "DELETE",
+    }),
+  giniAttributes: () => request("/api/admin/platforms/gini/attributes"),
+  refreshGiniAttributes: () =>
+    request("/api/admin/platforms/gini/attributes/refresh", {
+      method: "POST",
+    }),
+  giniColorMappingColors: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/color-mapping/colors${suffix}`);
+  },
+  saveGiniColorMapping: (colorKey, body) =>
+    request(`/api/admin/platforms/gini/color-mapping/colors/${encodeURIComponent(colorKey)}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  clearGiniColorMapping: (colorKey) =>
+    request(`/api/admin/platforms/gini/color-mapping/colors/${encodeURIComponent(colorKey)}`, {
+      method: "DELETE",
+    }),
+  giniVariantProducts: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/variants/products${suffix}`);
+  },
+  giniVariantSizes: () => request("/api/admin/platforms/gini/variants/sizes"),
+  saveGiniSizeMapping: (sizeKey, body) =>
+    request(`/api/admin/platforms/gini/variants/sizes/${encodeURIComponent(sizeKey)}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  clearGiniSizeMapping: (sizeKey) =>
+    request(`/api/admin/platforms/gini/variants/sizes/${encodeURIComponent(sizeKey)}`, {
+      method: "DELETE",
+    }),
+  giniVariantPreview: (productId) =>
+    request(`/api/admin/platforms/gini/variants/products/${encodeURIComponent(productId)}`),
+  approveGiniVariantSku: (productId, body) =>
+    request(`/api/admin/platforms/gini/variants/products/${encodeURIComponent(productId)}/sku`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
   miswagConnection: () => request("/api/admin/platforms/miswag/connection"),
   saveMiswagConnection: (body) =>
     request("/api/admin/platforms/miswag/connection", {

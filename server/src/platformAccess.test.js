@@ -45,6 +45,9 @@ describe("regular admin platform access", () => {
       ["POST", "/commissions"],
       ["DELETE", "/commissions/abc"],
       ["POST", "/platforms/elryan/staging-price-approvals"],
+      ["GET", "/platforms/gini/color-mapping"],
+      ["GET", "/platforms/gini/variants"],
+      ["POST", "/platforms/gini/attributes/refresh"],
     ];
     for (const [method, path] of blocked) {
       assert.equal(isRegularAdminPlatformBlocked(method, path), true, `${method} ${path}`);

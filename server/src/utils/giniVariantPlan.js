@@ -1,0 +1,299 @@
+import fs from "node:fs";
+import path from "node:path";
+import { UPLOAD_ROOT } from "./categoryView.js";
+import { normalizeGiniSku, productDisplayName, vendorFromProduct } from "./giniSkuMatch.js";
+import {
+  effectiveParentSku,
+  productAvailability,
+  productImage,
+  productPrice,
+  productVariants,
+} from "./giniSkuGroups.js";
+
+export const GINI_SKU_MAX = 255;
+export const GINI_IMAGE_MAX_BYTES = 5120 * 1024;
+const ALLOWED_IMAGE = /\.(jpe?g|png|webp)(?:$|\?)/i;
+const CSS_COLORS = new Set([
+  "black",
+  "white",
+  "red",
+  "blue",
+  "green",
+  "yellow",
+  "orange",
+  "purple",
+  "pink",
+  "brown",
+  "gray",
+  "grey",
+  "silver",
+  "gold",
+  "beige",
+  "navy",
+]);
+
+export function localizedLabels(value) {
+  if (value == null) return { ku: "", en: "", ar: "" };
+  if (typeof value === "string") {
+    const text = value.trim();
+    return { ku: text, en: text, ar: text };
+  }
+  return {
+    ku: String(value.ku || "").trim(),
+    en: String(value.en || "").trim(),
+    ar: String(value.ar || "").trim(),
+  };
+}
+
+export function colorKeyFromColor(color) {
+  const labels = localizedLabels(color);
+  if (!labels.en && !labels.ku && !labels.ar) return "";
+  return [labels.en, labels.ku, labels.ar].map((item) => item.toLowerCase()).join("|");
+}
+
+export function sizeKeyFromSize(size) {
+  return String(size || "")
+    .trim()
+    .toLowerCase();
+}
+
+export function colorSwatch(labels) {
+  const name = String(labels?.en || "").trim().toLowerCase();
+  return CSS_COLORS.has(name) ? name : "";
+}
+
+export function normalizeOutboundSku(value) {
+  return String(value || "")
+    .trim()
+    .replace(/\s+/g, "-");
+}
+
+export function validateGiniSku(value) {
+  const sku = normalizeOutboundSku(value);
+  if (!sku) return { ok: false, reason: "missing_sku" };
+  if (sku.length > GINI_SKU_MAX) return { ok: false, reason: "sku_too_long" };
+  return { ok: true, sku };
+}
+
+export function candidateVariantSku({ parentSku, ibsherId, variantId, sizeId, simple }) {
+  if (simple) return normalizeOutboundSku(parentSku || ibsherId);
+  const parts = [parentSku || ibsherId, variantId, sizeId].map((item) => String(item || "").trim()).filter(Boolean);
+  return normalizeOutboundSku(parts.join("-"));
+}
+
+function imageUrl(image) {
+  return String(image?.url || image || "").trim();
+}
+
+export function variantImages(variant) {
+  return (Array.isArray(variant?.images) ? variant.images : [])
+    .map((image) => ({
+      id: String(image?._id || image?.id || ""),
+      url: imageUrl(image),
+      isMain: image?.isMain === true,
+    }))
+    .filter((image) => image.url);
+}
+
+export function primaryVariantImage(variant, assignedUrl = "") {
+  if (assignedUrl) return assignedUrl;
+  const images = variantImages(variant);
+  return images.find((image) => image.isMain)?.url || images[0]?.url || "";
+}
+
+function localUploadPath(url) {
+  const raw = String(url || "").split("?")[0];
+  const markers = ["/api/media/uploads/", "/media/uploads/", "/uploads/"];
+  for (const marker of markers) {
+    const index = raw.indexOf(marker);
+    if (index !== -1) return path.join(UPLOAD_ROOT, raw.slice(index + marker.length));
+  }
+  return "";
+}
+
+export function validateVariantImage(url) {
+  const value = String(url || "").trim();
+  if (!value) return { ok: false, reason: "missing_image", sizeStatus: "missing" };
+  if (!ALLOWED_IMAGE.test(value.split("?")[0])) {
+    return { ok: false, reason: "invalid_image_format", sizeStatus: "unchecked" };
+  }
+  const file = localUploadPath(value);
+  if (file && fs.existsSync(file)) {
+    const size = fs.statSync(file).size;
+    if (size > GINI_IMAGE_MAX_BYTES) {
+      return { ok: false, reason: "image_too_large", sizeStatus: "too_large", bytes: size };
+    }
+    return { ok: true, reason: "", sizeStatus: "ok", bytes: size };
+  }
+  return { ok: true, reason: "", sizeStatus: "unverified" };
+}
+
+export function productHasGenuineSizeDimension(product) {
+  const variants = productVariants(product);
+  const sizeCounts = variants.map((variant) => (Array.isArray(variant?.sizes) ? variant.sizes.length : 0));
+  const sizeLabels = new Set();
+  for (const variant of variants) {
+    for (const size of variant?.sizes || []) {
+      const key = sizeKeyFromSize(size?.size);
+      if (key) sizeLabels.add(key);
+    }
+  }
+  return sizeCounts.some((count) => count > 1) || sizeLabels.size > 1;
+}
+
+export function productHasGenuineVariants(product) {
+  const variants = productVariants(product);
+  const colors = new Set(variants.map((variant) => colorKeyFromColor(variant?.color)).filter(Boolean));
+  return colors.size > 1 || productHasGenuineSizeDimension(product);
+}
+
+export function classifyProductShape(product) {
+  const variants = productVariants(product);
+  if (!variants.length) return "missing_variants";
+  const colors = new Set(variants.map((variant) => colorKeyFromColor(variant?.color)).filter(Boolean));
+  const genuine = productHasGenuineVariants(product);
+  if (!genuine) return "simple";
+  const sizeCounts = variants.map((variant) => (Array.isArray(variant?.sizes) ? variant.sizes.length : 0));
+  const sizeLabels = new Set();
+  for (const variant of variants) {
+    for (const size of variant?.sizes || []) {
+      const key = sizeKeyFromSize(size?.size);
+      if (key) sizeLabels.add(key);
+    }
+  }
+  const multiSize = sizeCounts.some((count) => count > 1) || sizeLabels.size > 1;
+  if (colors.size > 1 && multiSize) return "color_size";
+  if (colors.size > 1) return "color_only";
+  return "size_only";
+}
+
+export function planProductVariants(product, context = {}) {
+  const variants = productVariants(product);
+  const parentSku = effectiveParentSku(product);
+  const ibsherId = String(product?.ibsherId || "");
+  const shape = classifyProductShape(product);
+  const simple = shape === "simple";
+  const rows = [];
+  const issues = new Set();
+  if (!variants.length) issues.add("missing_variants");
+
+  for (const variant of variants) {
+    const variantId = String(variant?._id || variant?.id || "").trim();
+    const colorKey = colorKeyFromColor(variant?.color);
+    const labels = localizedLabels(variant?.color);
+    const assigned = context.assignments?.get(`${String(product._id)}:${variantId}`) || null;
+    const effectiveColorKey = assigned?.assignedColorKey || colorKey;
+    if (!effectiveColorKey) issues.add("missing_color");
+    const images = variantImages(variant);
+    const image = primaryVariantImage(variant, assigned?.assignedImageUrl || "");
+    const imageCheck = validateVariantImage(image);
+    if (!imageCheck.ok) issues.add(imageCheck.reason);
+    const sizes = Array.isArray(variant?.sizes) && variant.sizes.length ? variant.sizes : [null];
+    if (!variant?.sizes?.length) issues.add("missing_stock");
+    for (const size of sizes) {
+      const sizeId = String(size?._id || size?.id || "").trim();
+      const sizeLabel = String(size?.size || "").trim();
+      const sizeKey = sizeKeyFromSize(sizeLabel);
+      const stock = size && size.stockQuantity != null && Number.isFinite(Number(size.stockQuantity))
+        ? Number(size.stockQuantity)
+        : null;
+      if (stock == null) {
+        issues.add("missing_stock");
+        if (product?.overrides?.stock != null && Number.isFinite(Number(product.overrides.stock))) {
+          issues.add("ambiguous_stock");
+        }
+      }
+      const existingSku = String(variant?.sku || size?.sku || "").trim();
+      const planned = context.skus?.get(`${String(product._id)}:${variantId}:${sizeId}`) || null;
+      const candidate = planned?.approvedSku || planned?.candidateSku || candidateVariantSku({
+        parentSku,
+        ibsherId,
+        variantId,
+        sizeId,
+        simple,
+      });
+      const skuCheck = validateGiniSku(existingSku || candidate);
+      if (!skuCheck.ok) issues.add(skuCheck.reason === "missing_sku" ? "missing_sku" : skuCheck.reason);
+      rows.push({
+        variantId,
+        sizeId,
+        colorKey: effectiveColorKey,
+        colorLabels: labels,
+        sizeLabel,
+        sizeKey,
+        images,
+        image,
+        imageCheck,
+        stock,
+        price: productPrice(product),
+        discountPrice: Number(product?.discountPrice) || 0,
+        existingSku,
+        candidateSku: skuCheck.sku || candidate,
+        approvedSku: planned?.approvedSku || "",
+        skuSource: existingSku ? "existing" : planned?.approvedSku ? "approved" : "candidate",
+      });
+    }
+  }
+
+  if (simple && rows.length > 1) {
+    // One color and one size should stay a simple product; extra gallery images are not variants.
+  }
+
+  return {
+    productId: String(product._id),
+    ibsherId,
+    parentSku,
+    name: productDisplayName(product),
+    vendor: vendorFromProduct(product),
+    image: productImage(product),
+    price: productPrice(product),
+    discountPrice: Number(product?.discountPrice) || 0,
+    available: productAvailability(product).available,
+    shape,
+    genuineVariants: productHasGenuineVariants(product),
+    genuineSize: productHasGenuineSizeDimension(product),
+    variantCount: variants.length,
+    childCount: simple ? 0 : rows.length,
+    rows: simple
+      ? rows.slice(0, 1).map((row) => ({ ...row, candidateSku: parentSku || row.candidateSku }))
+      : rows,
+    issues: [...issues],
+  };
+}
+
+export function previewMultipartPayload(plan, mappings) {
+  return {
+    method: "POST",
+    methodSpoof: "PUT",
+    contentType: "multipart/form-data",
+    write: false,
+    variants: (plan.rows || []).map((row, index) => ({
+      index,
+      sku: row.approvedSku || row.candidateSku,
+      price: row.price,
+      quantity: row.stock,
+      image: {
+        requiredOnCreate: true,
+        sourceUrl: row.image,
+        formatOk: row.imageCheck?.ok === true,
+        sizeStatus: row.imageCheck?.sizeStatus || "unchecked",
+      },
+      attributes: [
+        mappings?.colorAttributeId
+          ? {
+              attribute_id: mappings.colorAttributeId,
+              value: mappings.colors?.get(row.colorKey) || "",
+            }
+          : null,
+        row.sizeKey && mappings?.sizeAttributeId
+          ? {
+              attribute_id: mappings.sizeAttributeId,
+              value: mappings.sizes?.get(row.sizeKey) || "",
+            }
+          : null,
+      ].filter(Boolean),
+    })),
+  };
+}
+
+export { normalizeGiniSku };

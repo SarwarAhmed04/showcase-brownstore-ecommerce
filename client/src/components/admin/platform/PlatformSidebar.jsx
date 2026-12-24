@@ -83,6 +83,9 @@ export function platformSectionsFor(partnerSlug, elryanSections = null) {
     return placeOverviewFirst([
       ["oldProducts", "giniOldProducts"],
       ["vendorMapping", "giniVendorMapping"],
+      ["collectionMapping", "giniCollectionMapping"],
+      ["colorMapping", "giniColorMapping"],
+      ["variantsManagement", "giniVariantsManagement"],
       ["connection", "giniApiConnection"],
     ]);
   }

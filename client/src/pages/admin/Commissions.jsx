@@ -16,6 +16,9 @@ import MiswagApiConnection from "../../components/admin/platform/MiswagApiConnec
 import GiniApiConnection from "../../components/admin/platform/GiniApiConnection";
 import GiniOldProducts from "../../components/admin/platform/GiniOldProducts";
 import GiniVendorMapping from "../../components/admin/platform/GiniVendorMapping";
+import GiniCollectionMapping from "../../components/admin/platform/GiniCollectionMapping";
+import GiniColorMapping from "../../components/admin/platform/GiniColorMapping";
+import GiniVariantsManagement from "../../components/admin/platform/GiniVariantsManagement";
 import { ElryanModuleLoadNotice } from "../../components/admin/platform/ElryanPanelErrorBoundary";
 
 /** Lazy Elryan panels. Keep this specifier static so Vite bundles the production chunk. */
@@ -2130,6 +2133,10 @@ function PartnerCommission({ partnerSlug, t, lang }) {
       {tab === "oldProducts" && partnerSlug === "gini" ? <GiniOldProducts t={t} /> : null}
 
       {tab === "vendorMapping" && partnerSlug === "gini" ? <GiniVendorMapping t={t} /> : null}
+
+      {tab === "collectionMapping" && partnerSlug === "gini" ? <GiniCollectionMapping t={t} lang={lang} /> : null}
+      {tab === "colorMapping" && partnerSlug === "gini" ? <GiniColorMapping t={t} lang={lang} /> : null}
+      {tab === "variantsManagement" && partnerSlug === "gini" ? <GiniVariantsManagement t={t} /> : null}
 
       {tab === "connection" && partnerSlug === "gini" ? <GiniApiConnection t={t} /> : null}
 
