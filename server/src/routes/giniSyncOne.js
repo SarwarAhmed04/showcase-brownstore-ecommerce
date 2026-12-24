@@ -9,6 +9,11 @@ import {
   verifyGiniSyncOneRemote,
 } from "../services/giniSyncOne.js";
 import { confirmGiniSyncOneCreate } from "../services/giniSyncOneCreate.js";
+import {
+  confirmGiniSyncOneCreateVariants,
+  resumeGiniSyncOneCreateVariants,
+  validateGiniSyncOneVariantCreate,
+} from "../services/giniSyncOneCreateVariants.js";
 import { assertNoGiniSecretLeak } from "../utils/giniRedact.js";
 
 export const giniSyncOneRouter = Router();
@@ -44,7 +49,11 @@ giniSyncOneRouter.get("/platforms/gini/sync-one/products", async (req, res) => {
 
 giniSyncOneRouter.post("/platforms/gini/sync-one/validate", async (req, res) => {
   try {
-    res.json(assertNoGiniSecretLeak(await validateGiniSyncOneProduct(req.body?.productId), ""));
+    const result =
+      req.body?.mode === "create_variants"
+        ? await validateGiniSyncOneVariantCreate(req.body?.productId)
+        : await validateGiniSyncOneProduct(req.body?.productId);
+    res.json(assertNoGiniSecretLeak(result, ""));
   } catch (err) {
     fail(res, err, "Failed to validate the selected product");
   }
@@ -79,6 +88,22 @@ giniSyncOneRouter.post("/platforms/gini/sync-one/confirm-create", async (req, re
     res.json(assertNoGiniSecretLeak(await confirmGiniSyncOneCreate(req.body || {}, administrator(req)), ""));
   } catch (err) {
     fail(res, err, "Failed to confirm the Gini product creation");
+  }
+});
+
+giniSyncOneRouter.post("/platforms/gini/sync-one/confirm-create-variants", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await confirmGiniSyncOneCreateVariants(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to confirm the Gini variant product creation");
+  }
+});
+
+giniSyncOneRouter.post("/platforms/gini/sync-one/resume-create-variants", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await resumeGiniSyncOneCreateVariants(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to resume the Gini variant product creation");
   }
 });
 

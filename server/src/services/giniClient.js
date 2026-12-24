@@ -432,6 +432,25 @@ export async function giniGetProduct(credentials, productId) {
   });
 }
 
+export async function giniListProductVariants(credentials, productId, query = {}) {
+  return giniRequest({
+    ...credentials,
+    method: "GET",
+    path: `${GINI_PRODUCTS_PATH}/${encodeURIComponent(String(productId))}/variants`,
+    query,
+  });
+}
+
+export async function giniSaveProductVariants(credentials, productId, { fields = [], files = [] } = {}) {
+  return giniMultipartRequest({
+    ...credentials,
+    method: "POST",
+    path: `${GINI_PRODUCTS_PATH}/${encodeURIComponent(String(productId))}/variants`,
+    fields: [["_method", "PUT"], ...fields],
+    files,
+  });
+}
+
 export async function giniListOrders(credentials, query = {}) {
   return giniRequest({
     ...credentials,

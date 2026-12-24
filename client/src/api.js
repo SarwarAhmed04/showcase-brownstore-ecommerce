@@ -687,10 +687,10 @@ export const api = {
     const suffix = query.toString() ? `?${query.toString()}` : "";
     return request(`/api/admin/platforms/gini/sync-one/products${suffix}`);
   },
-  validateGiniSyncOne: (productId) =>
+  validateGiniSyncOne: (productId, options = {}) =>
     request("/api/admin/platforms/gini/sync-one/validate", {
       method: "POST",
-      body: JSON.stringify({ productId }),
+      body: JSON.stringify({ productId, ...options }),
     }),
   verifyGiniSyncOneRemote: (productId) =>
     request("/api/admin/platforms/gini/sync-one/verify-remote", {
@@ -709,6 +709,16 @@ export const api = {
     }),
   confirmGiniSyncOneCreate: (body) =>
     request("/api/admin/platforms/gini/sync-one/confirm-create", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  confirmGiniSyncOneCreateVariants: (body) =>
+    request("/api/admin/platforms/gini/sync-one/confirm-create-variants", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  resumeGiniSyncOneCreateVariants: (body) =>
+    request("/api/admin/platforms/gini/sync-one/resume-create-variants", {
       method: "POST",
       body: JSON.stringify(body),
     }),

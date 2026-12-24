@@ -7,6 +7,19 @@ const giniProductIdentitySchema = new mongoose.Schema(
     giniProductId: { type: String, required: true },
     sku: { type: String, required: true },
     createdByAttemptId: { type: String, default: "" },
+    variants: {
+      type: [
+        {
+          brownstoreVariantId: { type: String, default: "" },
+          brownstoreSizeId: { type: String, default: "" },
+          giniVariantId: { type: String, default: "" },
+          sku: { type: String, default: "" },
+          colorKey: { type: String, default: "" },
+          mappedColor: { type: String, default: "" },
+        },
+      ],
+      default: [],
+    },
   },
   { timestamps: true }
 );

@@ -611,6 +611,10 @@ async function buildFingerprint(local, remote) {
 export async function previewGiniSyncOneProduct(productId, administrator = {}, options = {}) {
   const verified = await verifyGiniSyncOneRemote(productId);
   const requestedMode = options.mode || verified.remoteIdentity?.operatingMode || "blocked";
+  if (requestedMode === "create_variants") {
+    const { previewGiniSyncOneCreateVariants } = await import("./giniSyncOneCreateVariants.js");
+    return previewGiniSyncOneCreateVariants(productId, administrator, options);
+  }
   if (requestedMode === "create_new" || (requestedMode !== "update_existing" && verified.remoteIdentity?.confirmedAbsent)) {
     const { previewGiniSyncOneCreateFromRequest } = await import("./giniSyncOneCreate.js");
     return previewGiniSyncOneCreateFromRequest(productId, administrator, options);
@@ -915,6 +919,16 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}) {
   }
 }
 
+function historyDisplayStatus(row, preview, completedAttempt) {
+  if (preview?.consumedAt && row.requestStatus === "ready_for_confirmation") {
+    if (completedAttempt?.requestStatus === "verified_success" || preview.status === "verified_success") {
+      return "completed";
+    }
+    return "consumed";
+  }
+  return row.requestStatus;
+}
+
 export async function listGiniSyncOneAttempts(query = {}) {
   const merchant = await currentMerchant();
   const limit = Math.min(24, Math.max(1, Number(query.limit) || 12));
@@ -922,5 +936,34 @@ export async function listGiniSyncOneAttempts(query = {}) {
     .sort({ createdAt: -1 })
     .limit(limit)
     .lean();
-  return { attempts: rows.map(publicAttempt) };
+  const previewIds = [...new Set(rows.map((row) => String(row.previewId || "")).filter(Boolean))];
+  const [previews, relatedAttempts] = previewIds.length
+    ? await Promise.all([
+        GiniSyncOnePreview.find({ _id: { $in: previewIds } }).lean(),
+        GiniSyncOneAttempt.find({
+          merchantId: merchant.merchantId,
+          previewId: { $in: previewIds },
+        }).lean(),
+      ])
+    : [[], []];
+  const previewById = new Map(previews.map((row) => [String(row._id), row]));
+  const completedByPreview = new Map();
+  for (const row of relatedAttempts) {
+    if (row.requestStatus === "verified_success") completedByPreview.set(String(row.previewId), row);
+  }
+  return {
+    attempts: rows.map((row) => {
+      const preview = previewById.get(String(row.previewId || ""));
+      const completed = completedByPreview.get(String(row.previewId || ""));
+      const consumed = Boolean(preview?.consumedAt);
+      return {
+        ...publicAttempt(row),
+        persistedStatus: row.requestStatus,
+        displayStatus: historyDisplayStatus(row, preview, completed),
+        consumed,
+        confirmable: row.requestStatus === "ready_for_confirmation" && !consumed && preview?.status === "ready_for_confirmation",
+        remoteProductId: row.remoteProductId || completed?.remoteProductId || preview?.remoteProductId || "",
+      };
+    }),
+  };
 }
