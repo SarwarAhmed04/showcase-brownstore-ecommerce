@@ -522,6 +522,66 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  giniConnection: () => request("/api/admin/platforms/gini/connection"),
+  saveGiniConnection: (body) =>
+    request("/api/admin/platforms/gini/connection", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  testGiniConnection: (body) =>
+    request("/api/admin/platforms/gini/connection/test", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  clearGiniConnection: () =>
+    request("/api/admin/platforms/gini/connection", {
+      method: "DELETE",
+    }),
+  giniAudit: () => request("/api/admin/platforms/gini/audit"),
+  startGiniAudit: () =>
+    request("/api/admin/platforms/gini/audit/scan", {
+      method: "POST",
+    }),
+  cancelGiniAudit: () =>
+    request("/api/admin/platforms/gini/audit/cancel", {
+      method: "POST",
+    }),
+  giniAuditProducts: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/audit/products${suffix}`);
+  },
+  giniAuditProduct: (id) =>
+    request(`/api/admin/platforms/gini/audit/products/${encodeURIComponent(id)}`),
+  downloadGiniAuditCsv: () =>
+    downloadFile("/api/admin/platforms/gini/audit/export", "gini-old-products-audit.csv"),
+  giniVendorMapping: () => request("/api/admin/platforms/gini/vendor-mapping"),
+  giniVendorMappingGroups: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/vendor-mapping/groups${suffix}`);
+  },
+  refreshGiniVendorMapping: () =>
+    request("/api/admin/platforms/gini/vendor-mapping/refresh", {
+      method: "POST",
+    }),
+  saveGiniVendorMapping: (groupKey, body) =>
+    request(`/api/admin/platforms/gini/vendor-mapping/groups/${encodeURIComponent(groupKey)}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  clearGiniVendorMapping: (groupKey) =>
+    request(`/api/admin/platforms/gini/vendor-mapping/groups/${encodeURIComponent(groupKey)}`, {
+      method: "DELETE",
+    }),
   miswagConnection: () => request("/api/admin/platforms/miswag/connection"),
   saveMiswagConnection: (body) =>
     request("/api/admin/platforms/miswag/connection", {

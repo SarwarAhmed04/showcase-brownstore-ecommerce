@@ -147,7 +147,7 @@ describe("platform management", { concurrency: 1 }, () => {
     assert.equal(listed.status, 200);
     assert.deepEqual(
       listed.json.platforms.map((item) => item.slug),
-      ["miswag", "elryan"]
+      ["miswag", "elryan", "gini"]
     );
     assert.equal(listed.json.unknownPlatforms[0].slug, "old-shop");
     assert.equal(listed.json.unknownPlatforms[0].fixed, false);

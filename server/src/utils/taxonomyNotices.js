@@ -130,9 +130,22 @@ function liveCollectionIds(snapshot) {
 
 export async function resolveTaxonomyNotices(partnerSlug, triples) {
   const partner = String(partnerSlug || "").toLowerCase();
-  if (!requiredTaxonomyKeys(partner).length) return { resolved: 0 };
   const open = await PlatformTaxonomyNotice.find({ partner, status: "open" }).select("_id scope targetId").lean();
   if (!open.length) return { resolved: 0 };
+  if (!requiredTaxonomyKeys(partner).length) {
+    const snapshot = triples || (await listCurrentTaxonomyNodes()).triples;
+    const liveCollections = liveCollectionIds(snapshot);
+    if (!liveCollections.size) return { resolved: 0 };
+    const done = open
+      .filter((notice) => notice.scope === "collection" && !liveCollections.has(notice.targetId))
+      .map((notice) => notice._id);
+    if (!done.length) return { resolved: 0 };
+    await PlatformTaxonomyNotice.updateMany(
+      { _id: { $in: done }, status: "open" },
+      { $set: { status: "resolved", resolvedAt: new Date() } }
+    );
+    return { resolved: done.length };
+  }
 
   const snapshot = triples || (await listCurrentTaxonomyNodes()).triples;
   const configs = await PlatformTaxonomyConfig.find({ partner }).select("brownCollectionId values").lean();

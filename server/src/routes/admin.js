@@ -86,6 +86,9 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { platformManagementRouter } from "./platformManagement.js";
 import { miswagConnectionRouter } from "./miswagConnection.js";
+import { giniConnectionRouter } from "./giniConnection.js";
+import { giniCatalogAuditRouter } from "./giniCatalogAudit.js";
+import { giniVendorMappingRouter } from "./giniVendorMapping.js";
 import { vendorControlsRouter } from "./vendorControls.js";
 import {
   applyAvailability,
@@ -109,6 +112,9 @@ adminRouter.use((req, res, next) => {
 });
 adminRouter.use(platformManagementRouter);
 adminRouter.use(miswagConnectionRouter);
+adminRouter.use(giniConnectionRouter);
+adminRouter.use(giniCatalogAuditRouter);
+adminRouter.use(giniVendorMappingRouter);
 adminRouter.use(vendorControlsRouter);
 
 // Elryan WIP: mount only when the local module file exists.

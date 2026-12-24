@@ -1,5 +1,7 @@
 const BLOCKED_PLATFORM_SECTIONS = [
   /^\/platforms\/[^/]+\/connection(?:\/|$)/,
+  /^\/platforms\/gini\/audit(?:\/|$)/,
+  /^\/platforms\/gini\/vendor-mapping(?:\/|$)/,
   /^\/platforms\/[^/]+\/availability(?:\/|$)/,
   /^\/platforms\/[^/]+\/excel(?:-columns)?(?:\/|$)/,
   /^\/platforms\/[^/]+\/products(?:\/|$)/,

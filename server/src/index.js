@@ -160,7 +160,11 @@ async function start() {
     report: (message) => console.warn(message),
     connectDatabase,
     seedAdmin,
-    seedPartners,
+    seedPartners: async () => {
+      await seedPartners();
+      const { markInterruptedGiniAudits } = await import("./services/giniCatalogAudit.js");
+      await markInterruptedGiniAudits();
+    },
     resumeProductionSendAll: async () => {
       const { resumeElryanProductionSendAll } = await import("./services/elryanSyncAll.js");
       resumeElryanProductionSendAll().catch((err) => {

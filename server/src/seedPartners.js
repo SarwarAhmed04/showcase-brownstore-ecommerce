@@ -1,4 +1,3 @@
-import mongoose from "mongoose";
 import { Activity } from "./models/Activity.js";
 import { Commission } from "./models/Commission.js";
 import { Partner, PARTNER_DEFS } from "./models/Partner.js";
@@ -8,7 +7,7 @@ import { PlatformTaxonomyNotice } from "./models/PlatformTaxonomyNotice.js";
 import { PlatformVisibilityRule } from "./models/PlatformVisibilityRule.js";
 import { removeLocalPartnerImage } from "./utils/categoryView.js";
 
-const REMOVED_PARTNER_SLUGS = ["ibazzar", "gini"];
+const REMOVED_PARTNER_SLUGS = ["ibazzar"];
 
 async function removeRetiredPartner(slug) {
   const existing = await Partner.findOne({ slug }).select("image").lean();
@@ -22,17 +21,6 @@ async function removeRetiredPartner(slug) {
     PlatformVisibilityRule.deleteMany({ partner: slug }),
     Activity.deleteMany({ "meta.partner": slug }),
   ]);
-}
-
-async function dropGiniCollections() {
-  const db = mongoose.connection.db;
-  if (!db) return;
-  const collections = await db.listCollections({}, { nameOnly: true }).toArray();
-  for (const collection of collections) {
-    if (/^gini/i.test(collection.name)) {
-      await db.dropCollection(collection.name).catch(() => {});
-    }
-  }
 }
 
 async function dropLegacyCommissionIndex() {
@@ -53,7 +41,6 @@ export async function seedPartners() {
   for (const slug of REMOVED_PARTNER_SLUGS) {
     await removeRetiredPartner(slug);
   }
-  await dropGiniCollections();
   await dropLegacyCommissionIndex();
   await Commission.deleteMany({
     $or: [{ partner: { $exists: false } }, { partner: null }, { partner: "" }],

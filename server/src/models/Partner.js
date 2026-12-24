@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 export const PARTNER_DEFS = [
   { slug: "miswag", name: "Miswag", image: "/partners/miswag.png" },
   { slug: "elryan", name: "Elryan", image: "/partners/elryan.png" },
+  { slug: "gini", name: "Gini", image: "/partners/gini.png" },
 ];
 
 export const PARTNER_SLUGS = PARTNER_DEFS.map((item) => item.slug);

@@ -32,6 +32,7 @@ export function isPlatformMappingSection(id) {
 export function defaultMappingTab(partnerSlug) {
   if (partnerSlug === "miswag") return "mappingCategories";
   if (partnerSlug === "elryan") return "elryanCategoryMapping";
+  if (partnerSlug === "gini") return "overview";
   return "mapping";
 }
 
@@ -76,6 +77,13 @@ export function platformSectionsFor(partnerSlug, elryanSections = null) {
       ["syncAll", "miswagSyncAllTitle"],
       ["mappingCategories", "miswagMappingCategories"],
       ...PLATFORM_SECTIONS.filter(([id]) => id !== "mapping"),
+    ]);
+  }
+  if (partnerSlug === "gini") {
+    return placeOverviewFirst([
+      ["oldProducts", "giniOldProducts"],
+      ["vendorMapping", "giniVendorMapping"],
+      ["connection", "giniApiConnection"],
     ]);
   }
   if (partnerSlug === "elryan" && Array.isArray(elryanSections) && elryanSections.length) {

@@ -65,18 +65,25 @@ function SharedPlatformOverview({ partnerSlug, partner, t, onOpen, onPartner }) 
       ]
     : [];
 
-  const actions = [
-    ...(partnerSlug === "miswag" ? [["connection", t.miswagApiConnection]] : []),
-    ...(partnerSlug === "miswag"
-      ? [["mappingCategories", t.miswagMappingCategories]]
-      : partnerSlug === "elryan"
-        ? [["elryanCategoryMapping", t.elryanCategoryMappingTitle || "Category Mapping"]]
-        : [["mapping", t.categoryMapping]]),
-    ...(partnerSlug === "miswag" ? [["syncAll", t.miswagSyncAllTitle]] : []),
-    ["availability", t.availabilityTab],
-    ["commissions", t.existingCommissions],
-    ["excel", t.excelTab],
-  ];
+  const actions =
+    partnerSlug === "gini"
+      ? [
+          ["oldProducts", t.giniOldProducts],
+          ["vendorMapping", t.giniVendorMapping],
+          ["connection", t.giniApiConnection],
+        ]
+      : [
+          ...(partnerSlug === "miswag" ? [["connection", t.miswagApiConnection]] : []),
+          ...(partnerSlug === "miswag"
+            ? [["mappingCategories", t.miswagMappingCategories]]
+            : partnerSlug === "elryan"
+              ? [["elryanCategoryMapping", t.elryanCategoryMappingTitle || "Category Mapping"]]
+              : [["mapping", t.categoryMapping]]),
+          ...(partnerSlug === "miswag" ? [["syncAll", t.miswagSyncAllTitle]] : []),
+          ["availability", t.availabilityTab],
+          ["commissions", t.existingCommissions],
+          ["excel", t.excelTab],
+        ];
 
   return (
     <div className="space-y-6">
