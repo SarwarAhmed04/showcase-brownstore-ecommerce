@@ -21,6 +21,7 @@ import GiniColorMapping from "../../components/admin/platform/GiniColorMapping";
 import GiniVariantsManagement from "../../components/admin/platform/GiniVariantsManagement";
 import GiniCommissionPreview from "../../components/admin/platform/GiniCommissionPreview";
 import GiniSyncOneProduct from "../../components/admin/platform/GiniSyncOneProduct";
+import GiniFullSyncPreview from "../../components/admin/platform/GiniFullSyncPreview";
 import { ElryanModuleLoadNotice } from "../../components/admin/platform/ElryanPanelErrorBoundary";
 
 /** Lazy Elryan panels. Keep this specifier static so Vite bundles the production chunk. */
@@ -2165,6 +2166,7 @@ function PartnerCommission({ partnerSlug, t, lang }) {
       {tab === "colorMapping" && partnerSlug === "gini" ? <GiniColorMapping t={t} lang={lang} /> : null}
       {tab === "variantsManagement" && partnerSlug === "gini" ? <GiniVariantsManagement t={t} /> : null}
       {tab === "syncOne" && partnerSlug === "gini" ? <GiniSyncOneProduct t={t} /> : null}
+      {tab === "fullSyncPreview" && partnerSlug === "gini" ? <GiniFullSyncPreview t={t} /> : null}
 
       {tab === "connection" && partnerSlug === "gini" ? <GiniApiConnection t={t} /> : null}
 

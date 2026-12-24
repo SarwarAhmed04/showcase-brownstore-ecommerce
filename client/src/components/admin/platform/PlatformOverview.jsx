@@ -75,6 +75,7 @@ function SharedPlatformOverview({ partnerSlug, partner, t, onOpen, onPartner }) 
           ["variantsManagement", t.giniVariantsManagement],
           ["commissions", t.existingCommissions],
           ["syncOne", t.giniSyncOneProduct],
+          ["fullSyncPreview", t.giniFullSyncPreview],
           ["connection", t.giniApiConnection],
         ]
       : [

@@ -164,6 +164,8 @@ async function start() {
       await seedPartners();
       const { markInterruptedGiniAudits } = await import("./services/giniCatalogAudit.js");
       await markInterruptedGiniAudits();
+      const { markInterruptedGiniFullSyncPreviews } = await import("./services/giniFullSyncPreview.js");
+      await markInterruptedGiniFullSyncPreviews();
     },
     resumeProductionSendAll: async () => {
       const { resumeElryanProductionSendAll } = await import("./services/elryanSyncAll.js");

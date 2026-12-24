@@ -52,6 +52,9 @@ describe("regular admin platform access", () => {
       ["POST", "/platforms/gini/commissions"],
       ["GET", "/platforms/gini/sync-one/products"],
       ["POST", "/platforms/gini/sync-one/confirm"],
+      ["GET", "/platforms/gini/full-sync-preview"],
+      ["POST", "/platforms/gini/full-sync-preview/generate"],
+      ["POST", "/platforms/gini/full-sync-preview/verify-remote"],
     ];
     for (const [method, path] of blocked) {
       assert.equal(isRegularAdminPlatformBlocked(method, path), true, `${method} ${path}`);

@@ -723,6 +723,54 @@ export const api = {
       body: JSON.stringify(body),
     }),
   giniSyncOneAttempts: () => request("/api/admin/platforms/gini/sync-one/attempts"),
+  giniFullSyncPreview: () => request("/api/admin/platforms/gini/full-sync-preview"),
+  giniFullSyncPreviewFilters: () => request("/api/admin/platforms/gini/full-sync-preview/filters"),
+  generateGiniFullSyncPreview: (body) =>
+    request("/api/admin/platforms/gini/full-sync-preview/generate", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  verifyGiniFullSyncPreviewRemote: (body) =>
+    request("/api/admin/platforms/gini/full-sync-preview/verify-remote", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  pauseGiniFullSyncPreview: () =>
+    request("/api/admin/platforms/gini/full-sync-preview/pause", {
+      method: "POST",
+    }),
+  resumeGiniFullSyncPreview: () =>
+    request("/api/admin/platforms/gini/full-sync-preview/resume", {
+      method: "POST",
+    }),
+  cancelGiniFullSyncPreview: () =>
+    request("/api/admin/platforms/gini/full-sync-preview/cancel", {
+      method: "POST",
+    }),
+  refreshGiniFullSyncPreview: () =>
+    request("/api/admin/platforms/gini/full-sync-preview/refresh", {
+      method: "POST",
+    }),
+  giniFullSyncPreviewProducts: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/full-sync-preview/products${suffix}`);
+  },
+  giniFullSyncPreviewProduct: (id) =>
+    request(`/api/admin/platforms/gini/full-sync-preview/products/${encodeURIComponent(id)}`),
+  downloadGiniFullSyncPreviewCsv: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return downloadFile(`/api/admin/platforms/gini/full-sync-preview/export${suffix}`, "gini-full-sync-preview.csv");
+  },
   giniCommissionPreview: (params = {}) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {

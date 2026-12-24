@@ -1,0 +1,1049 @@
+import crypto from "node:crypto";
+import { GiniAttributeSnapshot } from "../models/GiniAttributeSnapshot.js";
+import { GiniCatalogAuditJob } from "../models/GiniCatalogAuditJob.js";
+import { GiniCatalogAuditProduct } from "../models/GiniCatalogAuditProduct.js";
+import { GiniCategorySnapshot } from "../models/GiniCategorySnapshot.js";
+import { GiniConnection } from "../models/GiniConnection.js";
+import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
+import { GiniVariantSku } from "../models/GiniVariantSku.js";
+import { Product } from "../models/Product.js";
+import { loadGiniCommissionRules, previewGiniProductPrice, previewGiniVariantPrices } from "../utils/giniPricing.js";
+import {
+  buildDuplicateSkuGroups,
+  effectiveParentSku,
+  productAvailability,
+  productImage,
+  productStock,
+} from "../utils/giniSkuGroups.js";
+import { normalizeGiniSku, productDisplayName, vendorFromProduct } from "../utils/giniSkuMatch.js";
+import {
+  classifyProductShape,
+  planProductVariants,
+  productHasGenuineSizeDimension,
+  productHasGenuineVariants,
+  validateGiniSku,
+  validateVariantImage,
+} from "../utils/giniVariantPlan.js";
+import { GiniClientError, giniGetProduct, giniListProductVariants, giniListProducts } from "./giniClient.js";
+import { loadBrownstoreCollections } from "./giniCollectionMapping.js";
+import {
+  collectionEligibility,
+  loadEligibilityContext,
+  skuConflicts,
+  vendorEligibility,
+} from "./giniVariantMapping.js";
+
+export const PRODUCT_SELECT =
+  "_id ibsherId itemCode sku name description price discountPrice ibsherDiscountPrice isActive variants overrides createdBy category subCategory collectionName brand updatedAt";
+
+export const PROPOSED_ACTIONS = [
+  "READY_TO_CREATE_SIMPLE",
+  "READY_TO_UPDATE_SIMPLE",
+  "READY_TO_CREATE_COLOR_VARIANTS",
+  "UP_TO_DATE",
+  "BLOCKED",
+  "REMOTE_VERIFICATION_REQUIRED",
+  "UNSUPPORTED_OPERATION",
+];
+
+export const REMOTE_STATES = [
+  "verified_remote_identity",
+  "provisional_audit_match",
+  "verified_parent_sku_absence",
+  "ambiguous_match",
+  "remote_lookup_failed",
+  "remote_verification_pending",
+];
+
+function fingerprintOf(parts) {
+  return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+function localizedText(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value.trim();
+  return String(value.en || value.ku || value.ar || "").trim();
+}
+
+function wordCount(text) {
+  return String(text || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+}
+
+function entityId(value) {
+  if (value == null) return "";
+  if (typeof value === "object") return String(value._id || value.id || "");
+  return String(value);
+}
+
+function entityName(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value.trim();
+  return localizedText(value.name || value);
+}
+
+function addCheck(checks, blockers, id, ok, reason = "") {
+  checks.push({ id, ok: Boolean(ok), reason: ok ? "" : reason });
+  if (!ok && reason) blockers.add(reason);
+}
+
+export function classifyPreviewProductType(product) {
+  const shape = classifyProductShape(product);
+  if (shape === "simple" || (shape === "missing_variants" && !productHasGenuineVariants(product))) {
+    return "simple";
+  }
+  if (shape === "color_only") return "color_only";
+  if (shape === "color_size") return "color_size";
+  if (shape === "size_only") return "size_only";
+  return "unsupported";
+}
+
+export function productTypeLabel(type) {
+  if (type === "color_only") return "Color-only variant product";
+  if (type === "color_size") return "Color-and-size variant product";
+  if (type === "size_only") return "Size-only variant product";
+  if (type === "unsupported") return "Unsupported or invalid variant structure";
+  return "Simple product";
+}
+
+export function normalizeScope(input = {}) {
+  const vendorIds = [...new Set((input.vendorIds || []).map((item) => String(item || "").trim()).filter(Boolean))];
+  const categoryIds = [...new Set((input.categoryIds || []).map((item) => String(item || "").trim()).filter(Boolean))];
+  const subcategoryIds = [...new Set((input.subcategoryIds || []).map((item) => String(item || "").trim()).filter(Boolean))];
+  const collectionIds = [...new Set((input.collectionIds || []).map((item) => String(item || "").trim()).filter(Boolean))];
+  const productTypes = ["simple", "variants"].includes(input.productTypes) ? input.productTypes : "all";
+  const entireCatalog =
+    input.entireCatalog !== false &&
+    !vendorIds.length &&
+    !categoryIds.length &&
+    !subcategoryIds.length &&
+    !collectionIds.length &&
+    productTypes === "all";
+  return { entireCatalog, vendorIds, categoryIds, subcategoryIds, collectionIds, productTypes };
+}
+
+export function productMatchesScope(product, scope) {
+  const vendorId = String(product?.createdBy?._id || product?.createdBy?.id || "");
+  const categoryId = entityId(product?.category);
+  const subcategoryId = entityId(product?.subCategory);
+  const collectionId = entityId(product?.collectionName);
+  if (scope.vendorIds.length && !scope.vendorIds.includes(vendorId)) return false;
+  if (scope.categoryIds.length && !scope.categoryIds.includes(categoryId)) return false;
+  if (scope.subcategoryIds.length && !scope.subcategoryIds.includes(subcategoryId)) return false;
+  if (scope.collectionIds.length && !scope.collectionIds.includes(collectionId)) return false;
+  const type = classifyPreviewProductType(product);
+  if (scope.productTypes === "simple" && type !== "simple") return false;
+  if (scope.productTypes === "variants" && type === "simple") return false;
+  return true;
+}
+
+function mappingRevisionStamp(context, { includeTaxonomy = true } = {}) {
+  const groups = [...(context.groupsByKey?.values() || [])]
+    .map((row) => `${row.groupKey}:${row.fingerprint || ""}:${row.candidateCount || 0}`)
+    .sort();
+  const vendors = [...context.vendorByKey.values()]
+    .map((row) => `${row.groupKey}:${row.revision}:${row.status}:${row.selectedProductId}`)
+    .sort();
+  const collections = [...context.collectionById.values()]
+    .map((row) => `${row.brownCollectionId}:${row.revision}:${row.status}`)
+    .sort();
+  const colors = [...context.colorByKey.values()]
+    .map((row) => `${row.colorKey}:${row.revision}:${row.status}:${row.giniColorValue}`)
+    .sort();
+  const sizes = [...context.sizeByKey.values()]
+    .map((row) => `${row.sizeKey}:${row.revision}:${row.status}:${row.giniSizeValue}`)
+    .sort();
+  const skus = [...context.skuByIdentity.values()]
+    .map((row) => `${row.productId}:${row.variantId}:${row.sizeId}:${row.status}:${row.approvedSku}:${row.revision}`)
+    .sort();
+  const payload = { groups, vendors, collections, colors, sizes, skus };
+  if (includeTaxonomy) payload.taxonomy = context.categorySnapshotStamp || "";
+  return fingerprintOf(payload);
+}
+
+function categoryIndexFromSnapshot(snapshot) {
+  const categories = new Map();
+  for (const category of snapshot?.categories || []) {
+    const children = new Map((category.subcategories || []).map((child) => [String(child.id), child]));
+    categories.set(String(category.id), { ...category, children });
+  }
+  return categories;
+}
+
+function previewCollectionValidity(product, context) {
+  const stored = collectionEligibility(product, context.eligibility);
+  if (!stored.eligible) return stored;
+  const collectionId = String(product?.collectionName?._id || "").trim();
+  const source = context.brownCollections?.get(collectionId);
+  if (!source) return { eligible: false, reason: "brown_collection_unavailable" };
+  const mapping = context.eligibility.collectionById.get(collectionId);
+  if (source.categoryId && mapping?.brownCategoryId && source.categoryId !== mapping.brownCategoryId) {
+    return { eligible: false, reason: "stale_collection_mapping" };
+  }
+  if (source.subcategoryId && mapping?.brownSubcategoryId && source.subcategoryId !== mapping.brownSubcategoryId) {
+    return { eligible: false, reason: "stale_collection_mapping" };
+  }
+  if (!context.categorySnapshot?.refreshedAt && !(context.categorySnapshot?.categories || []).length) {
+    return { eligible: false, reason: "collection_mapping_unverified" };
+  }
+  const category = context.categoryIndex?.get(String(mapping?.giniCategoryId || ""));
+  if (!category || !category.children.has(String(mapping?.giniSubcategoryId || ""))) {
+    return { eligible: false, reason: "stale_collection_mapping" };
+  }
+  return stored;
+}
+
+async function loadLiveDuplicateGroups() {
+  const products = [];
+  const cursor = Product.find()
+    .select("_id ibsherId itemCode sku name price isActive variants overrides createdBy")
+    .lean()
+    .cursor();
+  for await (const doc of cursor) products.push(doc);
+  return buildDuplicateSkuGroups(products);
+}
+
+function commissionRevisionStamp(rules) {
+  return fingerprintOf(
+    (rules || [])
+      .map((rule) => `${rule._id}:${rule.scope}:${rule.targetId}:${rule.percentage}:${rule.isActive !== false}:${rule.updatedAt || ""}`)
+      .sort()
+  );
+}
+
+function sourceFingerprint(product, extras = {}) {
+  return fingerprintOf({
+    id: String(product._id),
+    sku: effectiveParentSku(product),
+    price: product.price,
+    discountPrice: product.discountPrice,
+    ibsherDiscountPrice: product.ibsherDiscountPrice,
+    isActive: product.isActive,
+    overrides: product.overrides || {},
+    variants: product.variants || [],
+    collectionId: entityId(product.collectionName),
+    vendorId: String(product?.createdBy?._id || ""),
+    updatedAt: product.updatedAt || "",
+    ...extras,
+  });
+}
+
+async function latestAuditId(merchantId) {
+  const current = await GiniCatalogAuditJob.findOne({ merchantId }).sort({ createdAt: -1 }).lean();
+  if (current?._id && (current.catalogReady || current.uniqueCount > 0 || current.page > 0)) {
+    return String(current._id);
+  }
+  return "";
+}
+
+export async function loadPreviewContext(merchantId, { liveDuplicateGroups = true } = {}) {
+  const stored = await GiniConnection.findOne({ singletonKey: "default" }).lean();
+  const connected = stored?.lastStatus === "connected" && stored?.lastAuthOk === true;
+  const [eligibility, rules, identities, variantSkus, snapshot, categorySnapshot, taxonomy, auditId, liveGroups] =
+    await Promise.all([
+      loadEligibilityContext(merchantId),
+      loadGiniCommissionRules({ activeOnly: true }),
+      GiniProductIdentity.find({ merchantId }).lean(),
+      GiniVariantSku.find({ merchantId, platform: "gini" }).lean(),
+      GiniAttributeSnapshot.findOne({ merchantId }).lean(),
+      GiniCategorySnapshot.findOne({ merchantId }).lean(),
+      loadBrownstoreCollections(),
+      latestAuditId(merchantId),
+      liveDuplicateGroups ? loadLiveDuplicateGroups() : Promise.resolve(null),
+    ]);
+  if (liveGroups) {
+    eligibility.groupsByKey = new Map(liveGroups.map((row) => [row.groupKey, row]));
+  }
+  const auditRows = auditId
+    ? await GiniCatalogAuditProduct.find({ merchantId, auditId })
+        .select(
+          "giniProductId sku skuNormalized variantSkus variantStatus brownstoreProductId matchStatus protectionStatus price quantity visibility"
+        )
+        .lean()
+    : [];
+  const auditBySku = new Map();
+  const auditByProduct = new Map();
+  for (const row of auditRows) {
+    const key = normalizeGiniSku(row.sku);
+    if (key) {
+      const list = auditBySku.get(key) || [];
+      list.push(row);
+      auditBySku.set(key, list);
+    }
+    if (row.brownstoreProductId) auditByProduct.set(String(row.brownstoreProductId), row);
+  }
+  const identityByProduct = new Map(identities.map((row) => [String(row.brownstoreProductId), row]));
+  const identityBySku = new Map(identities.map((row) => [normalizeGiniSku(row.sku), row]));
+  const identityByRemoteId = new Map(identities.map((row) => [String(row.giniProductId), row]));
+  const colorAttribute =
+    (snapshot?.attributes || []).find((row) => row.type === "color") ||
+    (snapshot?.attributes || []).find((row) => /color|colour|لون|ڕەنگ/i.test(row.name)) ||
+    null;
+  const context = {
+    merchantId,
+    connected,
+    eligibility,
+    rules,
+    identities,
+    identityByProduct,
+    identityBySku,
+    identityByRemoteId,
+    variantSkus,
+    auditId,
+    auditBySku,
+    auditByProduct,
+    colorValues: colorAttribute?.values || [],
+    brownCollections: new Map((taxonomy.collections || []).map((row) => [row.collectionId, row])),
+    categorySnapshot,
+    categoryIndex: categoryIndexFromSnapshot(categorySnapshot),
+    categorySnapshotStamp: fingerprintOf({
+      refreshedAt: categorySnapshot?.refreshedAt || "",
+      categories: (categorySnapshot?.categories || []).map((row) => `${row.id}:${(row.subcategories || []).map((child) => child.id).join(",")}`),
+    }),
+    mappingRevisionStamp: mappingRevisionStamp({
+      ...eligibility,
+      categorySnapshotStamp: fingerprintOf({
+        refreshedAt: categorySnapshot?.refreshedAt || "",
+        categories: (categorySnapshot?.categories || []).map((row) => `${row.id}:${(row.subcategories || []).map((child) => child.id).join(",")}`),
+      }),
+    }),
+    legacyMappingRevisionStamp: mappingRevisionStamp(eligibility, { includeTaxonomy: false }),
+    commissionRevisionStamp: commissionRevisionStamp(rules),
+  };
+  return context;
+}
+
+function localSkuConflictReasons(product, sku, context, plan) {
+  const reasons = [];
+  const productId = String(product._id);
+  const key = normalizeGiniSku(sku);
+  const identity = context.identityBySku.get(key);
+  if (identity && identity.brownstoreProductId === productId) reasons.push("already_created");
+  if (identity && identity.brownstoreProductId !== productId) reasons.push("local_identity_sku");
+  const variantOwner = context.variantSkus.find(
+    (row) =>
+      String(row.productId) !== productId &&
+      (normalizeGiniSku(row.approvedSku) === key || normalizeGiniSku(row.candidateSku) === key)
+  );
+  if (variantOwner) reasons.push("local_variant_sku");
+  const auditOwners = context.eligibility.auditSkus.get(key) || [];
+  if (auditOwners.some((row) => row.owner && row.owner !== productId)) reasons.push("audit_sku");
+  if (plan) {
+    const conflicts = skuConflicts(plan, context.eligibility, new Map(), new Map());
+    reasons.push(...conflicts);
+  }
+  return [...new Set(reasons)];
+}
+
+function colorMappingState(row, context) {
+  const mapping = context.eligibility.colorByKey.get(row.colorKey);
+  const mappedValue = mapping?.status === "active" ? String(mapping.giniColorValue || "") : "";
+  const liveOk = !context.colorValues.length || (Boolean(mappedValue) && context.colorValues.some((value) => String(value) === mappedValue));
+  return {
+    mapping,
+    mappedValue,
+    mappingStatus: mapping?.status || "unmapped",
+    liveOk,
+  };
+}
+
+export function evaluateLocalReadiness(product, context) {
+  const checks = [];
+  const blockers = new Set();
+  const vendor = vendorFromProduct(product);
+  const sku = effectiveParentSku(product);
+  const availability = productAvailability(product);
+  const stock = productStock(product);
+  const image = productImage(product);
+  const productType = classifyPreviewProductType(product);
+  const genuineVariants = productHasGenuineVariants(product);
+  const genuineSize = productHasGenuineSizeDimension(product);
+  const pricing = previewGiniProductPrice(product, context.rules);
+  const plan = planProductVariants(product, {
+    assignments: context.eligibility.assignments,
+    skus: context.eligibility.skuByIdentity,
+  });
+  const variantPricing = genuineVariants ? previewGiniVariantPrices(product, plan, context.rules) : null;
+  const title = localizedText(product?.overrides?.name || product.name);
+  const description = localizedText(product?.overrides?.description || product.description);
+  const imageCheck = validateVariantImage(image);
+  const skuCheck = validateGiniSku(sku);
+
+  addCheck(checks, blockers, "api_connection", context.connected, "not_connected");
+  const vendorResult = vendorEligibility(product, context.eligibility);
+  addCheck(checks, blockers, "vendor_mapping", vendorResult.eligible, vendorResult.reason || "vendor_mapping");
+  const collectionResult = previewCollectionValidity(product, context);
+  addCheck(
+    checks,
+    blockers,
+    "collection_mapping",
+    collectionResult.eligible,
+    collectionResult.reason || "collection_mapping"
+  );
+  addCheck(checks, blockers, "availability", availability.available, "unavailable");
+  addCheck(checks, blockers, "sku", skuCheck.ok, skuCheck.reason || "missing_sku");
+  addCheck(
+    checks,
+    blockers,
+    "price",
+    !pricing.priceReview && Number(pricing.finalPrice) > 0,
+    pricing.priceReviewReason || "invalid_price"
+  );
+  addCheck(
+    checks,
+    blockers,
+    "stock",
+    Number.isInteger(Number(stock)) && Number(stock) >= 0 && Number(stock) <= 500000,
+    "invalid_stock"
+  );
+  addCheck(checks, blockers, "image", imageCheck.ok, imageCheck.reason || "missing_image");
+  addCheck(checks, blockers, "commission", !pricing.priceReview, pricing.priceReviewReason || "price_review");
+
+  const variantRows = [];
+  if (productType === "simple") {
+    addCheck(checks, blockers, "title", Boolean(title), "missing_title");
+    addCheck(
+      checks,
+      blockers,
+      "description",
+      Boolean(description) && wordCount(description) <= 1000,
+      description ? "description_too_long" : "missing_description"
+    );
+  }
+
+  if (productType === "color_only") {
+    addCheck(checks, blockers, "title", Boolean(title), "missing_title");
+    addCheck(
+      checks,
+      blockers,
+      "description",
+      Boolean(description) && wordCount(description) <= 1000,
+      description ? "description_too_long" : "missing_description"
+    );
+    const seen = new Set();
+    for (const row of plan.rows) {
+      if (seen.has(row.colorKey)) continue;
+      seen.add(row.colorKey);
+      const color = colorMappingState(row, context);
+      const approved = context.eligibility.skuByIdentity.get(`${String(product._id)}:${row.variantId}:${row.sizeId}`);
+      const approvedSku = String(approved?.approvedSku || "").trim();
+      const approvedCheck = validateGiniSku(approvedSku);
+      const rowPricing = variantPricing?.rows?.find((item) => item.variantId === row.variantId) || {};
+      const rowBlockers = [];
+      if (color.mappingStatus !== "active" || !color.mappedValue) {
+        rowBlockers.push(color.mappingStatus === "stale" ? "stale_color_mapping" : "unmapped_color");
+      } else if (!color.liveOk) {
+        rowBlockers.push("mapped_color_not_on_gini");
+      }
+      if (!(approved?.status === "approved" && approvedSku && approvedCheck.ok)) {
+        rowBlockers.push("variant_sku_not_approved");
+      }
+      if (!(Number.isInteger(row.stock) && row.stock >= 0)) rowBlockers.push("invalid_variant_stock");
+      if (!row.imageCheck?.ok) rowBlockers.push(row.imageCheck?.reason || "invalid_variant_image");
+      if (!(Number(rowPricing.finalPrice) > 0) || rowPricing.priceReview) {
+        rowBlockers.push(rowPricing.priceReviewReason || "invalid_price");
+      }
+      for (const reason of rowBlockers) blockers.add(reason);
+      variantRows.push({
+        variantId: row.variantId,
+        sizeId: row.sizeId,
+        colorKey: row.colorKey,
+        sourceColor: row.colorLabels,
+        mappedColor: color.mappedValue,
+        mappingStatus: color.mappingStatus,
+        sizeLabel: row.sizeLabel,
+        approvedSku,
+        skuApproved: approved?.status === "approved" && Boolean(approvedSku),
+        image: row.image,
+        stock: row.stock,
+        sourcePrice: rowPricing.sourcePrice ?? null,
+        finalPrice: rowPricing.finalPrice ?? null,
+        blockers: rowBlockers,
+      });
+    }
+    addCheck(checks, blockers, "variant_count", variantRows.length >= 2, "insufficient_colors");
+    addCheck(
+      checks,
+      blockers,
+      "color_mapping",
+      variantRows.every((row) => row.mappingStatus === "active" && row.mappedColor),
+      variantRows.find((row) => row.mappingStatus === "stale") ? "stale_color_mapping" : "unmapped_color"
+    );
+    addCheck(
+      checks,
+      blockers,
+      "approved_variant_skus",
+      variantRows.every((row) => row.skuApproved),
+      "variant_sku_not_approved"
+    );
+    addCheck(
+      checks,
+      blockers,
+      "variant_stock",
+      variantRows.every((row) => Number.isInteger(row.stock) && row.stock >= 0),
+      "invalid_variant_stock"
+    );
+    addCheck(
+      checks,
+      blockers,
+      "variant_images",
+      variantRows.every((row) => Boolean(row.image)) && new Set(variantRows.map((row) => row.image)).size === variantRows.length,
+      "invalid_variant_image"
+    );
+    addCheck(
+      checks,
+      blockers,
+      "variant_prices",
+      variantRows.every((row) => Number(row.finalPrice) > 0),
+      "invalid_price"
+    );
+    addCheck(checks, blockers, "no_genuine_size", !genuineSize, "genuine_size_dimension");
+  }
+
+  if (productType === "color_size" || productType === "size_only") {
+    blockers.add(productType === "color_size" ? "color_size_not_supported" : "size_only_not_supported");
+    if (genuineVariants) {
+      for (const row of plan.rows) {
+        if (!row.colorKey) continue;
+        const color = colorMappingState(row, context);
+        if (color.mappingStatus !== "active") {
+          blockers.add(color.mappingStatus === "stale" ? "stale_color_mapping" : "unmapped_color");
+        }
+      }
+    }
+    if (genuineSize) {
+      for (const row of plan.rows) {
+        if (!row.sizeKey) {
+          blockers.add("unmapped_size");
+          continue;
+        }
+        const mapping = context.eligibility.sizeByKey.get(row.sizeKey);
+        if (!mapping || mapping.status !== "active") {
+          blockers.add(mapping?.status === "stale" ? "stale_size_mapping" : "unmapped_size");
+        }
+      }
+    }
+  }
+
+  if (productType === "unsupported") {
+    blockers.add("unsupported_variant_structure");
+  }
+
+  const conflictReasons = sku ? localSkuConflictReasons(product, sku, context, genuineVariants ? plan : null) : [];
+  if (productType === "color_only") {
+    for (const row of variantRows) {
+      if (!row.approvedSku) continue;
+      conflictReasons.push(...localSkuConflictReasons(product, row.approvedSku, context, null));
+      if (normalizeGiniSku(row.approvedSku) === normalizeGiniSku(sku)) conflictReasons.push("variant_sku_matches_parent");
+    }
+  }
+  const uniqueConflicts = [...new Set(conflictReasons.filter((reason) => reason !== "already_created"))];
+  if (uniqueConflicts.length) {
+    for (const reason of uniqueConflicts) blockers.add(reason);
+    addCheck(checks, blockers, "sku_conflicts", false, uniqueConflicts[0]);
+  } else {
+    addCheck(checks, blockers, "sku_conflicts", true, "");
+  }
+
+  const identity = context.identityByProduct.get(String(product._id)) || null;
+  const audit = context.auditByProduct.get(String(product._id)) || (sku ? (context.auditBySku.get(normalizeGiniSku(sku)) || [])[0] : null);
+  const unsupported = productType === "color_size" || productType === "size_only" || productType === "unsupported";
+  const hardBlockers = [...blockers].filter(
+    (code) =>
+      code !== "already_created" &&
+      !code.endsWith("_not_supported") &&
+      code !== "unsupported_variant_structure"
+  );
+  const localEligible = !unsupported && hardBlockers.length === 0;
+
+  let proposedAction = "REMOTE_VERIFICATION_REQUIRED";
+  if (unsupported) proposedAction = "UNSUPPORTED_OPERATION";
+  else if (!localEligible) proposedAction = "BLOCKED";
+
+  const freshness = {
+    sourceFingerprint: sourceFingerprint(product),
+    effectiveSku: sku,
+    vendorMappingRevision: context.mappingRevisionStamp,
+    collectionMappingRevision: context.mappingRevisionStamp,
+    colorMappingRevision: context.mappingRevisionStamp,
+    variantSkuApprovalState: context.mappingRevisionStamp,
+    commissionRuleState: context.commissionRevisionStamp,
+    remoteVerificationTimestamp: null,
+  };
+
+  return {
+    brownstoreProductId: String(product._id),
+    ibsherId: String(product.ibsherId || ""),
+    name: productDisplayName(product),
+    searchText: [productDisplayName(product), sku, vendor.vendorName, entityName(product.collectionName), String(product.ibsherId || "")]
+      .join(" ")
+      .toLowerCase(),
+    sku,
+    skuNormalized: normalizeGiniSku(sku),
+    vendorId: vendor.vendorId,
+    vendorName: vendor.vendorName,
+    categoryId: entityId(product.category),
+    subcategoryId: entityId(product.subCategory),
+    collectionId: entityId(product.collectionName),
+    collectionName: entityName(product.collectionName),
+    productType,
+    image,
+    sourceStock: Number.isFinite(Number(stock)) ? Number(stock) : null,
+    sourcePrice: pricing.storePrice,
+    discountPrice: pricing.discountPrice || 0,
+    sellingPrice: pricing.sellingPrice,
+    commissionRule: pricing.winningRule,
+    commissionPercentage: pricing.commissionPercentage,
+    proposedPrice: pricing.finalPrice,
+    proposedStock: Number.isFinite(Number(stock)) ? Number(stock) : null,
+    remotePrice: null,
+    priceDifference: null,
+    remoteStock: null,
+    remoteGiniId: identity?.giniProductId || "",
+    remoteSku: identity?.sku || "",
+    remoteVisibility: null,
+    proposedVisibility: 0,
+    visibilityPolicy: "new_products_hidden",
+    visibilityChangeProposed: false,
+    protectionStatus: audit?.protectionStatus === "protected" ? "protected" : "unknown",
+    remoteVerificationState: identity || audit ? "provisional_audit_match" : "remote_verification_pending",
+    remoteVerifiedAt: null,
+    proposedAction,
+    primaryBlocker: [...blockers][0] || "",
+    blockers: [...blockers],
+    checks,
+    mappingStatus: {
+      vendor: vendorResult,
+      collection: collectionResult,
+      colorRequired: productType === "color_only" || productType === "color_size",
+      sizeRequired: genuineSize,
+    },
+    variantPreview:
+      productType === "simple"
+        ? null
+        : {
+            parentSku: sku,
+            variantCount: variantRows.length || plan.childCount || plan.variantCount,
+            sourceColors: [...new Set(plan.rows.map((row) => row.colorLabels?.en || row.colorKey).filter(Boolean))],
+            sourceSizes: [...new Set(plan.rows.map((row) => row.sizeLabel).filter(Boolean))],
+            mappedColors: variantRows.map((row) => row.mappedColor).filter(Boolean),
+            approvedSkus: variantRows.map((row) => row.approvedSku).filter(Boolean),
+            totalStock: variantRows.reduce((sum, row) => sum + (Number(row.stock) || 0), 0),
+            rows: variantRows.length
+              ? variantRows
+              : plan.rows.map((row) => ({
+                  variantId: row.variantId,
+                  sizeId: row.sizeId,
+                  colorKey: row.colorKey,
+                  sourceColor: row.colorLabels,
+                  sizeLabel: row.sizeLabel,
+                  image: row.image,
+                  stock: row.stock,
+                  approvedSku: row.approvedSku,
+                  blockers: [],
+                })),
+          },
+    localEligible,
+    localComplete: true,
+    remoteComplete: false,
+    evaluationFailed: false,
+    evaluationError: "",
+    stale: false,
+    freshness,
+    sourceFingerprint: freshness.sourceFingerprint,
+    identity,
+    audit,
+    pricing,
+  };
+}
+
+function remoteProductFrom(json) {
+  const data = json?.data && !Array.isArray(json.data) ? json.data : json;
+  if (!data || typeof data !== "object") return null;
+  if (data.id == null && !data.sku) return null;
+  return data;
+}
+
+function remoteListFrom(json) {
+  if (Array.isArray(json?.data)) return json.data;
+  if (Array.isArray(json)) return json;
+  return [];
+}
+
+function incompleteList(json) {
+  return !Array.isArray(json?.data) && !Array.isArray(json);
+}
+
+async function readOnlyGet(fn) {
+  return fn();
+}
+
+async function lookupSkuExact(credentials, sku) {
+  const listed = await readOnlyGet(() => giniListProducts({ ...credentials, timeoutMs: 15000 }, { sku, per_page: 5 }));
+  if (incompleteList(listed.json)) {
+    const error = new GiniClientError("The Gini SKU lookup returned an incomplete response.", {
+      status: 502,
+      code: "lookup_failed",
+    });
+    throw error;
+  }
+  const rows = remoteListFrom(listed.json);
+  return {
+    exact: rows.filter((row) => String(row?.sku || "") === sku),
+    normalized: rows.filter((row) => normalizeGiniSku(row?.sku) === normalizeGiniSku(sku)),
+    rows,
+    rateLimitRemaining: listed.rateLimitRemaining,
+  };
+}
+
+async function readRemoteById(credentials, productId) {
+  try {
+    const result = await readOnlyGet(() => giniGetProduct({ ...credentials, timeoutMs: 15000 }, productId));
+    return { detail: remoteProductFrom(result.json), failed: false, rateLimitRemaining: result.rateLimitRemaining };
+  } catch (err) {
+    if (err instanceof GiniClientError && (err.httpStatus === 404 || err.code === "not_found")) {
+      return { detail: null, failed: false, missing: true };
+    }
+    throw err;
+  }
+}
+
+export async function verifyRemoteIdentity({ result, credentials, context }) {
+  const sku = result.sku;
+  const productId = result.brownstoreProductId;
+  const identity = context.identityByProduct.get(productId) || null;
+  const auditMatches = sku ? context.auditBySku.get(normalizeGiniSku(sku)) || [] : [];
+  const audit = context.auditByProduct.get(productId) || auditMatches[0] || null;
+
+  if (!sku) {
+    return {
+      remoteVerificationState: "remote_verification_pending",
+      proposedAction: result.proposedAction === "UNSUPPORTED_OPERATION" ? "UNSUPPORTED_OPERATION" : "BLOCKED",
+      blockers: [...new Set([...(result.blockers || []), "missing_sku"])],
+      primaryBlocker: result.primaryBlocker || "missing_sku",
+      remoteComplete: true,
+    };
+  }
+
+  let listed;
+  try {
+    listed = await lookupSkuExact(credentials, sku);
+  } catch (err) {
+    return {
+      remoteVerificationState: "remote_lookup_failed",
+      remoteGiniId: identity?.giniProductId || result.remoteGiniId || "",
+      proposedAction: result.proposedAction === "UNSUPPORTED_OPERATION" ? "UNSUPPORTED_OPERATION" : "REMOTE_VERIFICATION_REQUIRED",
+      blockers: [...new Set([...(result.blockers || []), "failed_remote_lookup"])],
+      primaryBlocker: result.primaryBlocker || "failed_remote_lookup",
+      remoteComplete: true,
+      lookupFailed: true,
+      error: err.code || "lookup_failed",
+    };
+  }
+
+  if (listed.exact.length > 1 || (listed.exact.length === 0 && listed.normalized.length > 1)) {
+    return {
+      remoteVerificationState: "ambiguous_match",
+      proposedAction: "BLOCKED",
+      blockers: [...new Set([...(result.blockers || []), "ambiguous_remote_identity"])],
+      primaryBlocker: "ambiguous_remote_identity",
+      remoteComplete: true,
+    };
+  }
+  if (listed.exact.length === 0 && listed.normalized.length === 1 && String(listed.normalized[0].sku) !== sku) {
+    return {
+      remoteVerificationState: "ambiguous_match",
+      proposedAction: "BLOCKED",
+      blockers: [...new Set([...(result.blockers || []), "normalization_collision"])],
+      primaryBlocker: "normalization_collision",
+      remoteComplete: true,
+    };
+  }
+
+  let detail = null;
+  let remoteId = "";
+  if (listed.exact.length === 1) {
+    remoteId = String(listed.exact[0].id || "");
+    try {
+      const fetched = await readRemoteById(credentials, remoteId);
+      if (fetched.failed) {
+        throw new GiniClientError("Remote product detail lookup failed.", { status: 502, code: "lookup_failed" });
+      }
+      detail = fetched.detail || listed.exact[0];
+    } catch (err) {
+      return {
+        remoteVerificationState: "remote_lookup_failed",
+        remoteGiniId: remoteId,
+        proposedAction: result.proposedAction === "UNSUPPORTED_OPERATION" ? "UNSUPPORTED_OPERATION" : "REMOTE_VERIFICATION_REQUIRED",
+        blockers: [...new Set([...(result.blockers || []), "failed_remote_lookup"])],
+        primaryBlocker: result.primaryBlocker || "failed_remote_lookup",
+        remoteComplete: true,
+        lookupFailed: true,
+        error: err.code || "lookup_failed",
+      };
+    }
+    if (identity?.giniProductId && String(identity.giniProductId) !== remoteId) {
+      try {
+        const byIdentity = await readRemoteById(credentials, identity.giniProductId);
+        if (byIdentity.detail && String(byIdentity.detail.id) !== remoteId) {
+          return {
+            remoteVerificationState: "ambiguous_match",
+            remoteGiniId: remoteId,
+            proposedAction: "BLOCKED",
+            blockers: [...new Set([...(result.blockers || []), "stale_identity"])],
+            primaryBlocker: "stale_identity",
+            remoteComplete: true,
+          };
+        }
+      } catch (err) {
+        return {
+          remoteVerificationState: "remote_lookup_failed",
+          proposedAction: "REMOTE_VERIFICATION_REQUIRED",
+          blockers: [...new Set([...(result.blockers || []), "failed_remote_lookup"])],
+          primaryBlocker: result.primaryBlocker || "failed_remote_lookup",
+          remoteComplete: true,
+          lookupFailed: true,
+          error: err.code || "lookup_failed",
+        };
+      }
+    }
+    if (detail && String(detail.sku || "") !== sku) {
+      return {
+        remoteVerificationState: "ambiguous_match",
+        remoteGiniId: remoteId,
+        proposedAction: "BLOCKED",
+        blockers: [...new Set([...(result.blockers || []), "remote_sku_mismatch"])],
+        primaryBlocker: "remote_sku_mismatch",
+        remoteComplete: true,
+      };
+    }
+  } else if (identity?.giniProductId) {
+    try {
+      const byIdentity = await readRemoteById(credentials, identity.giniProductId);
+      if (byIdentity.detail) {
+        return {
+          remoteVerificationState: "ambiguous_match",
+          remoteGiniId: String(byIdentity.detail.id || identity.giniProductId),
+          remoteSku: byIdentity.detail.sku || "",
+          proposedAction: "BLOCKED",
+          blockers: [...new Set([...(result.blockers || []), "stale_identity"])],
+          primaryBlocker: "stale_identity",
+          remoteComplete: true,
+        };
+      }
+    } catch (err) {
+      return {
+        remoteVerificationState: "remote_lookup_failed",
+        remoteGiniId: identity.giniProductId,
+        proposedAction: "REMOTE_VERIFICATION_REQUIRED",
+        blockers: [...new Set([...(result.blockers || []), "failed_remote_lookup"])],
+        primaryBlocker: result.primaryBlocker || "failed_remote_lookup",
+        remoteComplete: true,
+        lookupFailed: true,
+        error: err.code || "lookup_failed",
+      };
+    }
+  } else if (audit?.giniProductId) {
+    try {
+      const byAudit = await readRemoteById(credentials, audit.giniProductId);
+      if (byAudit.detail) {
+        return {
+          remoteVerificationState: "ambiguous_match",
+          remoteGiniId: String(byAudit.detail.id || audit.giniProductId),
+          proposedAction: "BLOCKED",
+          blockers: [...new Set([...(result.blockers || []), "stale_identity"])],
+          primaryBlocker: "stale_identity",
+          remoteComplete: true,
+        };
+      }
+    } catch (err) {
+      return {
+        remoteVerificationState: "remote_lookup_failed",
+        proposedAction: "REMOTE_VERIFICATION_REQUIRED",
+        blockers: [...new Set([...(result.blockers || []), "failed_remote_lookup"])],
+        primaryBlocker: result.primaryBlocker || "failed_remote_lookup",
+        remoteComplete: true,
+        lookupFailed: true,
+        error: err.code || "lookup_failed",
+      };
+    }
+  }
+
+  let remoteVariants = Array.isArray(detail?.variants) ? detail.variants : [];
+  if (detail && result.productType !== "simple" && !Array.isArray(detail.variants)) {
+    try {
+      const listedVariants = await readOnlyGet(() =>
+        giniListProductVariants({ ...credentials, timeoutMs: 15000 }, String(detail.id || remoteId))
+      );
+      remoteVariants = remoteListFrom(listedVariants.json);
+    } catch (err) {
+      return {
+        remoteVerificationState: "remote_lookup_failed",
+        remoteGiniId: String(detail.id || remoteId),
+        proposedAction: "REMOTE_VERIFICATION_REQUIRED",
+        blockers: [...new Set([...(result.blockers || []), "failed_remote_lookup"])],
+        primaryBlocker: result.primaryBlocker || "failed_remote_lookup",
+        remoteComplete: true,
+        lookupFailed: true,
+        error: err.code || "lookup_failed",
+        visibilityChangeProposed: false,
+      };
+    }
+  }
+  const remoteHasVariants = remoteVariants.length > 0;
+  const verifiedAt = new Date();
+  const remotePrice = detail?.price != null ? Number(detail.price) : null;
+  const remoteStock = detail?.quantity != null ? Number(detail.quantity) : null;
+  const priceDifference =
+    remotePrice != null && result.proposedPrice != null ? Number(result.proposedPrice) - Number(remotePrice) : null;
+
+  if (!detail) {
+    const variantSkuChecks = [];
+    if (result.productType === "color_only") {
+      const approved = result.variantPreview?.approvedSkus || [];
+      if (!approved.length) {
+        return {
+          remoteVerificationState: "verified_parent_sku_absence",
+          proposedAction: result.localEligible ? "BLOCKED" : result.proposedAction,
+          blockers: [...new Set([...(result.blockers || []), "incomplete_nested_variant_sku_coverage"])],
+          primaryBlocker: result.primaryBlocker || "incomplete_nested_variant_sku_coverage",
+          remoteComplete: true,
+          remoteVerifiedAt: verifiedAt,
+        };
+      }
+      for (const variantSku of approved) {
+        try {
+          const found = await lookupSkuExact(credentials, variantSku);
+          variantSkuChecks.push({
+            sku: variantSku,
+            confirmedAbsent: found.exact.length === 0 && found.normalized.length === 0,
+            matches: found.exact,
+          });
+          if (found.exact.length || found.normalized.length) {
+            return {
+              remoteVerificationState: "verified_parent_sku_absence",
+              proposedAction: "BLOCKED",
+              blockers: [...new Set([...(result.blockers || []), "known_remote_sku_conflict"])],
+              primaryBlocker: "known_remote_sku_conflict",
+              remoteComplete: true,
+              remoteVerifiedAt: verifiedAt,
+              variantSkuChecks,
+            };
+          }
+        } catch (err) {
+          return {
+            remoteVerificationState: "remote_lookup_failed",
+            proposedAction: "REMOTE_VERIFICATION_REQUIRED",
+            blockers: [...new Set([...(result.blockers || []), "failed_remote_lookup", "incomplete_nested_variant_sku_coverage"])],
+            primaryBlocker: result.primaryBlocker || "failed_remote_lookup",
+            remoteComplete: true,
+            lookupFailed: true,
+            error: err.code || "lookup_failed",
+          };
+        }
+      }
+    }
+
+    const blockers = [...(result.blockers || [])];
+    let proposedAction = "BLOCKED";
+    if (result.proposedAction === "UNSUPPORTED_OPERATION") proposedAction = "UNSUPPORTED_OPERATION";
+    else if (!result.localEligible || (result.blockers || []).some((code) => code !== "already_created")) proposedAction = "BLOCKED";
+    else if (result.productType === "simple") proposedAction = "READY_TO_CREATE_SIMPLE";
+    else if (result.productType === "color_only") proposedAction = "READY_TO_CREATE_COLOR_VARIANTS";
+    else proposedAction = "UNSUPPORTED_OPERATION";
+
+    return {
+      remoteVerificationState: "verified_parent_sku_absence",
+      remoteGiniId: "",
+      remoteSku: "",
+      remotePrice: null,
+      remoteStock: null,
+      priceDifference: null,
+      remoteVisibility: null,
+      proposedVisibility: 0,
+      visibilityPolicy: "new_products_hidden",
+      visibilityChangeProposed: false,
+      proposedAction,
+      blockers,
+      primaryBlocker: blockers[0] || "",
+      remoteComplete: true,
+      remoteVerifiedAt: verifiedAt,
+      variantSkuChecks,
+      nestedCoverage:
+        result.productType === "color_only" ? "parent_and_approved_variant_skus_checked" : "parent_sku_absence_only",
+    };
+  }
+
+  const blockers = [...(result.blockers || [])];
+  let proposedAction = result.proposedAction;
+  if (result.productType !== "simple" || remoteHasVariants) {
+    proposedAction = "UNSUPPORTED_OPERATION";
+    blockers.push(remoteHasVariants ? "existing_remote_variant_update" : "unsupported_variant_structure");
+  } else if (!result.localEligible) {
+    proposedAction = "BLOCKED";
+  } else {
+    const priceSame = Number(remotePrice) === Number(result.proposedPrice);
+    const stockSame = Number(remoteStock) === Number(result.proposedStock);
+    proposedAction = priceSame && stockSame ? "UP_TO_DATE" : "READY_TO_UPDATE_SIMPLE";
+  }
+
+  const variantPreview = result.variantPreview
+    ? {
+        ...result.variantPreview,
+        remoteVariants: remoteVariants.map((row) => ({
+          id: String(row.id || ""),
+          sku: row.sku || "",
+          quantity: row.quantity ?? null,
+        })),
+        exclusionReason: remoteHasVariants ? "existing_remote_variant_update" : result.variantPreview.exclusionReason || "",
+      }
+    : result.variantPreview;
+
+  return {
+    remoteVerificationState: "verified_remote_identity",
+    remoteGiniId: String(detail.id || remoteId),
+    remoteSku: detail.sku || sku,
+    remotePrice,
+    remoteStock,
+    priceDifference,
+    remoteVisibility: detail.is_visible,
+    proposedVisibility: detail.is_visible,
+    visibilityPolicy: "preserve_existing",
+    visibilityChangeProposed: false,
+    protectionStatus: result.protectionStatus === "protected" ? "protected" : "unknown",
+    variantPreview,
+    proposedAction,
+    blockers: [...new Set(blockers)],
+    primaryBlocker: proposedAction === "BLOCKED" || proposedAction === "UNSUPPORTED_OPERATION" ? blockers[0] || result.primaryBlocker : "",
+    remoteComplete: true,
+    remoteVerifiedAt: verifiedAt,
+  };
+}
+
+export function currentFreshness(product, context, previous = {}) {
+  const next = {
+    sourceFingerprint: sourceFingerprint(product),
+    effectiveSku: effectiveParentSku(product),
+    vendorMappingRevision: context.mappingRevisionStamp,
+    collectionMappingRevision: context.mappingRevisionStamp,
+    colorMappingRevision: context.mappingRevisionStamp,
+    variantSkuApprovalState: context.mappingRevisionStamp,
+    commissionRuleState: context.commissionRevisionStamp,
+    remoteVerificationTimestamp: previous.remoteVerificationTimestamp || null,
+  };
+  const mappingFresh =
+    previous.vendorMappingRevision === next.vendorMappingRevision ||
+    previous.vendorMappingRevision === context.legacyMappingRevisionStamp;
+  const collectionStillValid = previewCollectionValidity(product, context).eligible;
+  const stale =
+    previous.sourceFingerprint !== next.sourceFingerprint ||
+    previous.effectiveSku !== next.effectiveSku ||
+    !mappingFresh ||
+    previous.commissionRuleState !== next.commissionRuleState ||
+    (previous.vendorMappingRevision === context.legacyMappingRevisionStamp && !collectionStillValid);
+  return { freshness: next, stale };
+}
+
+export { fingerprintOf, sourceFingerprint };
