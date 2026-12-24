@@ -138,7 +138,6 @@ describe("Elryan constants and pure helpers", () => {
     assert.equal(applyCommissionRate(1000, 10), 1250);
     assert.ok(taxonomyFieldsFor("elryan").some((f) => f.key === "categoryId"));
     assert.ok(taxonomyFieldsFor("miswag").length > 0);
-    assert.ok(taxonomyFieldsFor("gini").length > 0);
     assert.equal(isTaxonomyComplete("elryan", { categoryId: "cat-1" }), true);
   });
 

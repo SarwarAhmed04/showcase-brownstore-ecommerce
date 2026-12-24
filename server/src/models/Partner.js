@@ -2,7 +2,6 @@ import mongoose from "mongoose";
 
 export const PARTNER_DEFS = [
   { slug: "miswag", name: "Miswag", image: "/partners/miswag.png" },
-  { slug: "gini", name: "Gini", image: "/partners/gini.png" },
   { slug: "elryan", name: "Elryan", image: "/partners/elryan.png" },
 ];
 

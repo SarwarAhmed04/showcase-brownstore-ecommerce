@@ -21,7 +21,6 @@ import { Product } from "./models/Product.js";
 import { TaxonomyBaseline } from "./models/TaxonomyBaseline.js";
 import { User } from "./models/User.js";
 import { applyCommissionRate } from "./utils/commission.js";
-import { GINI_HEADERS } from "./utils/platformExcel/gini.js";
 import { evaluatePlatformEligibility } from "./utils/platformEligibility.js";
 import { loadEligibilityContext } from "./utils/platformTaxonomy.js";
 import { miswagIsLargeFlag } from "./utils/platformTaxonomyFields.js";
@@ -554,14 +553,10 @@ describe("Miswag Large Product", { concurrency: 1 }, () => {
     );
   });
 
-  it("keeps Gini, IBSHER, commission rounding, and barcodes unchanged", async () => {
-    const gini = fs.readFileSync(path.join(__dirname, "utils/platformExcel/gini.js"), "utf8");
+  it("keeps IBSHER, commission rounding, and barcodes unchanged", async () => {
     const ibsher = fs.readFileSync(path.join(__dirname, "services/ibsher.js"), "utf8");
     const commission = fs.readFileSync(path.join(__dirname, "utils/commission.js"), "utf8");
     const barcodes = fs.readFileSync(path.join(__dirname, "services/miswagTestBarcodes.js"), "utf8");
-    assert.equal(gini.includes("isLarge"), false);
-    assert.equal(gini.includes("is_large"), false);
-    assert.equal(GINI_HEADERS.some((header) => /is_large|isLarge|Large Product/i.test(header)), false);
     assert.equal(ibsher.includes("isLarge"), false);
     assert.equal(ibsher.includes("is_large"), false);
     assert.equal(typeof syncFromIbsher, "function");

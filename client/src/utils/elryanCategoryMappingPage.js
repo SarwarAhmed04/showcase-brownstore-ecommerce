@@ -24,7 +24,7 @@ export function isElryanLegacyCategoryTab(tab) {
   return ELRYAN_LEGACY_CATEGORY_TABS.includes(String(tab || ""));
 }
 
-/** Use only for the Elryan partner. GINI still uses the generic mapping tab. */
+/** Use only for the Elryan partner. Miswag still uses the generic mapping tab. */
 export function resolveElryanPlatformTab(tab) {
   if (isElryanLegacyCategoryTab(tab)) return ELRYAN_CATEGORY_MAPPING_TAB;
   if (tab === ELRYAN_LEGACY_VALUE_MAPPING_TAB) return ELRYAN_BRAND_MAPPING_TAB;

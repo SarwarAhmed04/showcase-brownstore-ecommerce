@@ -26,7 +26,7 @@ import {
 import { listOpenTaxonomyNotices, resolveTaxonomyNotices } from "./taxonomyNotices.js";
 import { loadCatalogBlocks } from "./catalogBlocks.js";
 
-/** Optional Elryan helpers — present in local WIP, absent from GINI-only deploys. */
+/** Optional Elryan helpers — present when the Elryan module is installed. */
 async function loadElryanTaxonomyHelpers() {
   try {
     return await import("./elryanTaxonomyMapping.js");

@@ -213,7 +213,7 @@ test("dry-run plans all 27 original documents and does not insert", async () => 
   assert.equal(report.actions[0].variantCount, 1);
   assert.equal(report.actions[0].imageCount, 1);
   assert.deepEqual(report.actions[0].overrideKeys, ["price", "sku"]);
-  assert.equal(report.sentToGini, 0);
+  assert.equal(report.sentToMiswag, 0);
   assert.equal(report.syncStarted, false);
   assert.equal(report.pauseMarkerRemoved, false);
   assert.equal(store.calls.inserts, 0);

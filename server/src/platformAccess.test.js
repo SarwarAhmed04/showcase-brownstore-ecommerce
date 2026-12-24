@@ -5,11 +5,10 @@ import { isRegularAdminPlatformBlocked } from "./utils/platformAccess.js";
 describe("regular admin platform access", () => {
   it("keeps mapping reads and writes open", () => {
     const allowed = [
-      ["GET", "/platforms/gini/category-setup"],
-      ["PUT", "/platforms/gini/category-setup/col-1"],
-      ["GET", "/platforms/gini/categories"],
-      ["GET", "/platforms/gini/taxonomy-notices"],
-      ["GET", "/platforms/gini"],
+      ["GET", "/platforms/miswag/category-setup"],
+      ["PUT", "/platforms/miswag/category-setup/col-1"],
+      ["GET", "/platforms/miswag/taxonomy-notices"],
+      ["GET", "/platforms/miswag"],
       ["GET", "/platforms"],
       ["GET", "/stats"],
       ["GET", "/products"],
@@ -31,20 +30,17 @@ describe("regular admin platform access", () => {
 
   it("blocks the other platform sections", () => {
     const blocked = [
-      ["GET", "/platforms/gini/connection"],
       ["PUT", "/platforms/miswag/connection"],
-      ["POST", "/platforms/gini/sync-one/send"],
       ["POST", "/platforms/elryan/sync-all/start"],
       ["POST", "/platforms/miswag/sync-one/send"],
       ["GET", "/platforms/miswag/sync-one/products"],
-      ["POST", "/platforms/gini/sync-all/start"],
-      ["GET", "/platforms/gini/availability"],
-      ["POST", "/platforms/gini/availability"],
-      ["GET", "/platforms/gini/excel"],
-      ["PUT", "/platforms/gini/excel-columns"],
-      ["GET", "/platforms/gini/products"],
-      ["PATCH", "/platforms/gini/products/abc"],
-      ["PATCH", "/platforms/gini"],
+      ["GET", "/platforms/miswag/availability"],
+      ["POST", "/platforms/miswag/availability"],
+      ["GET", "/platforms/miswag/excel"],
+      ["PUT", "/platforms/miswag/excel-columns"],
+      ["GET", "/platforms/miswag/products"],
+      ["PATCH", "/platforms/miswag/products/abc"],
+      ["PATCH", "/platforms/miswag"],
       ["POST", "/platforms"],
       ["POST", "/commissions"],
       ["DELETE", "/commissions/abc"],

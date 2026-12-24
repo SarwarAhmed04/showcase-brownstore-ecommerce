@@ -7,7 +7,6 @@ import mongoose from "mongoose";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { Commission, COMMISSION_SCOPES } from "./models/Commission.js";
 import { Partner } from "./models/Partner.js";
-import { PlatformTaxonomyConfig } from "./models/PlatformTaxonomyConfig.js";
 import { Product } from "./models/Product.js";
 import { buildMiswagTestPayload } from "./services/miswagTestProduct.js";
 import {
@@ -41,8 +40,6 @@ import {
 } from "./utils/commission.js";
 import { buildCommissionWorkbook } from "./utils/commissionExcel.js";
 import { partnerPricePreview, toPartnerProduct } from "./utils/partnerCatalog.js";
-import { GINI_HEADERS, giniExportForPartner } from "./utils/platformExcel/gini.js";
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const ID = {
@@ -617,12 +614,11 @@ describe("filter commission rules", () => {
     assert.equal(selectionFromCommission({ scope: "brand", targetId: ID.zilan }), null);
   });
 
-  it("does not put filter logic into IBSHER, Gini, Miswag large product, or category mapping", () => {
+  it("does not put filter logic into IBSHER, Miswag large product, or category mapping", () => {
     const read = (file) => fs.readFileSync(path.join(__dirname, file), "utf8");
     const admin = read("routes/admin.js");
     const commission = read("utils/commission.js");
     const ibsher = read("services/ibsher.js");
-    const gini = read("utils/platformExcel/gini.js");
     const miswag = read("services/miswagTestProduct.js");
     const syncAll = read("services/miswagSyncAll.js");
     const mapping = read("services/miswagCategoryMapping.js");
@@ -648,8 +644,6 @@ describe("filter commission rules", () => {
     assert.equal(commission.includes("is_large"), false);
     assert.equal(ibsher.includes("COMMISSION_SCOPES"), false);
     assert.equal(ibsher.includes("filterCommission"), false);
-    assert.match(gini, /partnerPricePreview/);
-    assert.equal(gini.includes('scope === "filter"'), false);
     assert.match(miswag, /partnerPricePreview/);
     assert.match(miswag, /is_large: miswagIsLargeFlag/);
     assert.equal(miswag.includes('scope === "filter"'), false);
@@ -685,18 +679,7 @@ describe("filter commission catalog", { concurrency: 1, timeout: 180000 }, () =>
     await mongoose.connect(memory.getUri("filter-commission"));
     await Partner.create([
       { slug: "miswag", name: "Miswag", isActive: true },
-      { slug: "gini", name: "Gini", isActive: true },
       { slug: "elryan", name: "Elryan", isActive: true },
-    ]);
-    const giniValues = {
-      categoryName: "الجمال والعناية",
-      categoryId: "7",
-      subcategoryName: "العناية بالبشرة",
-      subcategoryId: "31",
-    };
-    await PlatformTaxonomyConfig.create([
-      { partner: "gini", brownCollectionId: ID.fridge, values: giniValues },
-      { partner: "gini", brownCollectionId: ID.wash, values: giniValues },
     ]);
     await Product.insertMany([
       catalogProduct("FC-FRIDGE", PATH, {
@@ -1109,15 +1092,15 @@ describe("filter commission catalog", { concurrency: 1, timeout: 180000 }, () =>
   });
 
   it("saves, updates, reloads, edits, toggles, and deletes one filter rule per path", async () => {
-    await Commission.deleteMany({ partner: { $in: ["miswag", "gini", "legacy-raw"] } });
+    await Commission.deleteMany({ partner: { $in: ["miswag", "elryan", "legacy-raw"] } });
     const created = await saveFilterCommission({ partner: "miswag", ...PATH, percentage: 10 });
     const updated = await saveFilterCommission({ partner: "miswag", ...PATH, percentage: 12 });
     assert.equal(String(created._id), String(updated._id));
     assert.equal(await Commission.countDocuments({ partner: "miswag", scope: "filter" }), 1);
 
-    const gini = await saveFilterCommission({ partner: "gini", ...PATH, percentage: 8 });
-    assert.notEqual(String(gini._id), String(created._id));
-    assert.equal(gini.percentage, 8);
+    const elryan = await saveFilterCommission({ partner: "elryan", ...PATH, percentage: 8 });
+    assert.notEqual(String(elryan._id), String(created._id));
+    assert.equal(elryan.percentage, 8);
 
     const reloaded = await Commission.findById(created._id);
     assert.equal(reloaded.percentage, 12);
@@ -1196,23 +1179,8 @@ describe("filter commission catalog", { concurrency: 1, timeout: 180000 }, () =>
     assert.deepEqual(commissionMatchFilter([{ scope: "all", targetId: "*", isActive: true }]), {});
   });
 
-  it("prices Miswag, Gini, and Elryan from the shared filter rule", async () => {
-    await setRules("gini", { filter: 10, brand: 15, all: 5 });
+  it("prices Miswag and Elryan from the shared filter rule", async () => {
     await setRules("miswag", { filter: 99, brand: 15, all: 3 });
-    const giniBook = await giniExportForPartner(await Partner.findOne({ slug: "gini" }));
-    const giniRows = sheetRows(giniBook.workbook, "Sheet1");
-    const giniPrice = (sku) => {
-      const row = giniRows.find((item) => String(item[GINI_HEADERS[2]]) === sku);
-      assert.ok(row, sku);
-      return Number(row[GINI_HEADERS[3]]);
-    };
-    assert.equal(giniPrice("FC-FRIDGE"), 110000);
-    assert.equal(giniPrice("FC-FRIDGE-7001"), 7750);
-    assert.equal(giniPrice("FC-WASH"), 115000);
-    assert.equal(giniPrice("FC-OTHER-FRIDGE"), 105000);
-    assert.equal(giniPrice("FC-V2-FRIDGE"), 115000);
-    assert.equal(giniRows.some((row) => String(row[GINI_HEADERS[2]]) === "FC-DRY"), false);
-
     const miswagRules = await setRules("miswag", { filter: 10, brand: 15, all: 3 });
     const fridge = await Product.findOne({ itemCode: "FC-FRIDGE" });
     const wash = await Product.findOne({ itemCode: "FC-WASH" });
@@ -1456,7 +1424,7 @@ describe("filter commission catalog", { concurrency: 1, timeout: 180000 }, () =>
     await Commission.deleteMany({ partner });
   });
 
-  it("prices Miswag and Gini from the most specific optional filter", async () => {
+  it("prices Miswag from the most specific optional filter", async () => {
     async function loadSpecific(partner) {
       await Commission.deleteMany({ partner });
       await saveFilterCommission({
@@ -1492,22 +1460,6 @@ describe("filter commission catalog", { concurrency: 1, timeout: 180000 }, () =>
       });
       return Commission.find({ partner, isActive: { $ne: false } });
     }
-
-    const giniRules = await loadSpecific("gini");
-    const giniBook = await giniExportForPartner(await Partner.findOne({ slug: "gini" }));
-    const giniRows = sheetRows(giniBook.workbook, "Sheet1");
-    const giniPrice = (sku) => {
-      const row = giniRows.find((item) => String(item[GINI_HEADERS[2]]) === sku);
-      assert.ok(row, sku);
-      return Number(row[GINI_HEADERS[3]]);
-    };
-    assert.equal(giniPrice("FC-FRIDGE"), 115000);
-    assert.equal(giniPrice("FC-WASH"), 112000);
-    assert.equal(giniPrice("FC-FRIDGE-7001"), 8250);
-    assert.equal(giniPrice("FC-V2-FRIDGE"), 120000);
-    assert.equal(giniPrice("FC-OTHER-FRIDGE"), 105000);
-    assert.equal(resolveCommissionRate(await Product.findOne({ itemCode: "FC-DRY" }), giniRules), 10);
-    assert.equal(resolveCommissionRate(await Product.findOne({ itemCode: "FC-PHONE" }), giniRules), 20);
 
     const miswagRules = await loadSpecific("miswag");
     const payloadFor = async (code) =>

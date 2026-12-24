@@ -12,14 +12,6 @@ import AdminModal from "../../components/admin/AdminModal";
 import ProductEditor from "../../components/admin/ProductEditor";
 import AvailabilityPanel from "../../components/admin/platform/AvailabilityPanel";
 import CategorySetupPanel from "../../components/admin/platform/CategorySetupPanel";
-import GiniApiConnection from "../../components/admin/platform/GiniApiConnection";
-import GiniSyncAll from "../../components/admin/platform/GiniSyncAll";
-import GiniResyncDeleted from "../../components/admin/platform/GiniResyncDeleted";
-import GiniSyncOneProduct from "../../components/admin/platform/GiniSyncOneProduct";
-import GiniSkuCreatePanel from "../../components/admin/platform/GiniSkuCreatePanel";
-import GiniVariantTestPanel from "../../components/admin/platform/GiniVariantTestPanel";
-import GiniVariantSyncPanel from "../../components/admin/platform/GiniVariantSyncPanel";
-import GiniSkuOwnershipPage from "../../components/admin/platform/GiniSkuOwnershipPage";
 import MiswagApiConnection from "../../components/admin/platform/MiswagApiConnection";
 import { ElryanModuleLoadNotice } from "../../components/admin/platform/ElryanPanelErrorBoundary";
 
@@ -1092,7 +1084,6 @@ function PartnerCommission({ partnerSlug, t, lang }) {
     };
   }, [partnerSlug]);
   const [excelTotal, setExcelTotal] = useState(null);
-  const [excelGini, setExcelGini] = useState(null);
   const [excelColumns, setExcelColumns] = useState([]);
   const [excelSaved, setExcelSaved] = useState(false);
   const [columnToDelete, setColumnToDelete] = useState(null);
@@ -1339,14 +1330,12 @@ function PartnerCommission({ partnerSlug, t, lang }) {
     if (tab !== "excel") return undefined;
     let ignore = false;
     setExcelTotal(null);
-    setExcelGini(null);
     api
       .platformExcelMeta(partnerSlug)
       .then((data) => {
         if (ignore) return;
         setExcelTotal(Number(data.total) || 0);
         setExcelColumns(data.columns || []);
-        setExcelGini(data.gini || null);
       })
       .catch(() => {
         if (!ignore) setExcelTotal(0);
@@ -2039,43 +2028,8 @@ function PartnerCommission({ partnerSlug, t, lang }) {
           <p className="text-[11px] font-semibold tracking-[0.2em] text-tan uppercase">
             {t.excelTab}
           </p>
-          <p className="mt-2 max-w-xl text-sm text-brown/50">{excelGini ? t.giniTemplateNote : t.excelHint}</p>
-          {excelGini ? (
-            <div className="mt-5 grid gap-2 text-sm sm:grid-cols-2">
-              <p>{t.giniTotal}: {Number(excelGini.totalProducts || 0).toLocaleString("en-US")}</p>
-              <p>{t.giniEligible}: {Number(excelGini.eligible || 0).toLocaleString("en-US")}</p>
-              <p>{t.giniInactive}: {Number(excelGini.blockedInactive || 0).toLocaleString("en-US")}</p>
-              <p>{t.giniUnmapped}: {Number(excelGini.blockedUnmapped || 0).toLocaleString("en-US")}</p>
-              <p>{t.giniMissing}: {Number(excelGini.missingRequired || 0).toLocaleString("en-US")}</p>
-              <p>{t.giniRows}: {Number(excelGini.exportRows || 0).toLocaleString("en-US")}</p>
-              <p>{t.giniUniqueSkus}: {Number(excelGini.duplicateSkus?.uniqueSkus || 0).toLocaleString("en-US")}</p>
-              <p>{t.giniDuplicateSkus}: {Number(excelGini.duplicateSkus?.duplicateSkuValues || 0).toLocaleString("en-US")}</p>
-              <p>{t.giniExtraDuplicateRows}: {Number(excelGini.duplicateSkus?.extraDuplicateRows || 0).toLocaleString("en-US")}</p>
-              {(excelGini.missing || []).map((item) => (
-                <p key={item.code} className="text-amber-900 sm:col-span-2">
-                  {item.message}: {Number(item.count || 0).toLocaleString("en-US")}
-                </p>
-              ))}
-              {excelGini.duplicateSkus?.duplicateSkuValues > 0 ? (
-                <div className="sm:col-span-2">
-                  <p className="text-amber-900">{t.giniDuplicateWarning}</p>
-                  <div className="mt-3 max-h-72 space-y-3 overflow-auto">
-                    {(excelGini.duplicateSkus.duplicates || []).map((group) => (
-                      <div key={group.sku}>
-                        <p className="font-semibold">{t.giniSku}: {group.sku}</p>
-                        {(group.products || []).map((product) => (
-                          <p key={product.productId} className="text-brown/70">
-                            {t.giniProductName}: {product.name || "—"} · {t.giniBrand}: {product.brand || "—"} · {t.giniCollection}: {product.collection || "—"} · {t.giniSellingPrice}: {Number(product.sellingPrice || 0).toLocaleString("en-US")} · {t.giniProductId}: {product.productId} · {t.giniIbsherId}: {product.ibsherId || "—"}
-                          </p>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-          {excelTotal != null && !excelGini ? (
+          <p className="mt-2 max-w-xl text-sm text-brown/50">{t.excelHint}</p>
+          {excelTotal != null ? (
             <div className="mt-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-sm text-brown/50">{t.excelOrderHint}</p>
@@ -2154,27 +2108,6 @@ function PartnerCommission({ partnerSlug, t, lang }) {
           onOpen={setTab}
           onPartner={setPartner}
         />
-      ) : null}
-
-      {tab === "connection" && partnerSlug === "gini" ? <GiniApiConnection t={t} /> : null}
-
-      {tab === "variantSync" && partnerSlug === "gini" ? <GiniVariantSyncPanel /> : null}
-
-      {tab === "skuOwnership" && partnerSlug === "gini" ? <GiniSkuOwnershipPage /> : null}
-
-      {tab === "syncOne" && partnerSlug === "gini" ? (
-        <>
-          <GiniSyncOneProduct t={t} lang={lang} />
-          <GiniSkuCreatePanel t={t} />
-          <GiniVariantTestPanel />
-        </>
-      ) : null}
-
-      {tab === "syncAll" && partnerSlug === "gini" ? (
-        <>
-          <GiniSyncAll t={t} />
-          <GiniResyncDeleted t={t} />
-        </>
       ) : null}
 
       {partnerSlug === "elryan" && elryanHostError ? (

@@ -165,7 +165,6 @@ describe("Elryan Phase 3.1 smart + manual mapping save", () => {
     await Partner.deleteMany({});
     await Partner.create({ slug: "elryan", name: "Elryan" });
     await Partner.create({ slug: "miswag", name: "Miswag" });
-    await Partner.create({ slug: "gini", name: "Gini" });
     server = await listen(app());
   });
 
@@ -470,24 +469,16 @@ describe("Elryan Phase 3.1 smart + manual mapping save", () => {
     assert.equal(await PlatformTaxonomyConfig.countDocuments({ partner: "elryan" }), 0);
   });
 
-  it("does not mutate Miswag or GINI configs when saving Elryan mapping", async () => {
+  it("does not mutate Miswag configs when saving Elryan mapping", async () => {
     await PlatformTaxonomyConfig.create([
       { partner: "miswag", brownCollectionId: "col-acne", values: { categoryId: "L3-keep" } },
-      {
-        partner: "gini",
-        brownCollectionId: "col-acne",
-        values: { categoryId: "g1", categoryName: "G", subcategoryId: "s1", subcategoryName: "S" },
-      },
     ]);
     const saved = await call("POST", "/api/admin/platforms/elryan/mapping/save", {
       body: { brownCollectionId: "col-acne", categoryId: "100", confirm: true },
     });
     assert.equal(saved.status, 200);
     const miswag = await PlatformTaxonomyConfig.findOne({ partner: "miswag" }).lean();
-    const gini = await PlatformTaxonomyConfig.findOne({ partner: "gini" }).lean();
     assert.equal(miswag.values.categoryId, "L3-keep");
-    assert.equal(gini.values.categoryId, "g1");
-    assert.equal(gini.values.subcategoryId, "s1");
   });
 
   it("keeps product write gates disabled and never issues product writes during mapping save", async () => {

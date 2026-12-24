@@ -18,10 +18,7 @@ import { User } from "./models/User.js";
 import { seedPartners } from "./seedPartners.js";
 import { buildCommissionWorkbook } from "./utils/commissionExcel.js";
 import { partnerPricePreview } from "./utils/partnerCatalog.js";
-import {
-  eligibilityBucket,
-  evaluatePlatformEligibility,
-} from "./utils/platformEligibility.js";
+import { evaluatePlatformEligibility } from "./utils/platformEligibility.js";
 import { platformDashboard } from "./utils/platformTaxonomy.js";
 import { streamIbsherCatalog } from "./services/ibsher.js";
 
@@ -99,13 +96,11 @@ describe("platform management", { concurrency: 1 }, () => {
       catalogProduct("ABC123"),
     ]);
     await PlatformTaxonomyConfig.create({
-      partner: "gini",
+      partner: "miswag",
       brownCollectionId: "col-1",
       values: {
+        categoryId: "L3-7",
         categoryName: "Food",
-        categoryId: "7",
-        subcategoryName: "Kitchen",
-        subcategoryId: "31",
       },
     });
     await PlatformVisibilityRule.create([
@@ -152,7 +147,7 @@ describe("platform management", { concurrency: 1 }, () => {
     assert.equal(listed.status, 200);
     assert.deepEqual(
       listed.json.platforms.map((item) => item.slug),
-      ["miswag", "gini", "elryan"]
+      ["miswag", "elryan"]
     );
     assert.equal(listed.json.unknownPlatforms[0].slug, "old-shop");
     assert.equal(listed.json.unknownPlatforms[0].fixed, false);
@@ -174,11 +169,11 @@ describe("platform management", { concurrency: 1 }, () => {
     const byCode = Object.fromEntries(products.map((item) => [item.itemCode, item]));
     const { loadEligibilityContext } = await import("./utils/platformTaxonomy.js");
     const miswag = await loadEligibilityContext("miswag");
-    const gini = await loadEligibilityContext("gini");
+    const elryan = await loadEligibilityContext("elryan");
 
     assert.equal(evaluatePlatformEligibility(byCode.HR7778, miswag).eligible, true);
     assert.equal(evaluatePlatformEligibility(byCode.UNMAPPED, miswag).eligible, true);
-    assert.equal(eligibilityBucket(evaluatePlatformEligibility(byCode.UNMAPPED, gini)), "missing_setup");
+    assert.equal(evaluatePlatformEligibility(byCode.UNMAPPED, elryan).eligible, true);
     assert.ok(
       evaluatePlatformEligibility(byCode["CAT-OFF"], miswag).reasons.some((reason) => reason.code === "category_inactive")
     );
@@ -197,9 +192,9 @@ describe("platform management", { concurrency: 1 }, () => {
     assert.ok(
       evaluatePlatformEligibility(byCode.ABC123, miswag).reasons.some((reason) => reason.code === "product_inactive")
     );
-    assert.equal(evaluatePlatformEligibility(byCode.ABC123, gini).eligible, true);
-    assert.equal(evaluatePlatformEligibility(byCode["CAT-OFF"], gini).eligible, true);
-    assert.equal(evaluatePlatformEligibility(byCode.HR7778, gini).eligible, true);
+    assert.equal(evaluatePlatformEligibility(byCode.ABC123, elryan).eligible, true);
+    assert.equal(evaluatePlatformEligibility(byCode["CAT-OFF"], elryan).eligible, true);
+    assert.equal(evaluatePlatformEligibility(byCode.HR7778, elryan).eligible, true);
   });
 
   it("uses one eligibility result for dashboard counts and Excel rows", async () => {
@@ -210,8 +205,8 @@ describe("platform management", { concurrency: 1 }, () => {
     assert.equal(summary.missingSetup, 0);
     assert.equal(summary.priceRules, 1);
     assert.equal(summary.totalCollections, 3);
-    assert.equal(summary.configuredCollections, 0);
-    assert.equal(summary.missingSetupCollections, 3);
+    assert.equal(summary.configuredCollections, 1);
+    assert.equal(summary.missingSetupCollections, 2);
     assert.equal(summary.newTaxonomyAlerts, 0);
 
     const partner = await Partner.findOne({ slug: "miswag" });
@@ -232,54 +227,37 @@ describe("platform management", { concurrency: 1 }, () => {
     assert.equal((await Product.findOne({ itemCode: "HR7778" }).lean()).price, 1000);
     assert.equal(sheet.rowCount, 3);
 
-    const gini = await Partner.findOne({ slug: "gini" });
-    const giniBook = await buildCommissionWorkbook(gini, []);
-    assert.equal(giniBook.total, 6);
     const meta = await call("GET", "/api/admin/platforms/miswag/excel?meta=1");
     assert.equal(meta.status, 200);
     assert.equal(meta.json.total, 2);
     assert.equal(partnerPricePreview(await Product.findOne({ itemCode: "HR7778" }), rules).customPrice, false);
   });
 
-  it("saves one manual gini category record and keeps platforms separate", async () => {
-    const missing = await call("GET", "/api/admin/platforms/gini/category-setup?status=missing");
+  it("saves one manual Miswag category record and keeps platforms separate", async () => {
+    const missing = await call("GET", "/api/admin/platforms/miswag/category-setup?status=missing");
     assert.equal(missing.status, 200);
-    assert.equal(missing.json.fields.length, 4);
+    assert.equal(missing.json.fields.length > 0, true);
     assert.equal(missing.json.rows.some((row) => row.id === "col-unmapped"), true);
     assert.equal(missing.json.rows.some((row) => row.id === "col-1"), false);
-    const removed = await call("GET", "/api/admin/platforms/gini/category-mappings");
+    const removed = await call("GET", "/api/admin/platforms/miswag/category-mappings");
     assert.equal(removed.status, 404);
-    const imported = await call("POST", "/api/admin/platforms/gini/platform-categories/import", {
+    const imported = await call("POST", "/api/admin/platforms/miswag/platform-categories/import", {
       body: { file: "unused" },
     });
     assert.equal(imported.status, 404);
 
-    const blocked = await call("PUT", "/api/admin/platforms/gini/category-setup/col-unmapped", {
+    const saved = await call("PUT", "/api/admin/platforms/miswag/category-setup/col-unmapped", {
       body: {
         values: {
-          categoryName: "الجمال والعناية",
-          categoryId: "7",
-          subcategoryName: "العناية بالبشرة",
-          subcategoryId: "31",
+          categoryId: "L3-7",
+          categoryName: "Beauty",
         },
       },
     });
-    assert.equal(blocked.status, 409);
-    assert.equal(blocked.json.code, "connection_required");
-    assert.equal(await PlatformTaxonomyConfig.countDocuments({ partner: "gini", brownCollectionId: "col-unmapped" }), 0);
-    await PlatformTaxonomyConfig.create({
-      partner: "gini",
-      brownCollectionId: "col-unmapped",
-      values: {
-        categoryName: "الجمال والعناية",
-        categoryId: "7",
-        subcategoryName: "العناية بالبشرة",
-        subcategoryId: "32",
-      },
-    });
-    assert.equal(await PlatformTaxonomyConfig.countDocuments({ partner: "gini", brownCollectionId: "col-unmapped" }), 1);
-    const reloaded = await call("GET", "/api/admin/platforms/gini/category-setup?q=Other");
-    assert.equal(reloaded.json.rows[0].values.subcategoryId, "32");
+    assert.equal(saved.status, 200);
+    assert.equal(await PlatformTaxonomyConfig.countDocuments({ partner: "miswag", brownCollectionId: "col-unmapped" }), 1);
+    const reloaded = await call("GET", "/api/admin/platforms/miswag/category-setup?q=Other");
+    assert.equal(reloaded.json.rows[0].values.categoryId, "L3-7");
     const denied = await call("PUT", "/api/admin/platforms/miswag/category-setup/col-1", {
       body: { values: { categoryId: "1" } },
     });
@@ -289,9 +267,9 @@ describe("platform management", { concurrency: 1 }, () => {
       brownCollectionId: "col-unmapped",
       values: { categoryId: "999" },
     });
-    const gini = await PlatformTaxonomyConfig.findOne({ partner: "gini", brownCollectionId: "col-unmapped" }).lean();
+    const miswag = await PlatformTaxonomyConfig.findOne({ partner: "miswag", brownCollectionId: "col-unmapped" }).lean();
     const elryan = await PlatformTaxonomyConfig.findOne({ partner: "elryan", brownCollectionId: "col-unmapped" }).lean();
-    assert.equal(gini.values.categoryId, "7");
+    assert.equal(miswag.values.categoryId, "L3-7");
     assert.equal(elryan.values.categoryId, "999");
   });
 

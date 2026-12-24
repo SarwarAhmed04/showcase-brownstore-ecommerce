@@ -111,10 +111,7 @@ export function evaluatePlatformEligibility(product, context = {}) {
         code: "taxonomy_config_missing",
         scope: "collection",
         targetId: ids.collection || "",
-        message:
-          context.partnerSlug === "gini"
-            ? "Gini category/subcategory values are missing"
-            : REASON_TEXT.taxonomy_config_missing,
+        message: REASON_TEXT.taxonomy_config_missing,
       });
     }
   }

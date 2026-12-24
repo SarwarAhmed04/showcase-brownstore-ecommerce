@@ -78,16 +78,6 @@ export function platformSectionsFor(partnerSlug, elryanSections = null) {
       ...PLATFORM_SECTIONS.filter(([id]) => id !== "mapping"),
     ]);
   }
-  if (partnerSlug === "gini") {
-    return placeOverviewFirst([
-      ["connection", "giniApiConnection"],
-      ["syncOne", "giniSyncOneTitle"],
-      ["variantSync", "giniVariantSyncTitle"],
-      ["skuOwnership", "giniSkuOwnershipTitle"],
-      ["syncAll", "giniSyncAllTitle"],
-      ...PLATFORM_SECTIONS,
-    ]);
-  }
   if (partnerSlug === "elryan" && Array.isArray(elryanSections) && elryanSections.length) {
     return withElryanSharedSections(elryanSections, PLATFORM_SECTIONS);
   }

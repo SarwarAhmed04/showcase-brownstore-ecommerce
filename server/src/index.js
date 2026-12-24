@@ -19,8 +19,6 @@ import { seedPartners } from "./seedPartners.js";
 import { Product } from "./models/Product.js";
 import { Category } from "./models/Category.js";
 import { startIbsherAutoSync } from "./utils/ibsherAutoSync.js";
-import { maybeArmOwnershipWindow } from "./utils/giniOwnershipAuthorizationWindow.js";
-import { OWNERSHIP_SAVE_INDEXES_READY, OWNERSHIP_SAVE_RELEASED } from "./utils/giniVariantOwnershipAudit.js";
 import { securityHeaders } from "./middleware/securityHeaders.js";
 import { productionSecretError } from "./utils/productionSecrets.js";
 import {
@@ -33,9 +31,6 @@ import {
   runStartup,
   safeStartupControlPath,
 } from "./utils/safeStartup.js";
-import { formatGiniWriteGateStartupLine } from "./utils/giniWriteGateStatus.js";
-import { formatGiniSkuCreateWriteGateStartupLine } from "./utils/giniSkuCreateGates.js";
-import { startSkuCreateOperator } from "./utils/giniSkuCreateOperator.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -94,14 +89,7 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ message: "Server error" });
 });
 
-function armClosedOwnershipWindow() {
-  const ownershipWindow = maybeArmOwnershipWindow({
-    supervise: OWNERSHIP_SAVE_RELEASED === true && OWNERSHIP_SAVE_INDEXES_READY === true,
-  });
-  if (ownershipWindow.armed === true) {
-    console.log(`Ownership save window closes at ${ownershipWindow.expiresAt}`);
-  }
-}
+function armClosedOwnershipWindow() {}
 
 async function connectDatabase(mode) {
   const { setMongoMode } = await import("./utils/dbMode.js");
@@ -155,18 +143,6 @@ const safeStartupFile = safeStartupControlPath();
 const maintenanceStartupFile = maintenanceStartupControlPath();
 
 async function start() {
-  console.log(formatGiniWriteGateStartupLine());
-  console.log(formatGiniSkuCreateWriteGateStartupLine());
-  let operator = { listening: false, reason: "operator_unavailable" };
-  try {
-    operator = await startSkuCreateOperator();
-  } catch {
-    operator = { listening: false, reason: "operator_unavailable" };
-  }
-  console.log(`GINI_SKU_CREATE_OPERATOR ${JSON.stringify({
-    listening: operator.listening === true,
-    reason: typeof operator.reason === "string" ? operator.reason : "operator_unavailable",
-  })}`);
   await runStartup({
     readControl: () => readStartupControls({
       safePath: safeStartupFile,

@@ -2,7 +2,6 @@ import { Router } from "express";
 import { Product } from "../models/Product.js";
 import { Partner } from "../models/Partner.js";
 import { isPartnerSlug } from "../utils/partnerAuth.js";
-import { fetchGiniCategoryTree } from "../services/giniConnection.js";
 import {
   applyAvailability,
   listAvailability,
@@ -11,7 +10,6 @@ import {
   productEligibility,
   saveCategorySetup,
 } from "../utils/platformTaxonomy.js";
-import { giniMappingValues } from "../utils/giniCategoryTree.js";
 import { listOpenTaxonomyNotices } from "../utils/taxonomyNotices.js";
 
 export const platformManagementRouter = Router();
@@ -122,22 +120,7 @@ platformManagementRouter.put("/platforms/:slug/category-setup/:brownCollectionId
   try {
     const partner = await loadPartnerOr404(req.params.slug, res);
     if (!partner) return;
-    let input = req.body?.values || req.body;
-    if (partner.slug === "gini") {
-      let live;
-      try {
-        live = await fetchGiniCategoryTree();
-      } catch (err) {
-        return sendError(res, err, "Failed to load GINI categories");
-      }
-      if (live.connectionRequired) {
-        return res.status(409).json({
-          code: "connection_required",
-          message: "Connect GINI API first",
-        });
-      }
-      input = giniMappingValues(live.categories, input);
-    }
+    const input = req.body?.values || req.body;
     const setup = await saveCategorySetup(partner.slug, req.params.brownCollectionId, input);
     res.json({ setup });
   } catch (err) {

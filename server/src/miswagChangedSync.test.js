@@ -399,9 +399,6 @@ describe("Miswag payload fingerprint", () => {
     assert.equal(barcodes.includes("lastPayloadHash"), false);
     assert.equal(barcodes.includes("MiswagProductSyncState"), false);
 
-    const gini = readSource("utils/platformExcel/gini.js");
-    assert.equal(gini.includes("MiswagProductSyncState"), false);
-
     const admin = readSource("routes/admin.js");
     assert.match(admin, /export function syncFromIbsher/);
     assert.equal(admin.includes("MiswagProductSyncState"), false);

@@ -1,12 +1,8 @@
 import { useEffect, useState } from "react";
 import { api } from "../../../api";
-import GiniPlatformOverview from "./GiniPlatformOverview";
 import { formatCount } from "./platformUi";
 
 export default function PlatformOverview(props) {
-  if (props.partnerSlug === "gini") {
-    return <GiniPlatformOverview partner={props.partner} t={props.t} onOpen={props.onOpen} onPartner={props.onPartner} />;
-  }
   return <SharedPlatformOverview {...props} />;
 }
 

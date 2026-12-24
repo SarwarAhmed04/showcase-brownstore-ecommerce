@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
 
 /**
- * Brand and color maps for Miswag only (isolated from Elryan/GINI).
+ * Brand and color maps for Miswag only (isolated from Elryan).
  * Color rows store a verified HEX. The original BrownStore color name is never
  * replaced by that HEX. Manual rows are never overwritten by automatic matching.
  */

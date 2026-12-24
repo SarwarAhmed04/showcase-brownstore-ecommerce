@@ -118,19 +118,17 @@ describe("taxonomy notices", { concurrency: 1 }, () => {
     await syncBrownTaxonomyNotices();
 
     const { saveCategorySetup } = await import("./utils/platformTaxonomy.js");
-    await saveCategorySetup("gini", "col-new", {
-      categoryName: "الجمال والعناية",
-      categoryId: "7",
-      subcategoryName: "العناية بالبشرة",
-      subcategoryId: "31",
+    await saveCategorySetup("miswag", "col-new", {
+      categoryId: "L3-7",
+      categoryName: "Beauty",
     });
 
-    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "gini", targetId: "col-new", status: "resolved" }), 1);
-    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "gini", scope: "subcategory", targetId: "sub-new", status: "resolved" }), 1);
-    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "gini", scope: "category", targetId: "cat-new", status: "resolved" }), 1);
-    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "miswag", targetId: "col-new", status: "open" }), 1);
+    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "miswag", targetId: "col-new", status: "resolved" }), 1);
+    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "miswag", scope: "subcategory", targetId: "sub-new", status: "resolved" }), 1);
+    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "miswag", scope: "category", targetId: "cat-new", status: "resolved" }), 1);
+    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "elryan", targetId: "col-new", status: "open" }), 1);
     await syncBrownTaxonomyNotices();
-    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "gini", targetId: "col-new" }), 1);
+    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "miswag", targetId: "col-new" }), 1);
   });
 
   it("keeps a parent notice open until every current collection is configured", async () => {
@@ -143,18 +141,16 @@ describe("taxonomy notices", { concurrency: 1 }, () => {
     await syncBrownTaxonomyNotices();
     const { saveCategorySetup } = await import("./utils/platformTaxonomy.js");
     const values = {
-      categoryName: "الجمال والعناية",
-      categoryId: "7",
-      subcategoryName: "العناية بالبشرة",
-      subcategoryId: "31",
+      categoryId: "L3-7",
+      categoryName: "Beauty",
     };
-    await saveCategorySetup("gini", "col-a", values);
-    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "gini", scope: "category", targetId: "cat-new", status: "open" }), 1);
-    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "gini", scope: "subcategory", targetId: "sub-new", status: "open" }), 1);
-    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "gini", scope: "collection", targetId: "col-a", status: "resolved" }), 1);
-    await saveCategorySetup("gini", "col-b", values);
-    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "gini", scope: "category", targetId: "cat-new", status: "resolved" }), 1);
-    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "gini", scope: "subcategory", targetId: "sub-new", status: "resolved" }), 1);
+    await saveCategorySetup("miswag", "col-a", values);
+    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "miswag", scope: "category", targetId: "cat-new", status: "open" }), 1);
+    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "miswag", scope: "subcategory", targetId: "sub-new", status: "open" }), 1);
+    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "miswag", scope: "collection", targetId: "col-a", status: "resolved" }), 1);
+    await saveCategorySetup("miswag", "col-b", values);
+    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "miswag", scope: "category", targetId: "cat-new", status: "resolved" }), 1);
+    assert.equal(await PlatformTaxonomyNotice.countDocuments({ partner: "miswag", scope: "subcategory", targetId: "sub-new", status: "resolved" }), 1);
   });
 
   it("resolves a collection notice after that collection leaves the catalog", async () => {
@@ -226,7 +222,7 @@ describe("taxonomy notices", { concurrency: 1 }, () => {
       product("P2", "cat-1", "sub-1", "col-2"),
     ]);
     await syncBrownTaxonomyNotices();
-    const missing = await listCategorySetup({ partner: "gini", q: "", status: "missing", page: 1, limit: 20 });
+    const missing = await listCategorySetup({ partner: "miswag", q: "", status: "missing", page: 1, limit: 20 });
     assert.equal(missing.counts.total, 2);
     assert.equal(missing.counts.configured, 0);
     assert.equal(missing.counts.missing, 2);

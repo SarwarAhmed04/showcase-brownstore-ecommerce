@@ -12,10 +12,7 @@ export function reasonLabel(t, reason) {
     brand_inactive: t.reasonBrandInactive,
     vendor_inactive: t.reasonVendorInactive,
     product_inactive: t.reasonProductInactive,
-    taxonomy_config_missing:
-      String(reason?.message || "").includes("Gini")
-        ? t.reasonGiniTaxonomyMissing
-        : t.reasonMappingMissing,
+    taxonomy_config_missing: t.reasonMappingMissing,
   };
   return labels[code] || reason?.message || code || "";
 }

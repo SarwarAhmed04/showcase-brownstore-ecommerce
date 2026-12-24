@@ -1,7 +1,7 @@
 /**
  * Elryan-only environment-scoped taxonomy helpers.
  * PlatformTaxonomyConfig remains partner+collection unique; staging/production
- * live under values.environments without changing Miswag/GINI identity.
+ * live under values.environments without changing Miswag identity.
  */
 
 export function normalizeElryanMappingEnvironment(raw) {

@@ -1,10 +1,4 @@
 const PLATFORM_TAXONOMY_FIELDS = {
-  gini: [
-    { key: "categoryName", label: "اسم الفئة", required: true },
-    { key: "categoryId", label: "Category ID", required: true },
-    { key: "subcategoryName", label: "الفئة الفرعيه", required: true },
-    { key: "subcategoryId", label: "Subcategory ID", required: true },
-  ],
   // Miswag Sync All uses this saved Collection → category_id mapping (L3/L4).
   // Eligibility/export is NOT gated by these fields — only Sync All skips unmapped collections.
   miswag: [
@@ -14,7 +8,7 @@ const PLATFORM_TAXONOMY_FIELDS = {
     { key: "categoryLevel", label: "Miswag category level", required: false },
     // isLarge is stored on the same values object. It is not a completeness field.
   ],
-  // Elryan marketplace-api leaf category + hierarchy (partner-scoped; does not affect Miswag/GINI).
+  // Elryan marketplace-api leaf category + hierarchy (partner-scoped; does not affect Miswag).
   elryan: [
     { key: "categoryId", label: "Elryan categoryId", required: true },
     { key: "categoryName", label: "Elryan category name", required: false },
@@ -23,9 +17,9 @@ const PLATFORM_TAXONOMY_FIELDS = {
   ],
 };
 
-/** Only Gini blocks export/eligibility when taxonomy setup is incomplete. */
-export function taxonomyGatesEligibility(partner) {
-  return String(partner || "").toLowerCase() === "gini";
+/** Taxonomy setup does not block export/eligibility for the remaining platforms. */
+export function taxonomyGatesEligibility() {
+  return false;
 }
 
 export function taxonomyFieldsFor(partner) {

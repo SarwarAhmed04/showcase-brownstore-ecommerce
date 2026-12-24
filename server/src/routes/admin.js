@@ -73,7 +73,6 @@ import {
   excelColumnList,
   savedExcelOrder,
 } from "../utils/commissionExcel.js";
-import { giniExcelColumns, giniExportForPartner } from "../utils/platformExcel/gini.js";
 import { Activity } from "../models/Activity.js";
 import {
   activityFilter,
@@ -87,9 +86,6 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { platformManagementRouter } from "./platformManagement.js";
 import { miswagConnectionRouter } from "./miswagConnection.js";
-import { giniConnectionRouter } from "./giniConnection.js";
-import { giniWriteGateRouter } from "./giniWriteGateStatus.js";
-import { giniCommissionTieRouter } from "./giniCommissionTie.js";
 import { vendorControlsRouter } from "./vendorControls.js";
 import {
   applyAvailability,
@@ -111,14 +107,11 @@ adminRouter.use((req, res, next) => {
   if (isPrimaryAdmin(req.user) || !isRegularAdminPlatformBlocked(req.method, req.path)) return next();
   return res.status(403).json({ message: "Only the primary admin can use this platform section" });
 });
-adminRouter.use(giniWriteGateRouter);
-adminRouter.use(giniCommissionTieRouter);
 adminRouter.use(platformManagementRouter);
 adminRouter.use(miswagConnectionRouter);
-adminRouter.use(giniConnectionRouter);
 adminRouter.use(vendorControlsRouter);
 
-// Elryan WIP stays out of GINI-only deploys: mount only when the local module file exists.
+// Elryan WIP: mount only when the local module file exists.
 const elryanConnectionPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "elryanConnection.js");
 if (existsSync(elryanConnectionPath)) {
   const { elryanConnectionRouter } = await import(pathToFileURL(elryanConnectionPath).href);
@@ -1338,24 +1331,6 @@ adminRouter.get("/platforms/:slug/excel", async (req, res) => {
     const partner = await loadPartnerOr404(req.params.slug, res);
     if (!partner) return;
     const lang = ["ku", "en", "ar"].includes(String(req.query.lang)) ? String(req.query.lang) : "en";
-    if (partner.slug === "gini") {
-      if (String(req.query.meta || "") === "1") {
-        const { report } = await giniExportForPartner(partner, { workbook: false });
-        return res.json({
-          total: report.exportRows,
-          columns: giniExcelColumns(),
-          gini: report,
-        });
-      }
-      const { workbook } = await giniExportForPartner(partner);
-      res.setHeader(
-        "Content-Type",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-      );
-      res.setHeader("Content-Disposition", 'attachment; filename="Gini_BrownStore.xlsx"');
-      await workbook.xlsx.write(res);
-      return res.end();
-    }
     if (String(req.query.meta || "") === "1") {
       const summary = await platformDashboard(partner);
       return res.json({

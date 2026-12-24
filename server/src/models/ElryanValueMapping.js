@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 
-/** Brand / colour / warranty maps for Elryan only (isolated from Miswag/GINI). */
+/** Brand / colour / warranty maps for Elryan only (isolated from Miswag). */
 const elryanValueMappingSchema = new mongoose.Schema(
   {
     kind: {

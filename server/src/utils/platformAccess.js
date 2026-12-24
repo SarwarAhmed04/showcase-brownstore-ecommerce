@@ -16,7 +16,7 @@ const BLOCKED_PLATFORM_SECTIONS = [
   /^\/platforms\/[^/]+\/sku-exists(?:\/|$)/,
   /^\/platforms\/[^/]+\/staging-overrides(?:\/|$)/,
   /^\/platforms\/[^/]+\/staging-price-approvals(?:\/|$)/,
-  /^\/platforms\/(?:gini|elryan)\/sync-one(?:\/|$)/,
+  /^\/platforms\/elryan\/sync-one(?:\/|$)/,
   /^\/platforms\/miswag\/sync-one\/(?:products|preview|send)(?:\/|$)/,
 ];
 

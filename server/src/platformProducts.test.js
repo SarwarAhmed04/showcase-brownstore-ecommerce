@@ -270,14 +270,6 @@ describe("platform products page", { concurrency: 1, timeout: 180000 }, () => {
         percentage: 10,
         isActive: true,
       },
-      {
-        partner: "gini",
-        scope: "brand",
-        targetId: "brand-none",
-        targetName: { en: "None Brand", ku: "None Brand", ar: "None Brand" },
-        percentage: 50,
-        isActive: true,
-      },
     ]);
     await PlatformVisibilityRule.create({
       partner: "miswag",
@@ -394,7 +386,6 @@ describe("platform products page", { concurrency: 1, timeout: 180000 }, () => {
 
   it("prices each platform from that platform's winning commission only", async () => {
     const miswag = row(await getProducts("miswag", { q: "BLENDER", facets: "0" }), "BLENDER");
-    const gini = row(await getProducts("gini", { q: "BLENDER", facets: "0" }), "BLENDER");
     const elryan = row(await getProducts("elryan", { q: "BLENDER", facets: "0" }), "BLENDER");
 
     assert.equal(miswag.storePrice, 100000);
@@ -408,26 +399,16 @@ describe("platform products page", { concurrency: 1, timeout: 180000 }, () => {
     assert.equal(miswag.rawPrice, 125000);
     assert.equal(miswag.platformPrice, 125000);
 
-    assert.equal(gini.storePrice, 100000);
-    assert.equal(gini.commission, null);
-    assert.equal(gini.commissionRate, 0);
-    assert.equal(gini.rawPrice, 100000);
-    assert.equal(gini.platformPrice, 100000);
-
     assert.equal(elryan.commission.scope, "brand");
     assert.equal(elryan.commission.percentage, 10);
     assert.equal(elryan.rawPrice, 110000);
     assert.equal(elryan.platformPrice, 110000);
 
     const miswagNone = row(await getProducts("miswag", { q: "NO-RULE", facets: "0" }), "NO-RULE");
-    const giniNone = row(await getProducts("gini", { q: "NO-RULE", facets: "0" }), "NO-RULE");
     assert.equal(miswagNone.commission, null);
     assert.equal(miswagNone.commissionRate, 0);
     assert.equal(miswagNone.rawPrice, 100000);
     assert.equal(miswagNone.platformPrice, 100000);
-    assert.equal(giniNone.commission.scope, "brand");
-    assert.equal(giniNone.commission.percentage, 50);
-    assert.equal(giniNone.platformPrice, 150000);
   });
 
   it("lets the most specific filter win without stacking, and rounds only the final price", async () => {
@@ -516,7 +497,6 @@ describe("platform products page", { concurrency: 1, timeout: 180000 }, () => {
     const admin = read("routes/admin.js");
     const commission = read("utils/commission.js");
     const ibsher = read("services/ibsher.js");
-    const gini = read("utils/platformExcel/gini.js");
     const miswag = read("services/miswagTestProduct.js");
     const syncAll = read("services/miswagSyncAll.js");
     const mapping = read("services/miswagCategoryMapping.js");
@@ -527,8 +507,6 @@ describe("platform products page", { concurrency: 1, timeout: 180000 }, () => {
     assert.match(admin, /Per-product platform prices have been removed/);
     assert.equal(ibsher.includes("rawPrice"), false);
     assert.equal(ibsher.includes("winningCommission"), false);
-    assert.match(gini, /preview\.price/);
-    assert.equal(gini.includes("rawPrice"), false);
     assert.match(miswag, /is_large: miswagIsLargeFlag/);
     assert.match(miswag, /rawPriceAfterCommission/);
     assert.equal(miswag.includes("commission.scope"), false);

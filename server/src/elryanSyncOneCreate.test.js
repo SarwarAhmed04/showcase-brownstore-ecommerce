@@ -61,7 +61,6 @@ describe("Elryan staging create gates", () => {
     const ignored = await buildElryanPricingView(product, {
       commissionRules: [
         { partner: "miswag", scope: "all", targetId: "*", percentage: 50, isActive: true },
-        { partner: "gini", scope: "brand", targetId: "brand-1", percentage: 25, isActive: true },
         { partner: "elryan", scope: "all", targetId: "*", percentage: 40, isActive: false },
       ],
     });

@@ -198,7 +198,6 @@ describe("Elryan Phase 3 catalog sync + mapping preview (mocked)", { concurrency
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);
     await Partner.create({ slug: "elryan", name: "Elryan" });
     await Partner.create({ slug: "miswag", name: "Miswag" });
-    await Partner.create({ slug: "gini", name: "Gini" });
     server = await listen(app());
   });
 
@@ -450,14 +449,9 @@ describe("Elryan Phase 3 catalog sync + mapping preview (mocked)", { concurrency
     assert.equal(sawWrite, false);
   });
 
-  it("does not alter Miswag or GINI taxonomy configs during Elryan preview", async () => {
+  it("does not alter Miswag taxonomy configs during Elryan preview", async () => {
     await PlatformTaxonomyConfig.create([
       { partner: "miswag", brownCollectionId: "col-acne", values: { categoryId: "L3-keep" } },
-      {
-        partner: "gini",
-        brownCollectionId: "col-acne",
-        values: { categoryId: "g1", categoryName: "G", subcategoryId: "s1", subcategoryName: "S" },
-      },
     ]);
     await ElryanCategoryCatalogSnapshot.create({
       environment: "staging",
@@ -468,8 +462,6 @@ describe("Elryan Phase 3 catalog sync + mapping preview (mocked)", { concurrency
     });
     await call("GET", "/api/admin/platforms/elryan/mapping-preview");
     const miswag = await PlatformTaxonomyConfig.findOne({ partner: "miswag" }).lean();
-    const gini = await PlatformTaxonomyConfig.findOne({ partner: "gini" }).lean();
     assert.equal(miswag.values.categoryId, "L3-keep");
-    assert.equal(gini.values.categoryId, "g1");
   });
 });

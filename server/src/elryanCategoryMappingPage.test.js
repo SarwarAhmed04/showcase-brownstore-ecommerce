@@ -89,7 +89,7 @@ describe("Elryan unified category mapping page", () => {
     assert.equal(isElryanCategoryMappingTab("elryanAttributes"), false);
 
     const commissions = read("client/src/pages/admin/Commissions.jsx");
-    assert.match(commissions, /if \(partnerSlug !== "elryan"\) return;/);
+    assert.match(commissions, /if \(partnerSlug !== "elryan"\) \{/);
     assert.match(commissions, /resolveElryanPlatformTab\(tab\)/);
     assert.match(
       commissions,
@@ -374,7 +374,7 @@ describe("Elryan unified category mapping page", () => {
     );
   });
 
-  it("uses themed surfaces and does not change GINI, Miswag, dimensions, or sync", () => {
+  it("uses themed surfaces and does not change Miswag, dimensions, or sync", () => {
     const ui = read("client/src/components/admin/platform/ElryanSmartMapping.jsx");
     const dark = read("client/src/admin-dark.css");
     for (const token of [".bg-white", ".bg-cream", ".text-brown", ".bg-emerald-50", ".text-emerald-800", ".bg-amber-50", ".bg-red-50"]) {
@@ -387,18 +387,15 @@ describe("Elryan unified category mapping page", () => {
     assert.match(ui, /<ElryanCatalogBrowse t=\{t\} embedded \/>/);
 
     const sidebar = read("client/src/components/admin/platform/PlatformSidebar.jsx");
-    assert.match(sidebar, /partnerSlug === "gini"/);
-    assert.match(sidebar, /\.\.\.PLATFORM_SECTIONS,/);
+    assert.match(sidebar, /\.\.\.PLATFORM_SECTIONS\.filter/);
     assert.match(sidebar, /\["mappingCategories", "miswagMappingCategories"\]/);
     const miswag = read("client/src/components/admin/platform/MiswagMappingCategories.jsx");
     assert.match(miswag, /miswagPickCategory/);
     assert.match(miswag, /save\(row,/);
     const panel = read("client/src/components/admin/platform/CategorySetupPanel.jsx");
     const panelExport = panel.slice(panel.indexOf("export default function CategorySetupPanel"));
-    assert.match(panelExport, /partnerSlug === "gini"/);
     assert.match(panelExport, /partnerSlug === "elryan"\) return null/);
-    assert.match(panel, /function GiniCategorySetup/);
-    assert.equal(panelExport.includes("saveCategorySetup"), false);
+    assert.equal(panel.includes("function ManualCategorySetup"), true);
     const host = read("client/src/components/admin/platform/elryanPlatformHost.jsx");
     assert.match(host, /ElryanDimensionsMapping/);
     assert.match(host, /ElryanSyncOneProduct/);
@@ -431,11 +428,8 @@ describe("Elryan unified category mapping page", () => {
     assert.match(i18n, /elryanModuleLoadTitle: "Elryan sections failed to load\."/);
     assert.match(i18n, /elryanModuleLoadTitle: "بەشەکانی Elryan بارنەکران\."/);
     assert.match(i18n, /elryanModuleLoadTitle: "تعذّر تحميل أقسام Elryan\."/);
-    assert.match(sidebar, /partnerSlug === "gini"/);
-    assert.match(sidebar, /\["syncAll", "giniSyncAllTitle"\]/);
     assert.match(sidebar, /\["connection", "miswagApiConnection"\]/);
     assert.match(sidebar, /\["mappingCategories", "miswagMappingCategories"\]/);
-    assert.match(commissions, /tab === "syncOne" && partnerSlug === "gini"/);
     assert.match(commissions, /tab === "syncAll" && partnerSlug === "miswag"/);
     for (const snippet of [
       'tab === "connection"',

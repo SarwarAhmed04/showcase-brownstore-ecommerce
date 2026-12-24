@@ -5,7 +5,6 @@ import { MongoMemoryServer } from "mongodb-memory-server";
 import { upsertProducts } from "./routes/admin.js";
 import { Commission } from "./models/Commission.js";
 import { Partner } from "./models/Partner.js";
-import { PlatformTaxonomyConfig } from "./models/PlatformTaxonomyConfig.js";
 import { Product } from "./models/Product.js";
 import { mapIbsherProduct } from "./services/ibsher.js";
 import { buildMiswagTestPayload } from "./services/miswagTestProduct.js";
@@ -14,10 +13,8 @@ import { buildCommissionWorkbook } from "./utils/commissionExcel.js";
 import { buildElryanProductPayload } from "./utils/elryanPayloadBuilder.js";
 import { buildElryanPricingView } from "./utils/elryanPricing.js";
 import { validateElryanPreviewParts } from "./utils/elryanValidator.js";
-import { assessSimpleProduct } from "./utils/giniSyncOnePlan.js";
 import { brownStoreSellingPriceExpr, resolveBrownStorePrice } from "./utils/ibsherPrice.js";
 import { partnerPricePreview, toPartnerProduct } from "./utils/partnerCatalog.js";
-import { buildGiniExport, GINI_HEADERS, GINI_SHEET_NAME } from "./utils/platformExcel/gini.js";
 import { toAdminProduct, toResolvedProduct } from "./utils/productView.js";
 
 const VENDOR = "vendor-hfp";
@@ -181,21 +178,6 @@ describe("IBSHER regular price", () => {
     assert.equal(resolveBrownStorePrice({ _id: "text", price: "333000", discountPrice: 273000 }).sellingPrice, 333000);
   });
 
-  it("does not let a variant promotion change GINI's simple-product check", () => {
-    const simple = assessSimpleProduct({
-      itemCode: "HFP90.000BK",
-      sellingPrice: 333000,
-      variants: hfp().variants,
-    });
-    assert.equal(simple.simple, true);
-    const ownPrice = assessSimpleProduct({
-      itemCode: "HFP90.000BK",
-      sellingPrice: 333000,
-      variants: [{ color: { en: "Black" }, price: 200000, sizes: [{ size: "M", stockQuantity: 1 }] }],
-    });
-    assert.equal(ownPrice.simple, false);
-  });
-
   it("maps a future IBSHER payload without copying the promotion into the selling price", () => {
     const remote = {
       _id: "hfp-remote",
@@ -232,20 +214,14 @@ describe("stored IBSHER discounts", { concurrency: 1 }, () => {
     await mongoose.connect(memory.getUri("ibsher-regular-price"));
     await Partner.create([
       { slug: "miswag", name: "Miswag", isActive: true },
-      { slug: "gini", name: "Gini", isActive: true },
       { slug: "elryan", name: "Elryan", isActive: true },
     ]);
     await Commission.create(
-      ["miswag", "gini", "elryan"].flatMap((partner) => [
+      ["miswag", "elryan"].flatMap((partner) => [
         { partner, scope: "all", targetId: "*", percentage: 5, isActive: true },
         { partner, scope: "vendor", targetId: VENDOR, percentage: 10, isActive: true },
       ])
     );
-    await PlatformTaxonomyConfig.create({
-      partner: "gini",
-      brownCollectionId: "col-hfp",
-      values: { categoryId: "7", categoryName: "Home", subcategoryId: "31", subcategoryName: "Fans" },
-    });
     const rows = [
       hfp(),
       hfp({
@@ -354,17 +330,6 @@ describe("stored IBSHER discounts", { concurrency: 1 }, () => {
     assert.equal(row("MISSING-PRICE").Price, "");
     assert.equal(row("MISSING-PRICE")["Discount price"], "");
     assert.equal(row("MISSING-PRICE")["Platform price"], "");
-
-    const gini = await buildGiniExport(await Partner.findOne({ slug: "gini" }), await Commission.find({ partner: "gini" }));
-    const giniRows = sheetRows(gini.workbook, GINI_SHEET_NAME);
-    const giniPrice = (sku) => {
-      const match = giniRows.find((item) => String(item[GINI_HEADERS[2]]) === sku);
-      return match ? Number(match[GINI_HEADERS[3]]) : null;
-    };
-    assert.equal(giniPrice("HFP90.000BK"), 366500);
-    assert.equal(giniPrice("PLAIN-7000"), 7750);
-    assert.equal(giniPrice("MISSING-PRICE"), null);
-    assert.equal(gini.report.missing.some((item) => item.code === "price_needs_review"), true);
   });
 
   it("keeps the regular price across a later refresh and drops only an imported discount override", async () => {

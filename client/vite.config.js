@@ -7,7 +7,6 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
-      "@gini-category-tree": fileURLToPath(new URL("../server/src/utils/giniCategoryTree.js", import.meta.url)),
     },
   },
   server: {
