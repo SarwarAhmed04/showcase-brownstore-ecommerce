@@ -178,7 +178,9 @@ function installFetch() {
     }
     const variantList = parsed.pathname.match(/^\/api\/v2\.0\/third-party\/products\/([^/]+)\/variants$/);
     if (method === "GET" && variantList) {
-      return mockResponse(200, { data: remoteVariants, meta: { current_page: 1, last_page: 1, total: remoteVariants.length } });
+      const found = remoteProducts.find((row) => String(row.id) === decodeURIComponent(variantList[1]));
+      const data = found?.variants || remoteVariants;
+      return mockResponse(200, { data, meta: { current_page: 1, last_page: 1, total: data.length } });
     }
     const detail = parsed.pathname.match(/^\/api\/v2\.0\/third-party\/products\/([^/]+)$/);
     if (method === "GET" && detail) {
@@ -274,6 +276,16 @@ function installFetch() {
       const found = remoteProducts.find((row) => String(row.id) === decodeURIComponent(stock[1]));
       if (!found) return mockResponse(404, { message: "Product not found." });
       const body = options?.body ? JSON.parse(options.body) : {};
+      if (body.variant_id != null) {
+        const variant = (found.variants || remoteVariants).find((row) => String(row.id) === String(body.variant_id));
+        if (!variant) return mockResponse(404, { message: "Variant not found." });
+        if (body.price != null) variant.price = body.price;
+        if (body.quantity != null) variant.quantity = body.quantity;
+        found.variants = found.variants || remoteVariants;
+        found.price = Math.min(...found.variants.map((row) => Number(row.price)));
+        found.quantity = found.variants.reduce((sum, row) => sum + Number(row.quantity), 0);
+        return mockResponse(200, { data: { ...found } });
+      }
       assert.equal(Object.keys(body).sort().join(","), "price,quantity");
       if (body.price != null) found.price = body.price;
       if (body.quantity != null) found.quantity = body.quantity;
@@ -673,32 +685,238 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
     assert.equal(status.json.childVariantsCreatedCount, 2);
     assert.equal(remoteProducts[0].is_visible, 0);
 
+    const jr = await createColorProduct({
+      ibsherId: "jr-pbf27",
+      itemCode: "JR-PBF27",
+    });
+    await Product.updateOne(
+      { _id: jr._id },
+      {
+        $set: {
+          variants: [
+            {
+              _id: "jr-var-blue",
+              color: { en: "Blue" },
+              images: [{ url: "https://cdn.ibsher.com/uploads/products/jr-blue.png", isMain: true }],
+              sizes: [{ _id: "jr-size-blue", size: "small", stockQuantity: 10 }],
+            },
+            {
+              _id: "jr-var-black",
+              color: { en: "Black" },
+              images: [{ url: "https://cdn.ibsher.com/uploads/products/jr-black.png", isMain: true }],
+              sizes: [{ _id: "jr-size-black", size: "small", stockQuantity: 10 }],
+            },
+          ],
+        },
+      }
+    );
+    await mapColorReady({ ...jr.toObject(), itemCode: "JR-PBF27", _id: jr._id });
+    await GiniVariantSku.deleteMany({ productId: String(jr._id) });
+    await GiniVariantSku.create([
+      {
+        merchantId: "6249",
+        platform: "gini",
+        productId: String(jr._id),
+        variantId: "jr-var-blue",
+        sizeId: "jr-size-blue",
+        candidateSku: "JR-PBF27-BLUE",
+        approvedSku: "JR-PBF27-BLUE",
+        status: "approved",
+      },
+      {
+        merchantId: "6249",
+        platform: "gini",
+        productId: String(jr._id),
+        variantId: "jr-var-black",
+        sizeId: "jr-size-black",
+        candidateSku: "JR-PBF27-BLACK",
+        approvedSku: "JR-PBF27-BLACK",
+        status: "approved",
+      },
+    ]);
     await GiniProductIdentity.create({
       merchantId: "6249",
-      brownstoreProductId: "jr-existing",
+      brownstoreProductId: String(jr._id),
       giniProductId: "698813",
       sku: "JR-PBF27",
+      variants: [
+        { brownstoreVariantId: "jr-var-blue", brownstoreSizeId: "jr-size-blue", giniVariantId: "180795", sku: "JR-PBF27-BLUE", colorKey: colorKeyFromColor({ en: "Blue" }), mappedColor: "Blue" },
+        { brownstoreVariantId: "jr-var-black", brownstoreSizeId: "jr-size-black", giniVariantId: "180796", sku: "JR-PBF27-BLACK", colorKey: colorKeyFromColor({ en: "Black" }), mappedColor: "Black" },
+      ],
     });
-    const jr = await createColorProduct({ ibsherId: "jr-pbf27", itemCode: "JR-PBF27" });
-    await mapColorReady(jr);
     remoteProducts.push({
       id: 698813,
       sku: "JR-PBF27",
       name: "Power Bank",
-      price: 37500,
+      price: 30000,
       quantity: 20,
       is_visible: 0,
+      security_stock: 1,
+      category_id: 3,
+      subcategory_id: 12,
       variants: [
-        { id: 180795, sku: "JR-PBF27-BLUE", quantity: 10 },
-        { id: 180796, sku: "JR-PBF27-BLACK", quantity: 10 },
+        {
+          id: 180795,
+          sku: "JR-PBF27-BLUE",
+          price: 30000,
+          quantity: 10,
+          image: "https://cdn.example/blue.webp",
+          attributes: [{ name: "Color", value: "Blue", product_attribute_id: 3696 }],
+        },
+        {
+          id: 180796,
+          sku: "JR-PBF27-BLACK",
+          price: 30000,
+          quantity: 10,
+          image: "https://cdn.example/black.webp",
+          attributes: [{ name: "Color", value: "Black", product_attribute_id: 3696 }],
+        },
       ],
     });
     const listed = await generatePreview();
     const row = listed.json.products.find((item) => item.sku === "JR-PBF27");
-    assert.equal(["UNSUPPORTED_OPERATION", "BLOCKED"].includes(row.proposedAction), true);
+    assert.equal(row.proposedAction, "UP_TO_DATE");
     assert.notEqual(row.proposedAction, "READY_TO_CREATE_COLOR_VARIANTS");
     const blocked = await prepareSelected([String(jr._id)]);
     assert.equal(blocked.status, 409);
+  });
+
+  it("updates existing color-only variants through Full Sync without recreating them", async () => {
+    await connectMerchant();
+    await recordBackup();
+    const product = await createColorProduct({ itemCode: "COLOR-UPD" });
+    await mapCollection();
+    await mapColorReady(product);
+    await GiniProductIdentity.create({
+      merchantId: "6249",
+      brownstoreProductId: String(product._id),
+      giniProductId: "77001",
+      sku: "COLOR-UPD",
+      variants: [
+        { brownstoreVariantId: "var-blue", brownstoreSizeId: "size-blue", giniVariantId: "88001", sku: "COLOR-UPD-BLUE", colorKey: colorKeyFromColor({ en: "Blue" }), mappedColor: "Blue" },
+        { brownstoreVariantId: "var-black", brownstoreSizeId: "size-black", giniVariantId: "88002", sku: "COLOR-UPD-BLACK", colorKey: colorKeyFromColor({ en: "Black" }), mappedColor: "Black" },
+      ],
+    });
+    remoteProducts = [
+      {
+        id: 77001,
+        sku: "COLOR-UPD",
+        name: "Power Bank",
+        price: 25000,
+        quantity: 8,
+        is_visible: 0,
+        security_stock: 1,
+        category_id: 3,
+        subcategory_id: 12,
+        variants: [
+          {
+            id: 88001,
+            sku: "COLOR-UPD-BLUE",
+            price: 25000,
+            quantity: 3,
+            image: "https://cdn.example/blue.webp",
+            attributes: [{ name: "Color", value: "Blue", product_attribute_id: 3696 }],
+          },
+          {
+            id: 88002,
+            sku: "COLOR-UPD-BLACK",
+            price: 25000,
+            quantity: 5,
+            image: "https://cdn.example/black.webp",
+            attributes: [{ name: "Color", value: "Black", product_attribute_id: 3696 }],
+          },
+        ],
+      },
+    ];
+    remoteVariants = remoteProducts[0].variants;
+    await generatePreview();
+    const listed = await call("GET", "/api/admin/platforms/gini/full-sync-preview/products?limit=50");
+    assert.equal(listed.json.products[0].proposedAction, "READY_TO_UPDATE_COLOR_VARIANTS");
+    const prepared = await prepareSelected([String(product._id)]);
+    assert.equal(prepared.status, 200);
+    const confirmed = await confirmPrepared(prepared);
+    assert.equal(confirmed.status, 202);
+    await waitForGiniFullSyncWorker();
+    const items = await call("GET", "/api/admin/platforms/gini/full-sync/items");
+    assert.equal(items.json.items[0].status, "verified_success", items.json.items[0].reason || items.json.items[0].errorMessage);
+    const status = await call("GET", "/api/admin/platforms/gini/full-sync");
+    assert.equal(status.json.variantParentsUpdatedCount, 1);
+    assert.equal(status.json.childVariantsUpdatedCount, 2);
+    assert.equal(status.json.variantParentsCreatedCount, 0);
+    assert.equal(remoteProducts[0].id, 77001);
+    assert.equal(remoteProducts[0].variants[0].id, 88001);
+    assert.equal(remoteProducts[0].variants[1].id, 88002);
+    assert.equal(remoteProducts[0].is_visible, 0);
+    assert.equal(writes.every((row) => row.method === "PATCH"), true);
+  });
+
+  it("updates only the changed color variant through Full Sync", async () => {
+    await connectMerchant();
+    await recordBackup();
+    const product = await createColorProduct({ itemCode: "COLOR-ONE" });
+    await mapCollection();
+    await mapColorReady(product);
+    await Product.updateOne({ _id: product._id, "variants._id": "var-blue" }, { $set: { "variants.$.sizes.0.stockQuantity": 9 } });
+    await GiniProductIdentity.create({
+      merchantId: "6249",
+      brownstoreProductId: String(product._id),
+      giniProductId: "77011",
+      sku: "COLOR-ONE",
+      variants: [
+        { brownstoreVariantId: "var-blue", brownstoreSizeId: "size-blue", giniVariantId: "88011", sku: "COLOR-ONE-BLUE", colorKey: colorKeyFromColor({ en: "Blue" }), mappedColor: "Blue" },
+        { brownstoreVariantId: "var-black", brownstoreSizeId: "size-black", giniVariantId: "88012", sku: "COLOR-ONE-BLACK", colorKey: colorKeyFromColor({ en: "Black" }), mappedColor: "Black" },
+      ],
+    });
+    remoteProducts = [
+      {
+        id: 77011,
+        sku: "COLOR-ONE",
+        name: "Power Bank",
+        price: 30000,
+        quantity: 20,
+        is_visible: 0,
+        security_stock: 1,
+        category_id: 3,
+        subcategory_id: 12,
+        variants: [
+          {
+            id: 88011,
+            sku: "COLOR-ONE-BLUE",
+            price: 30000,
+            quantity: 10,
+            image: "https://cdn.example/blue.webp",
+            attributes: [{ name: "Color", value: "Blue", product_attribute_id: 3696 }],
+          },
+          {
+            id: 88012,
+            sku: "COLOR-ONE-BLACK",
+            price: 30000,
+            quantity: 10,
+            image: "https://cdn.example/black.webp",
+            attributes: [{ name: "Color", value: "Black", product_attribute_id: 3696 }],
+          },
+        ],
+      },
+    ];
+    remoteVariants = remoteProducts[0].variants;
+    await generatePreview();
+    const listed = await call("GET", "/api/admin/platforms/gini/full-sync-preview/products?limit=50");
+    assert.equal(listed.json.products[0].proposedAction, "READY_TO_UPDATE_COLOR_VARIANTS");
+    const prepared = await prepareSelected([String(product._id)]);
+    assert.equal(prepared.status, 200);
+    const confirmed = await confirmPrepared(prepared);
+    assert.equal(confirmed.status, 202);
+    await waitForGiniFullSyncWorker();
+    const items = await call("GET", "/api/admin/platforms/gini/full-sync/items");
+    assert.equal(items.json.items[0].status, "verified_success", items.json.items[0].reason || items.json.items[0].errorMessage);
+    const status = await call("GET", "/api/admin/platforms/gini/full-sync");
+    assert.equal(status.json.variantParentsUpdatedCount, 1);
+    assert.equal(remoteProducts[0].variants.find((row) => row.id === 88011).quantity, 9);
+    assert.equal(remoteProducts[0].variants.find((row) => row.id === 88012).quantity, 10);
+    assert.equal(remoteProducts[0].variants.find((row) => row.id === 88012).price, 30000);
+    assert.equal(remoteProducts[0].is_visible, 0);
+    assert.equal(writes.filter((row) => row.method === "PATCH").length, 1);
+    assert.match(String(writes.find((row) => row.method === "PATCH")?.path || ""), /77011/);
   });
 
   it("rejects stale approved price or stock and missing collection mapping", async () => {

@@ -20,6 +20,7 @@ import {
   verifyRemoteIdentity,
 } from "./giniFullSyncReadiness.js";
 import { previewGiniSyncOneProduct, confirmGiniSyncOneUpdate } from "./giniSyncOne.js";
+import { confirmGiniSyncOneUpdateVariants } from "./giniSyncOneUpdateVariants.js";
 import { confirmGiniSyncOneCreate } from "./giniSyncOneCreate.js";
 import { confirmGiniSyncOneCreateVariants, resumeGiniSyncOneCreateVariants } from "./giniSyncOneCreateVariants.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
@@ -33,7 +34,12 @@ const STALE_HEARTBEAT_MS = 120000;
 const PAGE_LIMIT_MAX = 50;
 const DEFAULT_BATCH_LIMIT = 5;
 const SYSTEMIC_FAILURE_LIMIT = 3;
-const ELIGIBLE_ACTIONS = ["READY_TO_CREATE_SIMPLE", "READY_TO_UPDATE_SIMPLE", "READY_TO_CREATE_COLOR_VARIANTS"];
+const ELIGIBLE_ACTIONS = [
+  "READY_TO_CREATE_SIMPLE",
+  "READY_TO_UPDATE_SIMPLE",
+  "READY_TO_CREATE_COLOR_VARIANTS",
+  "READY_TO_UPDATE_COLOR_VARIANTS",
+];
 const PROCESSING_STATUSES = ["validating", "creating", "updating", "creating_variants", "verifying"];
 const TERMINAL_JOB_STATUSES = ["cancelled", "completed", "completed_with_issues", "failed"];
 
@@ -283,6 +289,9 @@ function publicJob(job, extras = {}) {
     updatedSuccessCount: job.updatedSuccessCount || 0,
     variantParentsCreatedCount: job.variantParentsCreatedCount || 0,
     childVariantsCreatedCount: job.childVariantsCreatedCount || 0,
+    variantParentsUpdatedCount: job.variantParentsUpdatedCount || 0,
+    childVariantsUpdatedCount: job.childVariantsUpdatedCount || 0,
+    variantParentUpdateCount: job.variantParentUpdateCount || 0,
     alreadyUpToDateCount: job.alreadyUpToDateCount || 0,
     skippedCount: job.skippedCount || 0,
     blockedItemCount: job.blockedItemCount || 0,
@@ -382,6 +391,12 @@ async function recountJob(jobId) {
   const childVariantsCreatedCount = items
     .filter((row) => row.status === "verified_success" && row.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS")
     .reduce((sum, row) => sum + (row.verifiedVariantIds || []).length, 0);
+  const variantParentsUpdatedCount = items.filter(
+    (row) => row.status === "verified_success" && row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
+  ).length;
+  const childVariantsUpdatedCount = items
+    .filter((row) => row.status === "verified_success" && row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS")
+    .reduce((sum, row) => sum + (row.verifiedVariantIds || []).length, 0);
   const alreadyUpToDateCount = items.filter((row) => row.reason === "already_up_to_date").length;
   const patch = {
     pendingCount: counts.pending || 0,
@@ -390,6 +405,8 @@ async function recountJob(jobId) {
     updatedSuccessCount,
     variantParentsCreatedCount,
     childVariantsCreatedCount,
+    variantParentsUpdatedCount,
+    childVariantsUpdatedCount,
     alreadyUpToDateCount,
     skippedCount: counts.skipped || 0,
     blockedItemCount: counts.blocked || 0,
@@ -464,7 +481,7 @@ async function resolveSelection(merchant, input = {}) {
   } else if (mode === "ready_to_update") {
     rows = await GiniFullSyncPreviewResult.find({
       ...resultFilter(previewJob, filters),
-      proposedAction: "READY_TO_UPDATE_SIMPLE",
+      proposedAction: { $in: ["READY_TO_UPDATE_SIMPLE", "READY_TO_UPDATE_COLOR_VARIANTS"] },
     }).lean();
   } else if (mode === "filters") {
     rows = await GiniFullSyncPreviewResult.find(resultFilter(previewJob, filters)).lean();
@@ -634,7 +651,6 @@ export async function prepareGiniFullSync(input = {}, administrator = {}) {
   if (manifest.some((row) => row.noRuleApplies)) warnings.push("zero_commission_products");
   if (manifest.some((row) => Number(row.approvedStock) === 0)) warnings.push("zero_stock_products");
   const limitations = [
-    "existing_variant_updates_unsupported",
     "color_size_unsupported",
     "size_only_unsupported",
     "visibility_never_changed",
@@ -653,6 +669,7 @@ export async function prepareGiniFullSync(input = {}, administrator = {}) {
     createCount: manifest.filter((row) => row.requestedAction === "READY_TO_CREATE_SIMPLE").length,
     updateCount: manifest.filter((row) => row.requestedAction === "READY_TO_UPDATE_SIMPLE").length,
     variantParentCount: manifest.filter((row) => row.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS").length,
+    variantParentUpdateCount: manifest.filter((row) => row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS").length,
     variantChildCount: manifest.reduce((sum, row) => sum + Number(row.variantCount || 0), 0),
     excludedCount: resolved.excluded.length,
     blockedCount: resolved.excluded.filter((row) => row.proposedAction === "BLOCKED").length,
@@ -916,7 +933,10 @@ async function revalidateItem(item, merchant, credentials, context) {
     if (item.requestedAction === "READY_TO_UPDATE_SIMPLE" && String(remote.proposedAction).startsWith("READY_TO_CREATE")) {
       return { ok: false, status: "requires_revalidation", reason: "update_target_missing" };
     }
-    if (remote.proposedAction === "UP_TO_DATE" && item.requestedAction === "READY_TO_UPDATE_SIMPLE") {
+    if (
+      remote.proposedAction === "UP_TO_DATE" &&
+      (item.requestedAction === "READY_TO_UPDATE_SIMPLE" || item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS")
+    ) {
       return { ok: true, alreadyMatches: true, local, remote, product };
     }
     return { ok: false, status: "requires_revalidation", reason: `action_changed:${remote.proposedAction}` };
@@ -936,6 +956,7 @@ async function revalidateItem(item, merchant, credentials, context) {
 function syncOneMode(action) {
   if (action === "READY_TO_CREATE_SIMPLE") return "create_new";
   if (action === "READY_TO_CREATE_COLOR_VARIANTS") return "create_variants";
+  if (action === "READY_TO_UPDATE_COLOR_VARIANTS") return "update_variants";
   return "update_existing";
 }
 
@@ -967,6 +988,16 @@ function confirmPayload(action, previewId) {
       acknowledgeSecurityStock: true,
     };
   }
+  if (action === "READY_TO_UPDATE_COLOR_VARIANTS") {
+    return {
+      previewId,
+      confirm: true,
+      acknowledgeNoCreate: true,
+      acknowledgeVisibilityUnchanged: true,
+      acknowledgePreserveVariants: true,
+      acknowledgeNoCommissionRule: true,
+    };
+  }
   return {
     previewId,
     confirm: true,
@@ -992,10 +1023,30 @@ async function executeApprovedAction(item, administrator, lockOwner, jobId) {
   if (item.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS" && previewOperation !== "create_variants") {
     return { status: "requires_revalidation", reason: "variant_create_no_longer_eligible", preview };
   }
-  if (preview.payload?.price != null && Number(preview.payload.price) !== Number(item.approvedPrice) && item.requestedAction !== "READY_TO_CREATE_COLOR_VARIANTS") {
+  if (item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS" && previewOperation !== "update_variants") {
+    return { status: "requires_revalidation", reason: "variant_update_no_longer_eligible", preview };
+  }
+  if (
+    preview.payload?.price != null &&
+    Number(preview.payload.price) !== Number(item.approvedPrice) &&
+    item.requestedAction !== "READY_TO_CREATE_COLOR_VARIANTS" &&
+    item.requestedAction !== "READY_TO_UPDATE_COLOR_VARIANTS"
+  ) {
     return { status: "requires_revalidation", reason: "approved_price_or_stock_changed", preview };
   }
-  if (preview.payload?.quantity != null && Number(preview.payload.quantity) !== Number(item.approvedStock) && item.requestedAction !== "READY_TO_CREATE_COLOR_VARIANTS") {
+  if (
+    preview.payload?.quantity != null &&
+    Number(preview.payload.quantity) !== Number(item.approvedStock) &&
+    item.requestedAction !== "READY_TO_CREATE_COLOR_VARIANTS" &&
+    item.requestedAction !== "READY_TO_UPDATE_COLOR_VARIANTS"
+  ) {
+    return { status: "requires_revalidation", reason: "approved_price_or_stock_changed", preview };
+  }
+  if (
+    item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS" &&
+    (Number(preview.confirmation?.proposedPrice) !== Number(item.approvedPrice) ||
+      Number(preview.confirmation?.proposedStock) !== Number(item.approvedStock))
+  ) {
     return { status: "requires_revalidation", reason: "approved_price_or_stock_changed", preview };
   }
 
@@ -1005,7 +1056,12 @@ async function executeApprovedAction(item, administrator, lockOwner, jobId) {
       $set: {
         syncOnePreviewId: preview.previewId,
         idempotencyKey: preview.idempotencyKey || item.idempotencyKey || "",
-        status: item.requestedAction === "READY_TO_UPDATE_SIMPLE" ? "updating" : item.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS" ? "creating_variants" : "creating",
+        status:
+          item.requestedAction === "READY_TO_UPDATE_SIMPLE" || item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
+            ? "updating"
+            : item.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS"
+              ? "creating_variants"
+              : "creating",
       },
     }
   );
@@ -1016,6 +1072,8 @@ async function executeApprovedAction(item, administrator, lockOwner, jobId) {
     result = await confirmGiniSyncOneCreate(confirmPayload(item.requestedAction, preview.previewId), administrator, options);
   } else if (item.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS") {
     result = await confirmGiniSyncOneCreateVariants(confirmPayload(item.requestedAction, preview.previewId), administrator, options);
+  } else if (item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS") {
+    result = await confirmGiniSyncOneUpdateVariants(confirmPayload(item.requestedAction, preview.previewId), administrator, options);
   } else {
     result = await confirmGiniSyncOneUpdate(confirmPayload(item.requestedAction, preview.previewId), administrator, options);
   }
@@ -1277,7 +1335,7 @@ async function reconcileInterruptedItems(job, merchant) {
           continue;
         }
       }
-      if (item.requestedAction !== "READY_TO_UPDATE_SIMPLE" && item.sku) {
+      if (item.requestedAction !== "READY_TO_UPDATE_SIMPLE" && item.requestedAction !== "READY_TO_UPDATE_COLOR_VARIANTS" && item.sku) {
         if (!item.verifiedRemoteId && !item.remoteGiniId) {
           await reconcileUncertainCreate(item, credentials);
           continue;

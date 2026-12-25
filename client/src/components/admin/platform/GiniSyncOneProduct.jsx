@@ -54,6 +54,7 @@ export default function GiniSyncOneProduct({ t }) {
   const [ackReviewedVariants, setAckReviewedVariants] = useState(false);
   const [ackVariantPayload, setAckVariantPayload] = useState(false);
   const [ackResumeParent, setAckResumeParent] = useState(false);
+  const [ackPreserveVariants, setAckPreserveVariants] = useState(false);
   const [securityStock, setSecurityStock] = useState("1");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -122,12 +123,31 @@ export default function GiniSyncOneProduct({ t }) {
   }
 
   const variantCreateMode = preview?.operation === "create_variants";
+  const variantUpdateMode = preview?.operation === "update_variants";
   const createMode =
-    !variantCreateMode && (preview?.operation === "create_new" || remote?.remoteIdentity?.operatingMode === "create_new");
-  const updateMode = preview?.operation === "update_existing" || remote?.remoteIdentity?.operatingMode === "update_existing";
-  const previewConsumed = Boolean(preview?.consumed) || Boolean(result) || (preview?.status && preview.status !== "ready_for_confirmation");
+    !variantCreateMode &&
+    !variantUpdateMode &&
+    (preview?.operation === "create_new" || remote?.remoteIdentity?.operatingMode === "create_new");
+  const updateMode =
+    !variantUpdateMode &&
+    (preview?.operation === "update_existing" || remote?.remoteIdentity?.operatingMode === "update_existing");
+  const previewConsumed =
+    Boolean(preview?.consumed) ||
+    Boolean(result) ||
+    (preview?.status && preview.status !== "ready_for_confirmation");
   const resumeAvailable = ["parent_verified", "partial_failure", "reconciliation_required"].includes(result?.status);
-  const confirmEnabled = variantCreateMode
+  const confirmEnabled = variantUpdateMode
+    ? Boolean(preview?.previewId) &&
+      preview?.status === "ready_for_confirmation" &&
+      !preview?.blocked &&
+      !preview?.upToDate &&
+      !previewConsumed &&
+      ackNoCreate &&
+      ackVisibility &&
+      ackPreserveVariants &&
+      (!preview?.requiresNoRuleAcknowledgment || ackNoRule) &&
+      !busy
+    : variantCreateMode
     ? Boolean(preview?.previewId) &&
       preview?.status === "ready_for_confirmation" &&
       !preview?.blocked &&
@@ -302,6 +322,33 @@ export default function GiniSyncOneProduct({ t }) {
             >
               {t.giniSyncOneCreateVariantsPreview}
             </button>
+            <button
+              className={BUTTON}
+              type="button"
+              disabled={
+                busy ||
+                remote?.remoteIdentity?.operatingMode !== "update_variants" ||
+                remote?.remoteIdentity?.lookupFailed
+              }
+              onClick={() =>
+                run(async () => {
+                  const data = await api.previewGiniSyncOne(selected.productId, {
+                    mode: "update_variants",
+                  });
+                  setPreview(data);
+                  setValidation(data);
+                  setRemote(data);
+                  setResult(null);
+                  setAckNoRule(false);
+                  setAckNoCreate(false);
+                  setAckVisibility(false);
+                  setAckPreserveVariants(false);
+                  await loadAttempts();
+                })
+              }
+            >
+              {t.giniSyncOneUpdateVariantsPreview}
+            </button>
             {createMode || variantCreateMode || remote?.remoteIdentity?.operatingMode === "create_new" ? (
               <input
                 className={`${CONTROL} max-w-40`}
@@ -346,15 +393,25 @@ export default function GiniSyncOneProduct({ t }) {
           <p className="mt-1 text-sm text-brown/70">
             {preview?.operation === "create_variants"
               ? t.giniSyncOneCreateVariantsMode
-              : remote.remoteIdentity.operatingMode === "create_new"
-                ? t.giniSyncOneCreateMode
-                : remote.remoteIdentity.operatingMode === "update_existing"
-                  ? t.giniSyncOneUpdateMode
-                  : t.giniSyncOneBlockedMode}
+              : preview?.operation === "update_variants" || remote.remoteIdentity.operatingMode === "update_variants"
+                ? t.giniSyncOneUpdateVariantsMode
+                : remote.remoteIdentity.operatingMode === "create_new"
+                  ? t.giniSyncOneCreateMode
+                  : remote.remoteIdentity.operatingMode === "update_existing"
+                    ? t.giniSyncOneUpdateMode
+                    : t.giniSyncOneBlockedMode}
           </p>
           <p className="mt-1 text-sm text-brown/70">
             {t.giniSyncOneOrderHistory}: {remote.remoteIdentity.orderHistory || "Unknown"}
           </p>
+          {remote.remoteIdentity.reason ? (
+            <p className="mt-1 text-sm text-brown/70">
+              {t.giniSyncOneBlockReason}: {remote.remoteIdentity.reason}
+              {Array.isArray(remote.resolution?.blockers) && remote.resolution.blockers.length
+                ? ` (${remote.resolution.blockers.join(", ")})`
+                : ""}
+            </p>
+          ) : null}
         </section>
       ) : null}
 
@@ -381,6 +438,59 @@ export default function GiniSyncOneProduct({ t }) {
               </tbody>
             </table>
           </div>
+          {preview.operation === "update_variants" ? (
+            <div className="mt-4 grid gap-2 text-sm text-brown/80">
+              <p>
+                {display(preview.product?.name)} · {display(preview.product?.sku || preview.confirmation?.sku)} · ID{" "}
+                {display(preview.confirmation?.remoteProductId)}
+              </p>
+              <p>
+                {t.giniSyncOneVariantCount}: {display(preview.confirmation?.variantCount)} · {t.giniCommissionPercent}:{" "}
+                {preview.pricing?.noRuleApplies ? "0%" : preview.pricing?.commissionPercentage != null ? `${preview.pricing.commissionPercentage}%` : "—"}
+              </p>
+              <p>
+                {t.giniSyncOneParentPrice}: {money(preview.confirmation?.currentPrice)} → {money(preview.confirmation?.proposedPrice)} ·{" "}
+                {t.giniSyncOneParentStock}: {display(preview.confirmation?.currentStock)} → {display(preview.confirmation?.proposedStock)}
+              </p>
+              <p>
+                {t.giniVisibilityPolicy}: {preview.confirmation?.visibility === 1 || preview.confirmation?.visibility === "1" ? t.giniVisible : t.giniHidden}
+              </p>
+              {preview.upToDate ? <p className="font-semibold text-brown">{t.giniActionUpToDate}</p> : null}
+              {(preview.blockers || []).map((blocker) => (
+                <p key={blocker} className="text-brown/70">
+                  {blocker}
+                </p>
+              ))}
+              <div className="grid gap-3">
+                {(preview.variants || []).map((variant) => (
+                  <article key={variant.giniVariantId || variant.variantId} className="rounded-2xl bg-cream p-3">
+                    <div className="flex flex-wrap items-start gap-3">
+                      {variant.image ? (
+                        <img src={productImg(variant.image)} alt="" className="h-20 w-20 rounded-xl object-cover" />
+                      ) : null}
+                      <div>
+                        <p className="font-semibold">{display(variant.mappedColor)}</p>
+                        <p>
+                          {t.giniSyncOneBrownStoreSku}: {display(variant.brownstoreSku)}
+                        </p>
+                        <p>
+                          {t.giniSyncOneGiniSku}: {display(variant.giniSku)} · ID {display(variant.giniVariantId)}
+                        </p>
+                        <p>
+                          {money(variant.currentPrice)} → {money(variant.proposedPrice)} · {display(variant.currentQuantity)} →{" "}
+                          {display(variant.proposedQuantity)}
+                        </p>
+                        <p>
+                          {t.giniCommissionPercent}: {variant.commissionPercentage != null ? `${variant.commissionPercentage}%` : "—"}
+                          {variant.winningRule?.scope ? ` · ${variant.winningRule.scope}` : ""}
+                        </p>
+                      </div>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </div>
+          ) : null}
           {preview.operation === "create_variants" ? (
             <div className="mt-4 grid gap-2 text-sm text-brown/80">
               <p>
@@ -520,6 +630,25 @@ export default function GiniSyncOneProduct({ t }) {
                 <span>{t.giniSyncOneSecurityAck}</span>
               </label>
             </>
+          ) : preview.operation === "update_variants" ? (
+            <>
+              <label className="mt-2 flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={ackNoCreate} onChange={(event) => setAckNoCreate(event.target.checked)} />
+                <span>{t.giniSyncOneNoCreateAck}</span>
+              </label>
+              <label className="mt-2 flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={ackVisibility} onChange={(event) => setAckVisibility(event.target.checked)} />
+                <span>{t.giniSyncOneVisibilityAck}</span>
+              </label>
+              <label className="mt-2 flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={ackPreserveVariants}
+                  onChange={(event) => setAckPreserveVariants(event.target.checked)}
+                />
+                <span>{t.giniSyncOnePreserveVariantsAck}</span>
+              </label>
+            </>
           ) : preview.operation === "create_new" ? (
             <>
               {preview.requiresBrandReview ? (
@@ -571,11 +700,20 @@ export default function GiniSyncOneProduct({ t }) {
             className={`${BUTTON} mt-4`}
             type="button"
             disabled={!confirmEnabled}
-            hidden={previewConsumed}
+            hidden={previewConsumed || preview.upToDate}
             onClick={() =>
               run(async () => {
                 const data =
-                  preview.operation === "create_variants"
+                  preview.operation === "update_variants"
+                    ? await api.confirmGiniSyncOneUpdateVariants({
+                        previewId: preview.previewId,
+                        confirm: true,
+                        acknowledgeNoCreate: true,
+                        acknowledgeVisibilityUnchanged: true,
+                        acknowledgePreserveVariants: true,
+                        acknowledgeNoCommissionRule: ackNoRule,
+                      })
+                    : preview.operation === "create_variants"
                     ? await api.confirmGiniSyncOneCreateVariants({
                         previewId: preview.previewId,
                         confirm: true,
@@ -629,11 +767,13 @@ export default function GiniSyncOneProduct({ t }) {
               })
             }
           >
-            {preview.operation === "create_variants"
-              ? t.giniSyncOneConfirmCreateVariants
-              : preview.operation === "create_new"
-                ? t.giniSyncOneConfirmCreate
-                : t.giniSyncOneConfirm}
+            {preview.operation === "update_variants"
+              ? t.giniSyncOneConfirmUpdateVariants
+              : preview.operation === "create_variants"
+                ? t.giniSyncOneConfirmCreateVariants
+                : preview.operation === "create_new"
+                  ? t.giniSyncOneConfirmCreate
+                  : t.giniSyncOneConfirm}
           </button>
         </section>
       ) : null}

@@ -37,6 +37,7 @@ function actionLabel(t, action) {
   if (action === "READY_TO_CREATE_SIMPLE") return t.giniActionReadyCreateSimple;
   if (action === "READY_TO_UPDATE_SIMPLE") return t.giniActionReadyUpdateSimple;
   if (action === "READY_TO_CREATE_COLOR_VARIANTS") return t.giniActionReadyCreateColor;
+  if (action === "READY_TO_UPDATE_COLOR_VARIANTS") return t.giniActionReadyUpdateColor;
   if (action === "UP_TO_DATE") return t.giniActionUpToDate;
   if (action === "REMOTE_VERIFICATION_REQUIRED") return t.giniActionRemoteRequired;
   if (action === "UNSUPPORTED_OPERATION") return t.giniActionUnsupported;
@@ -214,6 +215,7 @@ export default function GiniFullSyncPreview({ t }) {
       [t.giniReadyCreateSimple, live.actionCounts?.READY_TO_CREATE_SIMPLE || 0],
       [t.giniReadyUpdateSimple, live.actionCounts?.READY_TO_UPDATE_SIMPLE || 0],
       [t.giniReadyCreateColor, live.actionCounts?.READY_TO_CREATE_COLOR_VARIANTS || 0],
+      [t.giniReadyUpdateColor, live.actionCounts?.READY_TO_UPDATE_COLOR_VARIANTS || 0],
       [t.giniUpToDate, live.actionCounts?.UP_TO_DATE || 0],
       [t.giniBlocked, live.actionCounts?.BLOCKED || 0],
       [t.giniRemoteRequired, live.actionCounts?.REMOTE_VERIFICATION_REQUIRED || 0],
@@ -558,6 +560,7 @@ export default function GiniFullSyncPreview({ t }) {
             <option value="READY_TO_CREATE_SIMPLE">{t.giniActionReadyCreateSimple}</option>
             <option value="READY_TO_UPDATE_SIMPLE">{t.giniActionReadyUpdateSimple}</option>
             <option value="READY_TO_CREATE_COLOR_VARIANTS">{t.giniActionReadyCreateColor}</option>
+            <option value="READY_TO_UPDATE_COLOR_VARIANTS">{t.giniActionReadyUpdateColor}</option>
             <option value="UP_TO_DATE">{t.giniActionUpToDate}</option>
             <option value="BLOCKED">{t.giniActionBlocked}</option>
             <option value="REMOTE_VERIFICATION_REQUIRED">{t.giniActionRemoteRequired}</option>

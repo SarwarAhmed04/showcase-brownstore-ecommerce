@@ -717,6 +717,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  confirmGiniSyncOneUpdateVariants: (body) =>
+    request("/api/admin/platforms/gini/sync-one/confirm-update-variants", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   resumeGiniSyncOneCreateVariants: (body) =>
     request("/api/admin/platforms/gini/sync-one/resume-create-variants", {
       method: "POST",

@@ -88,6 +88,7 @@ export function itemStatusLabel(t, status) {
 export function completedResultLabel(t, row = {}) {
   if (row.status !== "verified_success") return itemStatusLabel(t, row.status);
   if (row.requestedAction === "READY_TO_UPDATE_SIMPLE") return t.giniUpdatedSuccessfully;
+  if (row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS") return t.giniVariantParentsUpdated;
   if (String(row.requestedAction || "").startsWith("READY_TO_CREATE")) return t.giniCreatedSuccessfully;
   return t.giniItemVerifiedSuccess;
 }

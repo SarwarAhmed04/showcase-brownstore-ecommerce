@@ -2,156 +2,17 @@ import { useEffect, useState } from "react";
 import { tName } from "../../i18n";
 import { reasonLabel, StatusBadge } from "./platform/platformUi";
 import { useEscape, useScrollLock } from "../../lib/hooks";
+import {
+  buildOverridePatch,
+  formFromProduct,
+  formatGrouped,
+} from "../../lib/productEditorOverrides";
+
+export { buildOverridePatch, digitsOnly, formatGrouped, parseGrouped } from "../../lib/productEditorOverrides";
 
 const INPUT =
   "w-full rounded-2xl border border-brown/10 bg-white px-4 py-2.5 text-sm font-medium text-brown outline-none ring-tan/40 focus:ring-2";
 const LABEL = "mb-1 block text-xs font-semibold text-brown/50";
-
-export function digitsOnly(value) {
-  return String(value ?? "").replace(/\D/g, "");
-}
-
-export function formatGrouped(value) {
-  const digits = digitsOnly(value);
-  if (!digits) return "";
-  return String(BigInt(digits)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-}
-
-export function parseGrouped(value) {
-  const digits = digitsOnly(value);
-  return digits ? Number(digits) : 0;
-}
-
-function emptyLoc() {
-  return { ku: "", en: "", ar: "" };
-}
-
-function fromLoc(value) {
-  return {
-    ku: String(value?.ku || ""),
-    en: String(value?.en || ""),
-    ar: String(value?.ar || ""),
-  };
-}
-
-function locEqual(a, b) {
-  return (a?.ku || "") === (b?.ku || "") && (a?.en || "") === (b?.en || "") && (a?.ar || "") === (b?.ar || "");
-}
-
-function warrantyFromValue(value) {
-  if (value == null || value === "") return emptyLoc();
-  if (typeof value === "string" || typeof value === "number") {
-    const text = String(value);
-    return { ku: text, en: text, ar: text };
-  }
-  if (typeof value === "object") {
-    if (value.ku || value.en || value.ar) return fromLoc(value);
-    const text = value.value || value.text || value.label || "";
-    if (text !== "") {
-      const s = String(text);
-      return { ku: s, en: s, ar: s };
-    }
-  }
-  return emptyLoc();
-}
-
-function colorText(color) {
-  if (!color) return "";
-  if (typeof color === "string") return color;
-  return color.en || color.ku || color.ar || "";
-}
-
-function toColor(text, previous) {
-  const value = String(text || "").trim();
-  if (previous && typeof previous === "object") {
-    return { ...previous, en: value, ku: previous.ku || value, ar: previous.ar || value };
-  }
-  return { en: value, ku: value, ar: value };
-}
-
-function variantsFromProduct(product) {
-  return (product?.variants || []).map((variant) => ({
-    ...variant,
-    colorText: colorText(variant.color),
-    imageText: (variant.images || []).map((img) => img.url).filter(Boolean).join("\n"),
-    sizes: (variant.sizes || []).map((size) => ({
-      ...size,
-      label: size.size || size.name || size.label || "",
-      stockQuantity: Number(size.stockQuantity) || 0,
-    })),
-  }));
-}
-
-function variantsToPayload(rows) {
-  return rows.map((row) => ({
-    ...row,
-    color: toColor(row.colorText, row.color),
-    images: String(row.imageText || "")
-      .split("\n")
-      .map((url) => url.trim())
-      .filter(Boolean)
-      .map((url, i) => ({ url, isMain: i === 0 })),
-    sizes: (row.sizes || []).map((size) => ({
-      ...size,
-      size: size.label || size.size,
-      stockQuantity: Number(size.stockQuantity) || 0,
-    })),
-  }));
-}
-
-function jsonEqual(a, b) {
-  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-}
-
-export function buildOverridePatch(product, form, { includePrice = true, includeActive = true } = {}) {
-  const source = product.source || {};
-  const patch = {};
-
-  if (form.sku !== (source.sku || source.itemCode || "")) patch.sku = form.sku || null;
-  else patch.sku = null;
-
-  if (includePrice) {
-    const price = parseGrouped(form.price);
-    const discount = parseGrouped(form.discountPrice);
-    const sourcePrice = Number(source.sellingPrice ?? source.price ?? 0);
-    const sourceDiscount = Number(source.discountPrice || 0);
-    patch.price = price !== sourcePrice ? price : null;
-    patch.discountPrice = discount !== sourceDiscount ? discount || null : null;
-  }
-
-  const stock = Number(form.stock);
-  patch.stock = Number(source.stock) === stock ? null : stock;
-  patch.outOfStock = Boolean(form.outOfStock);
-  if (includeActive) {
-    if (form.isActive === Boolean(source.isActive !== false)) patch.isActive = null;
-    else patch.isActive = Boolean(form.isActive);
-  }
-
-  patch.name = locEqual(form.name, source.name) ? null : form.name;
-  patch.description = locEqual(form.description, source.description) ? null : form.description;
-
-  const sourceBrand = fromLoc(source.brand?.name);
-  patch.brand = locEqual(form.brand, sourceBrand) ? null : { ...(source.brand || {}), name: form.brand };
-
-  patch.badge = (form.badge || "") === (source.badge || "") ? null : form.badge || null;
-  const keywords = String(form.keywords || "")
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
-  const sourceKeywords = Array.isArray(source.keyword) ? source.keyword : [];
-  patch.keyword = jsonEqual(keywords, sourceKeywords) ? null : keywords;
-  patch.warranty = locEqual(form.warranty, warrantyFromValue(source.warranty))
-    ? null
-    : form.warranty;
-
-  for (const flag of ["is_featured", "is_new_arrival", "is_best_seller"]) {
-    patch[flag] = Boolean(form[flag]) === Boolean(source[flag]) ? null : Boolean(form[flag]);
-  }
-
-  const nextVariants = variantsToPayload(form.variants || []);
-  patch.variants = jsonEqual(nextVariants, source.variants || product.variants) ? null : nextVariants;
-  return patch;
-}
 
 function LocFields({ value, onChange }) {
   return (
@@ -184,12 +45,15 @@ export default function ProductEditor({
 }) {
   const source = product?.source || {};
   const [form, setForm] = useState(() => formFromProduct(product));
+  const [baseline, setBaseline] = useState(() => formFromProduct(product));
 
   useScrollLock(true);
   useEscape(onClose);
 
   useEffect(() => {
-    setForm(formFromProduct(product));
+    const next = formFromProduct(product);
+    setForm(next);
+    setBaseline(next);
   }, [product]);
 
   if (!product) return null;
@@ -502,7 +366,15 @@ export default function ProductEditor({
             <button
               type="button"
               disabled={busy}
-              onClick={() => onSave(buildOverridePatch(product, form, { includePrice: mode !== "platform", includeActive: mode !== "platform" }))}
+              onClick={() =>
+                onSave(
+                  buildOverridePatch(product, form, {
+                    includePrice: mode !== "platform",
+                    includeActive: mode !== "platform",
+                    baseline,
+                  })
+                )
+              }
               className="ms-auto rounded-full bg-brown px-5 py-2.5 text-sm font-semibold text-cream disabled:opacity-50"
             >
               {t.save}
@@ -512,45 +384,4 @@ export default function ProductEditor({
       </div>
     </div>
   );
-}
-
-function formFromProduct(product) {
-  if (!product) {
-    return {
-      name: emptyLoc(),
-      description: emptyLoc(),
-      sku: "",
-      price: "",
-      discountPrice: "",
-      stock: 0,
-      outOfStock: false,
-      isActive: true,
-      brand: emptyLoc(),
-      badge: "",
-      warranty: emptyLoc(),
-      keywords: "",
-      is_featured: false,
-      is_new_arrival: false,
-      is_best_seller: false,
-      variants: [],
-    };
-  }
-  return {
-    name: fromLoc(product.name),
-    description: fromLoc(product.description),
-    sku: product.sku || "",
-    price: formatGrouped(product.sellingPrice ?? product.price ?? 0),
-    discountPrice: formatGrouped(product.discountPrice || 0),
-    stock: product.stock ?? 0,
-    outOfStock: Boolean(product.outOfStock),
-    isActive: product.isActive !== false,
-    brand: fromLoc(product.brand?.name),
-    badge: product.badge || "",
-    warranty: warrantyFromValue(product.warranty),
-    keywords: Array.isArray(product.keyword) ? product.keyword.join(", ") : "",
-    is_featured: Boolean(product.is_featured),
-    is_new_arrival: Boolean(product.is_new_arrival),
-    is_best_seller: Boolean(product.is_best_seller),
-    variants: variantsFromProduct(product),
-  };
 }

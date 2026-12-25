@@ -365,7 +365,7 @@ describe("Gini sync one product", { concurrency: 1, timeout: 120000 }, () => {
       },
     });
     const variantCheck = await call("POST", "/api/admin/platforms/gini/sync-one/validate", {
-      body: { productId: String(genuine._id) },
+      body: { productId: String(genuine._id), mode: "simple" },
     });
     assert.equal(variantCheck.json.checks.find((row) => row.id === "simple_product").ok, false);
     assert.equal(variantCheck.json.colorMappingRequired, false);

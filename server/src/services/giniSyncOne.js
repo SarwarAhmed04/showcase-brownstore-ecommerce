@@ -26,7 +26,7 @@ import {
   productStock,
 } from "../utils/giniSkuGroups.js";
 import { normalizeGiniSku, productDisplayName, vendorFromProduct } from "../utils/giniSkuMatch.js";
-import { productHasGenuineVariants } from "../utils/giniVariantPlan.js";
+import { classifyProductShape, productHasGenuineVariants } from "../utils/giniVariantPlan.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
 
@@ -364,7 +364,44 @@ function remoteHasGenuineVariants(detail) {
   return variants.length > 0;
 }
 
+export async function validateGiniSyncOneSelected(productId, mode = "") {
+  if (mode === "simple") {
+    return validateGiniSyncOneProduct(productId);
+  }
+  if (mode === "create_variants") {
+    const { validateGiniSyncOneVariantCreate } = await import("./giniSyncOneCreateVariants.js");
+    return validateGiniSyncOneVariantCreate(productId);
+  }
+  if (mode === "update_variants") {
+    const { validateGiniSyncOneVariantUpdate } = await import("./giniSyncOneUpdateVariants.js");
+    return validateGiniSyncOneVariantUpdate(productId);
+  }
+  const product = await loadProduct(productId);
+  if (classifyProductShape(product) === "color_only") {
+    const identity = await (await import("../models/GiniProductIdentity.js")).GiniProductIdentity.findOne({
+      brownstoreProductId: String(product._id),
+    }).lean();
+    if (identity?.giniProductId) {
+      const { validateGiniSyncOneVariantUpdate } = await import("./giniSyncOneUpdateVariants.js");
+      return validateGiniSyncOneVariantUpdate(productId);
+    }
+    const { validateGiniSyncOneVariantCreate } = await import("./giniSyncOneCreateVariants.js");
+    return validateGiniSyncOneVariantCreate(productId);
+  }
+  return validateGiniSyncOneProduct(productId);
+}
+
 export async function verifyGiniSyncOneRemote(productId) {
+  const product = await loadProduct(productId);
+  if (classifyProductShape(product) === "color_only") {
+    const { verifyGiniSyncOneVariantUpdateRemote } = await import("./giniSyncOneUpdateVariants.js");
+    const identity = await (await import("../models/GiniProductIdentity.js")).GiniProductIdentity.findOne({
+      brownstoreProductId: String(product._id),
+    }).lean();
+    if (identity?.giniProductId) {
+      return verifyGiniSyncOneVariantUpdateRemote(productId);
+    }
+  }
   const local = await validateGiniSyncOneProduct(productId);
   const credentials = await resolveGiniCredentials();
   const sku = local.sku;
@@ -616,6 +653,10 @@ async function buildFingerprint(local, remote) {
 export async function previewGiniSyncOneProduct(productId, administrator = {}, options = {}) {
   const verified = await verifyGiniSyncOneRemote(productId);
   const requestedMode = options.mode || verified.remoteIdentity?.operatingMode || "blocked";
+  if (requestedMode === "update_variants") {
+    const { previewGiniSyncOneUpdateVariants } = await import("./giniSyncOneUpdateVariants.js");
+    return previewGiniSyncOneUpdateVariants(productId, administrator);
+  }
   if (requestedMode === "create_variants") {
     const { previewGiniSyncOneCreateVariants } = await import("./giniSyncOneCreateVariants.js");
     return previewGiniSyncOneCreateVariants(productId, administrator, options);

@@ -438,7 +438,7 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
     assert.equal(listed.json.products[0].variantPreview.approvedSkus.includes("JR-PBF27-BLUE"), true);
   });
 
-  it("never marks existing remote variant updates as ready", async () => {
+  it("blocks incomplete existing remote variant identities instead of recreating them", async () => {
     await connectMerchant();
     const product = await createColorProduct();
     await mapCollection();
@@ -455,7 +455,8 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
       },
     ];
     const { listed } = await generateAndWait();
-    assert.equal(listed.json.products[0].proposedAction, "UNSUPPORTED_OPERATION");
+    assert.equal(listed.json.products[0].proposedAction, "BLOCKED");
+    assert.notEqual(listed.json.products[0].proposedAction, "READY_TO_CREATE_COLOR_VARIANTS");
   });
 
   it("marks genuine color and size products as unsupported", async () => {
@@ -817,19 +818,26 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
     assert.equal(updated.visibilityChangeProposed, false);
   });
 
-  it("does not recreate JR-PBF27 and blocks unsupported existing variant updates", async () => {
+  it("does not recreate JR-PBF27 and classifies a verified existing color-only product as up to date", async () => {
     await connectMerchant();
     const product = await createColorProduct();
     await mapCollection();
     await mapColorReady(product);
+    await Commission.create({
+      partner: "gini",
+      scope: "collection",
+      targetId: "col-1",
+      percentage: 25,
+      isActive: true,
+    });
     await GiniProductIdentity.create({
       merchantId: "6249",
       brownstoreProductId: String(product._id),
       giniProductId: "698813",
       sku: "JR-PBF27",
       variants: [
-        { brownstoreVariantId: "var-blue", brownstoreSizeId: "size-blue", giniVariantId: "180795", sku: "JR-PBF27-BLUE", mappedColor: "Blue" },
-        { brownstoreVariantId: "var-black", brownstoreSizeId: "size-black", giniVariantId: "180796", sku: "JR-PBF27-BLACK", mappedColor: "Black" },
+        { brownstoreVariantId: "var-blue", brownstoreSizeId: "size-blue", giniVariantId: "180795", sku: "JR-PBF27-BLUE", colorKey: colorKeyFromColor({ en: "Blue" }), mappedColor: "Blue" },
+        { brownstoreVariantId: "var-black", brownstoreSizeId: "size-black", giniVariantId: "180796", sku: "JR-PBF27-BLACK", colorKey: colorKeyFromColor({ en: "Black" }), mappedColor: "Black" },
       ],
     });
     remoteProducts = [
@@ -840,18 +848,34 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
         price: 37500,
         quantity: 20,
         is_visible: 0,
+        security_stock: 1,
+        category_id: 3,
+        subcategory_id: 101,
         variants: [
-          { id: 180795, sku: "JR-PBF27-BLUE", quantity: 10 },
-          { id: 180796, sku: "JR-PBF27-BLACK", quantity: 10 },
+          {
+            id: 180795,
+            sku: "JR-PBF27-BLUE",
+            price: 37500,
+            quantity: 10,
+            image: "https://cdn.example/blue.webp",
+            attributes: [{ name: "Color", value: "Blue", product_attribute_id: 3696 }],
+          },
+          {
+            id: 180796,
+            sku: "JR-PBF27-BLACK",
+            price: 37500,
+            quantity: 10,
+            image: "https://cdn.example/black.webp",
+            attributes: [{ name: "Color", value: "Black", product_attribute_id: 3696 }],
+          },
         ],
       },
     ];
     const { listed } = await generateAndWait();
     const row = listed.json.products[0];
-    assert.equal(row.proposedAction, "UNSUPPORTED_OPERATION");
+    assert.equal(row.proposedAction, "UP_TO_DATE");
     assert.notEqual(row.proposedAction, "READY_TO_CREATE_COLOR_VARIANTS");
     assert.equal(row.remoteGiniId, "698813");
-    assert.equal(row.blockers.includes("existing_remote_variant_update"), true);
     assert.equal((row.variantPreview.remoteVariants || []).map((item) => item.id).sort().join(","), "180795,180796");
     assert.equal(row.visibilityChangeProposed, false);
   });

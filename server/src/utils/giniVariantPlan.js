@@ -48,7 +48,19 @@ export function localizedLabels(value) {
 export function colorKeyFromColor(color) {
   const labels = localizedLabels(color);
   if (!labels.en && !labels.ku && !labels.ar) return "";
-  return [labels.en, labels.ku, labels.ar].map((item) => item.toLowerCase()).join("|");
+  const en = labels.en.toLowerCase();
+  const ku = labels.ku.toLowerCase();
+  const ar = labels.ar.toLowerCase();
+  // Empty translations, or translations copied from English by the product editor,
+  // must keep the same durable key as the original IBSHER color.
+  const canonKu = !ku || (en && ku === en) ? "" : ku;
+  const canonAr = !ar || (en && ar === en) ? "" : ar;
+  return [en, canonKu, canonAr].join("|");
+}
+
+export function canonicalColorKey(colorKey) {
+  const [en = "", ku = "", ar = ""] = String(colorKey || "").split("|");
+  return colorKeyFromColor({ en, ku, ar });
 }
 
 export function sizeKeyFromSize(size) {

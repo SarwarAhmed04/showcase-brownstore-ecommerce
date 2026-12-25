@@ -494,9 +494,9 @@ describe("Gini create one color-only variant product", { concurrency: 1, timeout
     const remote = await call("POST", "/api/admin/platforms/gini/sync-one/verify-remote", {
       body: { productId: String(product._id) },
     });
-    assert.equal(remote.json.remoteIdentity.operatingMode, "blocked");
-    assert.equal(remote.json.remoteIdentity.status, "remote_variants");
-    assert.equal(remote.json.remoteIdentity.updateBlocked, true);
+    assert.equal(remote.json.remoteIdentity.operatingMode, "update_variants");
+    assert.equal(remote.json.remoteIdentity.verified, true);
+    assert.equal(remote.json.remoteIdentity.remoteProductId, "9101");
     const again = await previewReady(product);
     assert.equal(again.json.blocked, true);
     assert.ok(again.json.checks.some((check) => check.reason === "already_created" || check.id === "parent_sku_absent"));
@@ -684,7 +684,7 @@ describe("Gini create one color-only variant product", { concurrency: 1, timeout
     const product = await createColorProduct();
     await mapReady(product);
     const simple = await call("POST", "/api/admin/platforms/gini/sync-one/validate", {
-      body: { productId: String(product._id) },
+      body: { productId: String(product._id), mode: "simple" },
     });
     assert.equal(simple.json.blocked, true);
     assert.ok(simple.json.checks.some((check) => check.reason === "genuine_variants"));

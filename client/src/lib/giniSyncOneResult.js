@@ -24,6 +24,7 @@ export function syncOneResultTitle(result, preview, t) {
   if (!isVerifiedSyncOneSuccess(result)) return t.giniSyncOneResult;
   const operation = resolveSyncOneOperation(result, preview);
   if (operation === "create_variants") return t.giniSyncOneCreatedWithVariantsSuccess;
+  if (operation === "update_variants") return t.giniSyncOneUpdatedWithVariantsSuccess;
   if (operation === "create_new") return t.giniSyncOneCreatedSuccess;
   return t.giniSyncOneUpdatedSuccess;
 }
@@ -40,6 +41,17 @@ export function syncOneVariantCount(result, preview) {
 export function confirmationSummary(preview, t) {
   const confirmation = preview?.confirmation;
   if (!confirmation) return "";
+  if (preview.operation === "update_variants") {
+    return [
+      displayValue(confirmation.merchantName),
+      displayValue(confirmation.brownstoreName),
+      displayValue(confirmation.remoteProductId),
+      displayValue(confirmation.sku),
+      displayValue(confirmation.variantCount),
+      `${moneyValue(confirmation.currentPrice)} → ${moneyValue(confirmation.proposedPrice)}`,
+      `${moneyValue(confirmation.currentStock)} → ${moneyValue(confirmation.proposedStock)}`,
+    ].join(" · ");
+  }
   if (preview.operation === "create_variants") {
     const minPrice = confirmation.variantMinPrice ?? confirmation.parentPrice;
     const maxPrice = confirmation.variantMaxPrice ?? confirmation.parentPrice;

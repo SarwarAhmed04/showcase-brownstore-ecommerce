@@ -24,7 +24,12 @@ import {
   validateGiniSku,
   validateVariantImage,
 } from "../utils/giniVariantPlan.js";
-import { GiniClientError, giniGetProduct, giniListProductVariants, giniListProducts } from "./giniClient.js";
+import { GiniClientError, giniGetProduct, giniListProducts } from "./giniClient.js";
+import {
+  listAllGiniProductVariants,
+  parentDerivedFromVariants,
+  resolveExistingColorVariantIdentities,
+} from "./giniVariantIdentity.js";
 import { loadBrownstoreCollections } from "./giniCollectionMapping.js";
 import {
   collectionEligibility,
@@ -40,6 +45,7 @@ export const PROPOSED_ACTIONS = [
   "READY_TO_CREATE_SIMPLE",
   "READY_TO_UPDATE_SIMPLE",
   "READY_TO_CREATE_COLOR_VARIANTS",
+  "READY_TO_UPDATE_COLOR_VARIANTS",
   "UP_TO_DATE",
   "BLOCKED",
   "REMOTE_VERIFICATION_REQUIRED",
@@ -596,8 +602,16 @@ export function evaluateLocalReadiness(product, context) {
     sellingPrice: pricing.sellingPrice,
     commissionRule: pricing.winningRule,
     commissionPercentage: pricing.commissionPercentage,
-    proposedPrice: pricing.finalPrice,
-    proposedStock: Number.isFinite(Number(stock)) ? Number(stock) : null,
+    proposedPrice:
+      productType === "color_only" && variantRows.length
+        ? parentDerivedFromVariants(variantRows).price
+        : pricing.finalPrice,
+    proposedStock:
+      productType === "color_only" && variantRows.length
+        ? parentDerivedFromVariants(variantRows).quantity
+        : Number.isFinite(Number(stock))
+          ? Number(stock)
+          : null,
     remotePrice: null,
     priceDifference: null,
     remoteStock: null,
@@ -872,12 +886,9 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
   }
 
   let remoteVariants = Array.isArray(detail?.variants) ? detail.variants : [];
-  if (detail && result.productType !== "simple" && !Array.isArray(detail.variants)) {
+  if (detail && result.productType !== "simple") {
     try {
-      const listedVariants = await readOnlyGet(() =>
-        giniListProductVariants({ ...credentials, timeoutMs: 15000 }, String(detail.id || remoteId))
-      );
-      remoteVariants = remoteListFrom(listedVariants.json);
+      remoteVariants = await readOnlyGet(() => listAllGiniProductVariants(credentials, String(detail.id || remoteId)));
     } catch (err) {
       return {
         remoteVerificationState: "remote_lookup_failed",
@@ -978,7 +989,24 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
 
   const blockers = [...(result.blockers || [])];
   let proposedAction = result.proposedAction;
-  if (result.productType !== "simple" || remoteHasVariants) {
+  let identityResolution = null;
+  if (result.productType === "color_only" && remoteHasVariants) {
+    identityResolution = resolveExistingColorVariantIdentities({
+      identity,
+      parentSku: sku,
+      remoteParent: detail,
+      sourceRows: result.variantPreview?.rows || [],
+      remoteVariants,
+    });
+    if (!result.localEligible || !identityResolution.ok) {
+      proposedAction = "BLOCKED";
+      blockers.push(...identityResolution.blockers);
+      if (!identity) blockers.push("missing_parent_identity");
+    } else {
+      const unchanged = identityResolution.rows.every((row) => !row.changed);
+      proposedAction = unchanged ? "UP_TO_DATE" : "READY_TO_UPDATE_COLOR_VARIANTS";
+    }
+  } else if (result.productType !== "simple" || remoteHasVariants) {
     proposedAction = "UNSUPPORTED_OPERATION";
     blockers.push(remoteHasVariants ? "existing_remote_variant_update" : "unsupported_variant_structure");
   } else if (!result.localEligible) {
@@ -995,9 +1023,17 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
         remoteVariants: remoteVariants.map((row) => ({
           id: String(row.id || ""),
           sku: row.sku || "",
+          price: row.price ?? null,
           quantity: row.quantity ?? null,
+          image: row.image || "",
         })),
-        exclusionReason: remoteHasVariants ? "existing_remote_variant_update" : result.variantPreview.exclusionReason || "",
+        resolvedVariants: identityResolution?.rows || [],
+        exclusionReason:
+          proposedAction === "UNSUPPORTED_OPERATION"
+            ? remoteHasVariants
+              ? "existing_remote_variant_update"
+              : result.variantPreview.exclusionReason || ""
+            : "",
       }
     : result.variantPreview;
 

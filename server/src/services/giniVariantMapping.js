@@ -14,6 +14,7 @@ import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { collectProductSkuEntries, effectiveParentSku, productVariants } from "../utils/giniSkuGroups.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import {
+  canonicalColorKey,
   colorKeyFromColor,
   colorSwatch,
   localizedLabels,
@@ -581,7 +582,15 @@ export async function loadEligibilityContext(merchantId) {
     groupsByKey: new Map(groups.map((row) => [row.groupKey, row])),
     vendorByKey: new Map(vendorMappings.map((row) => [row.groupKey, row])),
     collectionById: new Map(collectionMappings.map((row) => [row.brownCollectionId, row])),
-    colorByKey: new Map(colorMappings.map((row) => [row.colorKey, row])),
+    colorByKey: (() => {
+      const colorByKey = new Map();
+      for (const row of colorMappings) {
+        colorByKey.set(row.colorKey, row);
+        const canon = canonicalColorKey(row.colorKey);
+        if (canon && !colorByKey.has(canon)) colorByKey.set(canon, row);
+      }
+      return colorByKey;
+    })(),
     sizeByKey: new Map(sizeMappings.map((row) => [row.sizeKey, row])),
     skuByIdentity: new Map(skuRows.map((row) => [`${row.productId}:${row.variantId}:${row.sizeId}`, row])),
     assignments: new Map(skuRows.map((row) => [`${row.productId}:${row.variantId}`, row])),

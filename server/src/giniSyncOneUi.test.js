@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { describe, it } from "node:test";
 import {
   confirmationSummary,
@@ -15,6 +16,7 @@ const t = {
   giniSyncOneCreatedSuccess: "Product Created Successfully",
   giniSyncOneUpdatedSuccess: "Product Updated Successfully",
   giniSyncOneCreatedWithVariantsSuccess: "Product Created With Variants Successfully",
+  giniSyncOneUpdatedWithVariantsSuccess: "Product With Variants Updated Successfully",
   giniSyncOneHidden: "Hidden",
   giniSyncOneHistoryCompleted: "Completed",
   giniSyncOneHistoryConsumed: "Consumed",
@@ -28,6 +30,17 @@ describe("Gini Sync One result and confirmation rendering", () => {
       t
     );
     assert.equal(title, "Product Created With Variants Successfully");
+  });
+
+  it("shows the variant update success title only for verified variant updates", () => {
+    assert.equal(
+      syncOneResultTitle(
+        { status: "verified_success", verified: true, operation: "update_variants" },
+        { operation: "update_variants" },
+        t
+      ),
+      "Product With Variants Updated Successfully"
+    );
   });
 
   it("keeps simple create and update success titles unchanged", () => {
@@ -128,5 +141,12 @@ describe("Gini Sync One result and confirmation rendering", () => {
       attemptHistoryStatus({ requestStatus: "ready_for_confirmation", displayStatus: "ready_for_confirmation" }, t),
       "ready_for_confirmation"
     );
+  });
+
+  it("shows the exact remote blocking reason instead of only the generic blocked message", () => {
+    const source = fs.readFileSync(new URL("../../client/src/components/admin/platform/GiniSyncOneProduct.jsx", import.meta.url), "utf8");
+    assert.match(source, /giniSyncOneBlockReason/);
+    assert.match(source, /remote\.remoteIdentity\.reason/);
+    assert.match(source, /operatingMode !== "update_variants"/);
   });
 });
