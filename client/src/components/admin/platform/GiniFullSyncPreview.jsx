@@ -720,7 +720,7 @@ export default function GiniFullSyncPreview({ t }) {
           {detail.variantPreview ? (
             <div className="mt-4 overflow-x-auto">
               <p className="text-sm font-semibold text-brown">
-                {detail.variantPreview.parentSku} · {detail.variantPreview.variantCount} · {detail.variantPreview.totalStock}
+                {detail.variantPreview.parentSku} · {t.giniSellableVariants}: {detail.variantPreview.variantCount} · {t.giniTotalStock}: {detail.variantPreview.totalStock}
               </p>
               <table className="mt-3 min-w-full text-sm">
                 <thead>

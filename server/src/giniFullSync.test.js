@@ -600,6 +600,171 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
     assert.equal(smaller.json.preview.selectedCount, 5);
   });
 
+  it("executes a mixed five-product batch and excludes UP_TO_DATE products", async () => {
+    await connectMerchant();
+    await recordBackup();
+    const simpleCreate = await createProduct({ ibsherId: "MIX-CREATE", extras: { stock: 6 } });
+    const zeroCreate = await createProduct({ ibsherId: "MIX-ZERO", extras: { stock: 0 } });
+    const simpleUpdate = await createProduct({ ibsherId: "MIX-UPDATE", extras: { stock: 4 } });
+    const colorCreate = await createColorProduct({ ibsherId: "mix-color-create", itemCode: "MIX-COLOR-CREATE" });
+    const colorUpdate = await createColorProduct({ ibsherId: "mix-color-update", itemCode: "MIX-COLOR-UPDATE" });
+    const upToDate = await createProduct({ ibsherId: "MIX-CURRENT", extras: { stock: 3 } });
+    await Product.updateOne(
+      { _id: colorCreate._id },
+      {
+        $set: {
+          variants: [
+            {
+              _id: "mix-create-blue",
+              color: { en: "Blue" },
+              images: [{ url: "https://cdn.ibsher.com/uploads/products/blue.png", isMain: true }],
+              sizes: [{ _id: "mix-create-blue-size", size: "small", stockQuantity: 10 }],
+            },
+            {
+              _id: "mix-create-black",
+              color: { en: "Black" },
+              images: [{ url: "https://cdn.ibsher.com/uploads/products/black.png", isMain: true }],
+              sizes: [{ _id: "mix-create-black-size", size: "small", stockQuantity: 10 }],
+            },
+          ],
+        },
+      }
+    );
+    await Product.updateOne(
+      { _id: colorUpdate._id },
+      {
+        $set: {
+          variants: [
+            {
+              _id: "mix-update-blue",
+              color: { en: "Blue" },
+              images: [{ url: "https://cdn.ibsher.com/uploads/products/blue.png", isMain: true }],
+              sizes: [{ _id: "mix-update-blue-size", size: "small", stockQuantity: 10 }],
+            },
+            {
+              _id: "mix-update-black",
+              color: { en: "Black" },
+              images: [{ url: "https://cdn.ibsher.com/uploads/products/black.png", isMain: true }],
+              sizes: [{ _id: "mix-update-black-size", size: "small", stockQuantity: 10 }],
+            },
+          ],
+        },
+      }
+    );
+    await mapCollection();
+    await mapColorReady(colorCreate);
+    await mapColorReady(colorUpdate);
+    await GiniVariantSku.deleteMany({ productId: { $in: [String(colorCreate._id), String(colorUpdate._id)] } });
+    await GiniVariantSku.create([
+      { merchantId: "6249", platform: "gini", productId: String(colorCreate._id), variantId: "mix-create-blue", sizeId: "mix-create-blue-size", candidateSku: "MIX-COLOR-CREATE-BLUE", approvedSku: "MIX-COLOR-CREATE-BLUE", status: "approved" },
+      { merchantId: "6249", platform: "gini", productId: String(colorCreate._id), variantId: "mix-create-black", sizeId: "mix-create-black-size", candidateSku: "MIX-COLOR-CREATE-BLACK", approvedSku: "MIX-COLOR-CREATE-BLACK", status: "approved" },
+      { merchantId: "6249", platform: "gini", productId: String(colorUpdate._id), variantId: "mix-update-blue", sizeId: "mix-update-blue-size", candidateSku: "MIX-COLOR-UPDATE-BLUE", approvedSku: "MIX-COLOR-UPDATE-BLUE", status: "approved" },
+      { merchantId: "6249", platform: "gini", productId: String(colorUpdate._id), variantId: "mix-update-black", sizeId: "mix-update-black-size", candidateSku: "MIX-COLOR-UPDATE-BLACK", approvedSku: "MIX-COLOR-UPDATE-BLACK", status: "approved" },
+    ]);
+    await GiniProductIdentity.create({
+      merchantId: "6249",
+      brownstoreProductId: String(colorUpdate._id),
+      giniProductId: "77021",
+      sku: "MIX-COLOR-UPDATE",
+      variants: [
+        { brownstoreVariantId: "mix-update-blue", brownstoreSizeId: "mix-update-blue-size", giniVariantId: "88021", sku: "MIX-COLOR-UPDATE-BLUE", colorKey: colorKeyFromColor({ en: "Blue" }), mappedColor: "Blue" },
+        { brownstoreVariantId: "mix-update-black", brownstoreSizeId: "mix-update-black-size", giniVariantId: "88022", sku: "MIX-COLOR-UPDATE-BLACK", colorKey: colorKeyFromColor({ en: "Black" }), mappedColor: "Black" },
+      ],
+    });
+    remoteProducts = [
+      {
+        id: 601,
+        sku: "MIX-UPDATE",
+        name: "MIX-UPDATE",
+        description: "Local description",
+        price: 1,
+        quantity: 1,
+        is_visible: 0,
+        category_id: 3,
+        subcategory_id: 12,
+        variants: [],
+      },
+      {
+        id: 77021,
+        sku: "MIX-COLOR-UPDATE",
+        name: "Power Bank",
+        price: 25000,
+        quantity: 8,
+        is_visible: 0,
+        security_stock: 1,
+        category_id: 3,
+        subcategory_id: 12,
+        variants: [
+          {
+            id: 88021,
+            sku: "MIX-COLOR-UPDATE-BLUE",
+            price: 25000,
+            quantity: 3,
+            image: "https://cdn.example/blue.webp",
+            attributes: [{ name: "Color", value: "Blue", product_attribute_id: 3696 }],
+          },
+          {
+            id: 88022,
+            sku: "MIX-COLOR-UPDATE-BLACK",
+            price: 25000,
+            quantity: 5,
+            image: "https://cdn.example/black.webp",
+            attributes: [{ name: "Color", value: "Black", product_attribute_id: 3696 }],
+          },
+        ],
+      },
+      {
+        id: 602,
+        sku: "MIX-CURRENT",
+        name: "MIX-CURRENT",
+        description: "Local description",
+        price: 100000,
+        quantity: 3,
+        is_visible: 1,
+        category_id: 3,
+        subcategory_id: 12,
+        variants: [],
+      },
+    ];
+    const listed = await generatePreview();
+    const bySku = Object.fromEntries(listed.json.products.map((row) => [row.sku, row]));
+    assert.equal(bySku["MIX-CREATE"].proposedAction, "READY_TO_CREATE_SIMPLE");
+    assert.equal(bySku["MIX-ZERO"].proposedAction, "READY_TO_CREATE_SIMPLE");
+    assert.equal(bySku["MIX-ZERO"].proposedStock, 0);
+    assert.equal(bySku["MIX-UPDATE"].proposedAction, "READY_TO_UPDATE_SIMPLE");
+    assert.equal(bySku["MIX-COLOR-CREATE"].proposedAction, "READY_TO_CREATE_COLOR_VARIANTS");
+    assert.equal(bySku["MIX-COLOR-UPDATE"].proposedAction, "READY_TO_UPDATE_COLOR_VARIANTS");
+    assert.equal(bySku["MIX-CURRENT"].proposedAction, "UP_TO_DATE");
+    const excluded = await prepareSelected([String(upToDate._id)]);
+    assert.equal(excluded.status, 409);
+    const prepared = await prepareSelected([
+      String(simpleCreate._id),
+      String(zeroCreate._id),
+      String(simpleUpdate._id),
+      String(colorCreate._id),
+      String(colorUpdate._id),
+    ]);
+    assert.equal(prepared.status, 200);
+    assert.equal(prepared.json.preview.selectedCount, 5);
+    const confirmed = await confirmPrepared(prepared);
+    assert.equal(confirmed.status, 202);
+    await waitForGiniFullSyncWorker();
+    const status = await call("GET", "/api/admin/platforms/gini/full-sync");
+    assert.equal(status.json.createdSuccessCount, 2);
+    assert.equal(status.json.updatedSuccessCount, 1);
+    assert.equal(status.json.variantParentsCreatedCount, 1);
+    assert.equal(status.json.variantParentsUpdatedCount, 1);
+    assert.equal(remoteProducts.find((row) => row.sku === "MIX-CREATE").is_visible, 0);
+    assert.equal(remoteProducts.find((row) => row.sku === "MIX-ZERO").quantity, 0);
+    assert.equal(remoteProducts.find((row) => row.sku === "MIX-ZERO").is_visible, 0);
+    assert.equal(remoteProducts.find((row) => row.sku === "MIX-UPDATE").is_visible, 0);
+    assert.equal(remoteProducts.find((row) => row.sku === "MIX-COLOR-UPDATE").id, 77021);
+    assert.equal(remoteProducts.find((row) => row.sku === "MIX-COLOR-UPDATE").variants[0].id, 88021);
+    assert.equal(remoteProducts.find((row) => row.sku === "MIX-CURRENT").price, 100000);
+    assert.equal(remoteProducts.find((row) => row.sku === "MIX-CURRENT").quantity, 3);
+    assert.equal(remoteProducts.find((row) => row.sku === "MIX-CURRENT").is_visible, 1);
+  });
+
   it("rejects expired and consumed confirmations and requires a verified backup", async () => {
     await connectMerchant();
     const product = await createProduct({ ibsherId: "SYNC-1" });

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { describe, it } from "node:test";
 import {
   codeLabel,
@@ -94,5 +95,15 @@ describe("Gini Full Sync confirmation and visibility display", () => {
     );
     assert.equal(recoveryRequired({ id: "job-2", status: "failed", pendingCount: 1, reconciliationRequiredCount: 1 }), true);
     assert.equal(retryFailedAvailable({ id: "job-3", status: "failed", failedCount: 1 }), true);
+  });
+
+  it("labels Full Sync Preview variant counters as sellable variants and total stock", () => {
+    const source = fs.readFileSync(
+      new URL("../../client/src/components/admin/platform/GiniFullSyncPreview.jsx", import.meta.url),
+      "utf8"
+    );
+    assert.match(source, /t\.giniSellableVariants\}: \{detail\.variantPreview\.variantCount\}/);
+    assert.match(source, /t\.giniTotalStock\}: \{detail\.variantPreview\.totalStock\}/);
+    assert.doesNotMatch(source, /parentSku\} · \{detail\.variantPreview\.variantCount\} · \{detail\.variantPreview\.totalStock\}/);
   });
 });
