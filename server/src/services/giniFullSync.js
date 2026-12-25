@@ -291,6 +291,7 @@ function publicJob(job, extras = {}) {
     childVariantsCreatedCount: job.childVariantsCreatedCount || 0,
     variantParentsUpdatedCount: job.variantParentsUpdatedCount || 0,
     childVariantsUpdatedCount: job.childVariantsUpdatedCount || 0,
+    childVariantsUnchangedCount: job.childVariantsUnchangedCount || 0,
     variantParentUpdateCount: job.variantParentUpdateCount || 0,
     alreadyUpToDateCount: job.alreadyUpToDateCount || 0,
     skippedCount: job.skippedCount || 0,
@@ -368,17 +369,55 @@ function publicItem(row) {
     attempts: row.attempts || 0,
     verifiedRemoteId: row.verifiedRemoteId || "",
     verifiedVariantIds: row.verifiedVariantIds || [],
+    updatedVariantIds: row.updatedVariantIds || [],
+    unchangedVariantIds: row.unchangedVariantIds || [],
     errorMessage: row.errorMessage || "",
     startedAt: row.startedAt,
     finishedAt: row.finishedAt,
   };
 }
 
+function uniqueIds(list) {
+  return [...new Set((list || []).map((value) => String(value || "")).filter(Boolean))];
+}
+
+function mutationEvidenceFromItem(row) {
+  if (Array.isArray(row.updatedVariantIds) || Array.isArray(row.unchangedVariantIds)) {
+    return {
+      complete: true,
+      updatedVariantIds: uniqueIds(row.updatedVariantIds),
+      unchangedVariantIds: uniqueIds(row.unchangedVariantIds),
+    };
+  }
+  const evidence = row.verificationEvidence || {};
+  const checks = evidence.checks?.variants || [];
+  if (Array.isArray(evidence.applied) || checks.length) {
+    return { complete: true, ...variantMutationIds({ updatedVariantIds: [] }, evidence, row.verifiedVariantIds || []) };
+  }
+  return { complete: false, updatedVariantIds: [], unchangedVariantIds: [] };
+}
+
+function variantMutationIds(item, evidence = {}, verifiedIds = []) {
+  const applied = uniqueIds((evidence.applied || []).map((row) => row.variant_id || row.giniVariantId || row.id));
+  const checks = evidence.checks?.variants || [];
+  const verifiedOk = uniqueIds(
+    checks.filter((row) => row.found !== false && row.priceOk !== false && row.quantityOk !== false).map((row) => row.giniVariantId || row.id)
+  );
+  const identities = uniqueIds(verifiedIds.length ? verifiedIds : checks.map((row) => row.giniVariantId || row.id));
+  const newlyUpdated = applied.filter((id) => (verifiedOk.length ? verifiedOk.includes(id) : identities.includes(id) || !identities.length));
+  const updatedVariantIds = uniqueIds([...(item.updatedVariantIds || []), ...newlyUpdated]);
+  const unchangedVariantIds = identities.filter((id) => !updatedVariantIds.includes(id));
+  return { updatedVariantIds, unchangedVariantIds };
+}
+
 async function recountJob(jobId) {
   const match = { jobId: String(jobId) };
+  const job = await GiniFullSyncJob.findById(jobId).lean();
   const rows = await GiniFullSyncItem.aggregate([{ $match: match }, { $group: { _id: "$status", count: { $sum: 1 } } }]);
   const counts = Object.fromEntries(rows.map((row) => [row._id, row.count]));
-  const items = await GiniFullSyncItem.find(match).select("status requestedAction verifiedVariantIds reason").lean();
+  const items = await GiniFullSyncItem.find(match)
+    .select("status requestedAction verifiedVariantIds updatedVariantIds unchangedVariantIds verificationEvidence reason")
+    .lean();
   const createdSuccessCount = items.filter(
     (row) => row.status === "verified_success" && row.requestedAction === "READY_TO_CREATE_SIMPLE"
   ).length;
@@ -394,9 +433,18 @@ async function recountJob(jobId) {
   const variantParentsUpdatedCount = items.filter(
     (row) => row.status === "verified_success" && row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
   ).length;
-  const childVariantsUpdatedCount = items
-    .filter((row) => row.status === "verified_success" && row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS")
-    .reduce((sum, row) => sum + (row.verifiedVariantIds || []).length, 0);
+  const updateItems = items.filter((row) => row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS");
+  const relevantUpdateItems = updateItems.filter(
+    (row) => ["verified_success", "partial_failure"].includes(row.status) || row.reason === "already_up_to_date"
+  );
+  const historicalIncomplete =
+    Boolean(job && isTerminalJobStatus(job.status)) && relevantUpdateItems.some((row) => !mutationEvidenceFromItem(row).complete);
+  const childVariantsUpdatedCount = historicalIncomplete
+    ? job.childVariantsUpdatedCount || 0
+    : relevantUpdateItems.reduce((sum, row) => sum + mutationEvidenceFromItem(row).updatedVariantIds.length, 0);
+  const childVariantsUnchangedCount = historicalIncomplete
+    ? job.childVariantsUnchangedCount || 0
+    : relevantUpdateItems.reduce((sum, row) => sum + mutationEvidenceFromItem(row).unchangedVariantIds.length, 0);
   const alreadyUpToDateCount = items.filter((row) => row.reason === "already_up_to_date").length;
   const patch = {
     pendingCount: counts.pending || 0,
@@ -407,6 +455,7 @@ async function recountJob(jobId) {
     childVariantsCreatedCount,
     variantParentsUpdatedCount,
     childVariantsUpdatedCount,
+    childVariantsUnchangedCount,
     alreadyUpToDateCount,
     skippedCount: counts.skipped || 0,
     blockedItemCount: counts.blocked || 0,
@@ -1084,19 +1133,39 @@ function mapSyncOneResult(item, executed) {
   const result = executed.result || {};
   const status = result.status || "";
   if (status === "verified_success" && result.verified) {
+    const verifiedVariantIds = (result.evidence?.checks?.variants || result.attempt?.verificationEvidence?.checks?.variants || []).map(
+      (row) => String(row.giniVariantId || row.id || "")
+    );
+    const evidence = result.evidence || result.attempt?.verificationEvidence || {};
+    const mutations =
+      item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
+        ? variantMutationIds(item, evidence, verifiedVariantIds)
+        : { updatedVariantIds: item.updatedVariantIds, unchangedVariantIds: item.unchangedVariantIds };
     return {
       status: "verified_success",
       reason: "verified",
       verifiedRemoteId: result.remoteProductId || result.attempt?.remoteProductId || "",
-      verifiedVariantIds: (result.evidence?.checks?.variants || result.attempt?.verificationEvidence?.checks?.variants || []).map(
-        (row) => String(row.giniVariantId || row.id || "")
-      ),
+      verifiedVariantIds,
+      ...mutations,
       syncOneAttemptId: result.attempt?.id || "",
-      verificationEvidence: result.evidence || result.attempt?.verificationEvidence || {},
+      verificationEvidence: evidence,
     };
   }
   if (["partial_failure"].includes(status)) {
-    return { status: "partial_failure", reason: result.attempt?.errorMessage || "partial_failure", syncOneAttemptId: result.attempt?.id || "" };
+    const evidence = result.evidence || result.attempt?.verificationEvidence || {};
+    const verifiedVariantIds = (evidence.checks?.variants || []).map((row) => String(row.giniVariantId || row.id || ""));
+    const mutations =
+      item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
+        ? variantMutationIds(item, evidence, verifiedVariantIds)
+        : {};
+    return {
+      status: "partial_failure",
+      reason: result.attempt?.errorMessage || "partial_failure",
+      syncOneAttemptId: result.attempt?.id || "",
+      verifiedVariantIds,
+      verificationEvidence: evidence,
+      ...mutations,
+    };
   }
   if (["reconciliation_required", "uncertain_outcome", "accepted_or_queued", "parent_verified"].includes(status)) {
     return {
@@ -1148,6 +1217,14 @@ async function processItem(job, item, merchant, administrator) {
         item.sku,
         ""
       );
+      const identity = await GiniProductIdentity.findOne({
+        merchantId: merchant.merchantId,
+        brownstoreProductId: item.brownstoreProductId,
+      }).lean();
+      const unchangedVariantIds =
+        item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
+          ? uniqueIds((identity?.variants || []).map((row) => row.giniVariantId))
+          : [];
       await GiniFullSyncItem.updateOne(
         { _id: item._id },
         {
@@ -1155,6 +1232,8 @@ async function processItem(job, item, merchant, administrator) {
             status: "skipped",
             reason: "already_up_to_date",
             verifiedRemoteId: checked.remote.remoteGiniId || item.remoteGiniId,
+            updatedVariantIds: item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS" ? [] : item.updatedVariantIds,
+            unchangedVariantIds,
             finishedAt: new Date(),
           },
         }
@@ -1330,6 +1409,15 @@ async function reconcileInterruptedItems(job, merchant) {
           item.status = "verified_success";
           item.reason = "reconciled_verified";
           item.verifiedRemoteId = attempt.remoteProductId || item.verifiedRemoteId;
+          const evidence = attempt.verificationEvidence || {};
+          const verifiedVariantIds = (evidence.checks?.variants || []).map((row) => String(row.giniVariantId || row.id || ""));
+          if (item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS") {
+            const mutations = variantMutationIds(item, evidence, verifiedVariantIds);
+            item.verifiedVariantIds = verifiedVariantIds;
+            item.updatedVariantIds = mutations.updatedVariantIds;
+            item.unchangedVariantIds = mutations.unchangedVariantIds;
+            item.verificationEvidence = evidence;
+          }
           item.finishedAt = new Date();
           await item.save();
           continue;
@@ -1725,6 +1813,8 @@ export async function recoverGiniFullSyncVariantItem(input = {}, administrator =
   item.reason = mapped.reason;
   item.verifiedRemoteId = mapped.verifiedRemoteId || item.verifiedRemoteId;
   item.verifiedVariantIds = mapped.verifiedVariantIds || item.verifiedVariantIds;
+  item.updatedVariantIds = mapped.updatedVariantIds || item.updatedVariantIds;
+  item.unchangedVariantIds = mapped.unchangedVariantIds || item.unchangedVariantIds;
   item.finishedAt = new Date();
   await item.save();
   await recountJob(item.jobId);
@@ -1775,6 +1865,8 @@ export async function streamGiniFullSyncCsv(query = {}, writable) {
     "approvedPrice",
     "approvedStock",
     "verifiedRemoteId",
+    "updatedVariantIds",
+    "unchangedVariantIds",
     "attempts",
     "errorMessage",
   ];
@@ -1795,6 +1887,8 @@ export async function streamGiniFullSyncCsv(query = {}, writable) {
         row.approvedPrice,
         row.approvedStock,
         row.verifiedRemoteId,
+        (row.updatedVariantIds || []).join("|"),
+        (row.unchangedVariantIds || []).join("|"),
         row.attempts,
         row.errorMessage,
       ]

@@ -56,6 +56,8 @@ const giniFullSyncItemSchema = new mongoose.Schema(
     syncOneAttemptId: { type: String, default: "" },
     verifiedRemoteId: { type: String, default: "" },
     verifiedVariantIds: { type: [String], default: [] },
+    updatedVariantIds: { type: [String], default: undefined },
+    unchangedVariantIds: { type: [String], default: undefined },
     verificationEvidence: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
     errorMessage: { type: String, default: "" },
     startedAt: { type: Date, default: null },

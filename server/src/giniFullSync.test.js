@@ -50,6 +50,7 @@ import { waitForGiniFullSyncPreviewWorker } from "./services/giniFullSyncPreview
 import { acquireGiniProductWriteLock, resetGiniProductWriteLocks } from "./services/giniProductWriteLock.js";
 import { resetGiniSyncOneLocks } from "./services/giniSyncOne.js";
 import { setGiniImageFetch } from "./utils/giniImageDownload.js";
+import { setGiniImageIntegrityFetch } from "./utils/giniImageIntegrity.js";
 import { colorKeyFromColor } from "./utils/giniVariantPlan.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-full-sync-secret";
@@ -273,6 +274,9 @@ function installFetch() {
         error.name = "AbortError";
         throw error;
       }
+      if (patchMode === "fail_second" && writes.filter((row) => row.method === "PATCH").length > 1) {
+        return mockResponse(422, { message: "Variant update failed." });
+      }
       const found = remoteProducts.find((row) => String(row.id) === decodeURIComponent(stock[1]));
       if (!found) return mockResponse(404, { message: "Product not found." });
       const body = options?.body ? JSON.parse(options.body) : {};
@@ -295,6 +299,7 @@ function installFetch() {
     return mockResponse(404, { error: "not found" });
   });
   setGiniImageFetch(async () => mockResponse(200, {}, { "content-type": "image/png" }));
+  setGiniImageIntegrityFetch(async () => mockResponse(200, {}, { "content-type": "image/png" }));
 }
 
 async function connectMerchant() {
@@ -478,6 +483,7 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
   after(async () => {
     setGiniFetch(null);
     setGiniImageFetch(null);
+    setGiniImageIntegrityFetch(null);
     setGiniFullSyncSleep(null);
     await waitForGiniFullSyncWorker();
     await new Promise((resolve) => server.close(resolve));
@@ -502,6 +508,7 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
     setGiniFullSyncSleep(async () => {});
     setGiniFetch(null);
     setGiniImageFetch(null);
+    setGiniImageIntegrityFetch(null);
     await waitForGiniFullSyncWorker();
     await waitForGiniFullSyncPreviewWorker();
     await Promise.all([
@@ -842,6 +849,7 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
     const status = await call("GET", "/api/admin/platforms/gini/full-sync");
     assert.equal(status.json.variantParentsUpdatedCount, 1);
     assert.equal(status.json.childVariantsUpdatedCount, 2);
+    assert.equal(status.json.childVariantsUnchangedCount, 0);
     assert.equal(status.json.variantParentsCreatedCount, 0);
     assert.equal(remoteProducts[0].id, 77001);
     assert.equal(remoteProducts[0].variants[0].id, 88001);
@@ -911,12 +919,19 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
     assert.equal(items.json.items[0].status, "verified_success", items.json.items[0].reason || items.json.items[0].errorMessage);
     const status = await call("GET", "/api/admin/platforms/gini/full-sync");
     assert.equal(status.json.variantParentsUpdatedCount, 1);
+    assert.equal(status.json.childVariantsUpdatedCount, 1);
+    assert.equal(status.json.childVariantsUnchangedCount, 1);
     assert.equal(remoteProducts[0].variants.find((row) => row.id === 88011).quantity, 9);
     assert.equal(remoteProducts[0].variants.find((row) => row.id === 88012).quantity, 10);
     assert.equal(remoteProducts[0].variants.find((row) => row.id === 88012).price, 30000);
     assert.equal(remoteProducts[0].is_visible, 0);
     assert.equal(writes.filter((row) => row.method === "PATCH").length, 1);
     assert.match(String(writes.find((row) => row.method === "PATCH")?.path || ""), /77011/);
+    const csv = await call("GET", `/api/admin/platforms/gini/full-sync/export?jobId=${prepared.json.job.id}`);
+    assert.equal(csv.status, 200);
+    assert.equal(csv.text.includes("updatedVariantIds"), true);
+    assert.equal(csv.text.includes("88011"), true);
+    assert.equal(csv.text.includes("88012"), true);
   });
 
   it("rejects stale approved price or stock and missing collection mapping", async () => {
@@ -1549,5 +1564,263 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
     const writeLocks = await GiniProductWriteLock.countDocuments({});
     assert.equal(locks, 0);
     assert.equal(writeLocks, 0);
+  });
+
+  async function seedExistingColorUpdate({ itemCode, giniProductId, blueId, blackId, blueQty = 10, blackQty = 10, remoteBlueQty = 10, remoteBlackQty = 10 }) {
+    const product = await createColorProduct({ itemCode });
+    await mapCollection();
+    await mapColorReady(product);
+    if (blueQty !== 10) {
+      await Product.updateOne({ _id: product._id, "variants._id": "var-blue" }, { $set: { "variants.$.sizes.0.stockQuantity": blueQty } });
+    }
+    if (blackQty !== 10) {
+      await Product.updateOne({ _id: product._id, "variants._id": "var-black" }, { $set: { "variants.$.sizes.0.stockQuantity": blackQty } });
+    }
+    await GiniProductIdentity.create({
+      merchantId: "6249",
+      brownstoreProductId: String(product._id),
+      giniProductId,
+      sku: itemCode,
+      variants: [
+        { brownstoreVariantId: "var-blue", brownstoreSizeId: "size-blue", giniVariantId: blueId, sku: `${itemCode}-BLUE`, colorKey: colorKeyFromColor({ en: "Blue" }), mappedColor: "Blue" },
+        { brownstoreVariantId: "var-black", brownstoreSizeId: "size-black", giniVariantId: blackId, sku: `${itemCode}-BLACK`, colorKey: colorKeyFromColor({ en: "Black" }), mappedColor: "Black" },
+      ],
+    });
+    remoteProducts = [
+      {
+        id: Number(giniProductId),
+        sku: itemCode,
+        name: "Power Bank",
+        price: 30000,
+        quantity: remoteBlueQty + remoteBlackQty,
+        is_visible: 0,
+        security_stock: 1,
+        category_id: 3,
+        subcategory_id: 12,
+        image: "https://cdn.example/blue.webp",
+        images: ["https://cdn.example/blue.webp", "https://cdn.example/black.webp"],
+        variants: [
+          {
+            id: Number(blueId),
+            sku: `${itemCode}-BLUE`,
+            price: 30000,
+            quantity: remoteBlueQty,
+            image: "https://cdn.example/blue.webp",
+            attributes: [{ name: "Color", value: "Blue", product_attribute_id: 3696 }],
+          },
+          {
+            id: Number(blackId),
+            sku: `${itemCode}-BLACK`,
+            price: 30000,
+            quantity: remoteBlackQty,
+            image: "https://cdn.example/black.webp",
+            attributes: [{ name: "Color", value: "Black", product_attribute_id: 3696 }],
+          },
+        ],
+      },
+    ];
+    remoteVariants = remoteProducts[0].variants;
+    return product;
+  }
+
+  it("counts an entirely unchanged color-variant product as unchanged children", async () => {
+    await connectMerchant();
+    await recordBackup();
+    const product = await seedExistingColorUpdate({
+      itemCode: "COLOR-SAME",
+      giniProductId: "77021",
+      blueId: "88021",
+      blackId: "88022",
+      remoteBlueQty: 9,
+    });
+    await generatePreview();
+    const prepared = await prepareSelected([String(product._id)]);
+    assert.equal(prepared.status, 200);
+    remoteProducts[0].variants[0].quantity = 10;
+    remoteProducts[0].quantity = 20;
+    remoteVariants = remoteProducts[0].variants;
+    const confirmed = await confirmPrepared(prepared);
+    assert.equal(confirmed.status, 202);
+    await waitForGiniFullSyncWorker();
+    const items = await call("GET", "/api/admin/platforms/gini/full-sync/items");
+    assert.equal(items.json.items[0].status, "skipped");
+    assert.equal(items.json.items[0].reason, "already_up_to_date");
+    const status = await call("GET", "/api/admin/platforms/gini/full-sync");
+    assert.equal(status.json.variantParentsUpdatedCount, 0);
+    assert.equal(status.json.childVariantsUpdatedCount, 0);
+    assert.equal(status.json.childVariantsUnchangedCount, 2);
+    assert.equal(writes.filter((row) => row.method === "PATCH").length, 0);
+  });
+
+  it("counts a zero-stock variant mutation without counting the unchanged sibling", async () => {
+    await connectMerchant();
+    await recordBackup();
+    const product = await seedExistingColorUpdate({
+      itemCode: "COLOR-ZERO",
+      giniProductId: "77031",
+      blueId: "88031",
+      blackId: "88032",
+      blackQty: 0,
+      remoteBlackQty: 4,
+    });
+    await generatePreview();
+    const prepared = await prepareSelected([String(product._id)]);
+    assert.equal(prepared.status, 200);
+    const confirmed = await confirmPrepared(prepared);
+    assert.equal(confirmed.status, 202);
+    await waitForGiniFullSyncWorker();
+    const status = await call("GET", "/api/admin/platforms/gini/full-sync");
+    assert.equal(status.json.variantParentsUpdatedCount, 1);
+    assert.equal(status.json.childVariantsUpdatedCount, 1);
+    assert.equal(status.json.childVariantsUnchangedCount, 1);
+    assert.equal(remoteProducts[0].variants.find((row) => row.id === 88032).quantity, 0);
+    assert.equal(writes.filter((row) => row.method === "PATCH").length, 1);
+  });
+
+  it("counts only verified mutations after a partial variant failure", async () => {
+    await connectMerchant();
+    await recordBackup();
+    const product = await seedExistingColorUpdate({
+      itemCode: "COLOR-PART",
+      giniProductId: "77041",
+      blueId: "88041",
+      blackId: "88042",
+      blueQty: 9,
+      blackQty: 8,
+    });
+    await generatePreview();
+    const prepared = await prepareSelected([String(product._id)]);
+    assert.equal(prepared.status, 200);
+    patchMode = "fail_second";
+    const confirmed = await confirmPrepared(prepared);
+    assert.equal(confirmed.status, 202);
+    await waitForGiniFullSyncWorker();
+    const items = await call("GET", "/api/admin/platforms/gini/full-sync/items");
+    assert.equal(["partial_failure", "reconciliation_required", "failed"].includes(items.json.items[0].status), true);
+    const status = await call("GET", "/api/admin/platforms/gini/full-sync");
+    assert.equal(status.json.childVariantsUpdatedCount, 1);
+    assert.equal(status.json.variantParentsUpdatedCount, 0);
+    const csv = await call("GET", `/api/admin/platforms/gini/full-sync/export?jobId=${prepared.json.job.id}`);
+    assert.equal(csv.text.includes("88041") || csv.text.includes("88042"), true);
+  });
+
+  it("reconciles a verified variant update from stored attempt evidence", async () => {
+    await connectMerchant();
+    await recordBackup();
+    const product = await seedExistingColorUpdate({
+      itemCode: "COLOR-REC",
+      giniProductId: "77051",
+      blueId: "88051",
+      blackId: "88052",
+      blueQty: 9,
+      remoteBlueQty: 9,
+    });
+    const job = await GiniFullSyncJob.create({
+      merchantId: "6249",
+      previewJobId: "preview-rec",
+      status: "interrupted",
+      selectedCount: 1,
+      startedAt: new Date(),
+    });
+    const attempt = await GiniSyncOneAttempt.create({
+      merchantId: "6249",
+      brownstoreProductId: String(product._id),
+      remoteProductId: "77051",
+      sku: "COLOR-REC",
+      operation: "update_variants",
+      requestStatus: "verified_success",
+      verificationEvidence: {
+        applied: [{ variant_id: 88051, price: 30000, quantity: 9 }],
+        checks: {
+          variants: [
+            { giniVariantId: "88051", found: true, priceOk: true, quantityOk: true },
+            { giniVariantId: "88052", found: true, priceOk: true, quantityOk: true },
+          ],
+        },
+      },
+    });
+    await GiniFullSyncItem.create({
+      merchantId: "6249",
+      jobId: String(job._id),
+      brownstoreProductId: String(product._id),
+      sku: "COLOR-REC",
+      requestedAction: "READY_TO_UPDATE_COLOR_VARIANTS",
+      status: "reconciliation_required",
+      syncOneAttemptId: String(attempt._id),
+    });
+    const reconciled = await call("POST", "/api/admin/platforms/gini/full-sync/reconcile", {
+      body: { jobId: String(job._id), confirm: true },
+    });
+    assert.equal(reconciled.status, 200, reconciled.raw);
+    const status = await call("GET", "/api/admin/platforms/gini/full-sync");
+    assert.equal(status.json.childVariantsUpdatedCount, 1);
+    assert.equal(status.json.childVariantsUnchangedCount, 1);
+    assert.equal(writes.filter((row) => row.method === "PATCH").length, 0);
+  });
+
+  it("recovers a remaining variant mutation without double-counting the earlier success", async () => {
+    await connectMerchant();
+    await recordBackup();
+    const product = await seedExistingColorUpdate({
+      itemCode: "COLOR-RCV",
+      giniProductId: "77061",
+      blueId: "88061",
+      blackId: "88062",
+      blueQty: 9,
+      blackQty: 8,
+      remoteBlueQty: 9,
+      remoteBlackQty: 10,
+    });
+    await generatePreview();
+    const prepared = await prepareSelected([String(product._id)]);
+    assert.equal(prepared.status, 200);
+    const jobId = prepared.json.job.id;
+    await GiniFullSyncJob.updateOne({ _id: jobId }, { $set: { status: "interrupted" } });
+    await GiniFullSyncItem.updateOne(
+      { jobId, brownstoreProductId: String(product._id) },
+      { $set: { status: "pending", updatedVariantIds: ["88061"], unchangedVariantIds: ["88062"] } }
+    );
+    const recovered = await call("POST", "/api/admin/platforms/gini/full-sync/recover", {
+      body: { jobId, confirm: true, approveRecovery: true },
+    });
+    assert.equal(recovered.status, 202, recovered.raw);
+    await waitForGiniFullSyncWorker();
+    const items = await call("GET", `/api/admin/platforms/gini/full-sync/items?jobId=${jobId}`);
+    assert.equal(items.json.items[0].status, "verified_success", items.json.items[0].reason || items.json.items[0].errorMessage);
+    assert.deepEqual([...(items.json.items[0].updatedVariantIds || [])].sort(), ["88061", "88062"]);
+    const status = await call("GET", "/api/admin/platforms/gini/full-sync");
+    assert.equal(status.json.childVariantsUpdatedCount, 2);
+    assert.equal(status.json.childVariantsUnchangedCount, 0);
+    assert.equal(writes.filter((row) => row.method === "PATCH").length, 1);
+  });
+
+  it("preserves historical completed job counters when mutation evidence is missing", async () => {
+    await connectMerchant();
+    const job = await GiniFullSyncJob.create({
+      merchantId: "6249",
+      previewJobId: "preview-hist",
+      status: "completed",
+      selectedCount: 1,
+      variantParentsUpdatedCount: 1,
+      childVariantsUpdatedCount: 2,
+      verifiedSuccessCount: 1,
+      startedAt: new Date(),
+      finishedAt: new Date(),
+    });
+    await GiniFullSyncItem.create({
+      merchantId: "6249",
+      jobId: String(job._id),
+      brownstoreProductId: "hist-product",
+      sku: "COLOR-HIST",
+      requestedAction: "READY_TO_UPDATE_COLOR_VARIANTS",
+      status: "verified_success",
+      verifiedVariantIds: ["88071", "88072"],
+    });
+    const status = await call("GET", "/api/admin/platforms/gini/full-sync");
+    assert.equal(status.json.childVariantsUpdatedCount, 2);
+    const stored = await GiniFullSyncJob.findById(job._id).lean();
+    assert.equal(stored.childVariantsUpdatedCount, 2);
+    const history = await call("GET", "/api/admin/platforms/gini/full-sync/history");
+    assert.equal(history.json.jobs.some((row) => row.id === String(job._id) && row.childVariantsUpdatedCount === 2), true);
   });
 });

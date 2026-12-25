@@ -24,6 +24,7 @@ import { evaluateGiniVendorEligibility } from "./giniVendorMapping.js";
 import { loadEligibilityContext } from "./giniVariantMapping.js";
 import { giniSyncOneLockOwner } from "./giniSyncOne.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
+import { collectVariantImageIntegrity, compareVariantImageIntegrity } from "../utils/giniImageIntegrity.js";
 import {
   listAllGiniProductVariants,
   parentDerivedFromVariants,
@@ -596,6 +597,23 @@ function verifyUpdatedState(before, expectedRows, parent, variants, visibility) 
   };
 }
 
+async function attachImageIntegrity(readback, beforeIntegrity, parent, variants) {
+  const afterIntegrity = await collectVariantImageIntegrity(parent, variants);
+  const imageIntegrity = compareVariantImageIntegrity(beforeIntegrity, afterIntegrity);
+  const checks = { ...(readback.checks || {}), imageIntegrity };
+  if (imageIntegrity.complete && !imageIntegrity.ok) {
+    return {
+      ...readback,
+      ok: false,
+      partial: false,
+      reason: "image_bytes_changed",
+      checks,
+      imageIntegrity,
+    };
+  }
+  return { ...readback, checks, imageIntegrity };
+}
+
 function classifyWriteOutcome(readback, expectedRows) {
   if (!readback.parent) return "reconciliation_required";
   if (readback.ok) return "verified_success";
@@ -702,6 +720,9 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
     });
 
     const credentials = await resolveGiniCredentials();
+    const beforeIntegrity = await collectVariantImageIntegrity(verified.remoteDetail, verified.remoteVariants);
+    attempt.before = { ...before, imageIntegrity: beforeIntegrity };
+    await attempt.save();
     const applied = [];
     try {
       for (const row of changed) {
@@ -716,11 +737,21 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
     } catch (err) {
       const timedOut = err?.code === "timeout" || err?.classification === "timeout" || /timed out/i.test(err?.message || "");
       const state = await readBackState(credentials, preview.remoteProductId).catch(() => ({ parent: null, variants: [] }));
-      const readback = verifyUpdatedState(before, verified.resolution.rows, state.parent, state.variants, before.visibility);
+      const readback = await attachImageIntegrity(
+        verifyUpdatedState(before, verified.resolution.rows, state.parent, state.variants, before.visibility),
+        beforeIntegrity,
+        state.parent,
+        state.variants
+      );
       const status = timedOut || applied.length ? classifyWriteOutcome(readback, verified.resolution.rows) : "failed";
       attempt.requestStatus = status === "verified_success" ? "verified_success" : status === "failed" ? "failed" : status;
       attempt.verificationResult = timedOut ? (readback.ok ? "verified_after_timeout" : "uncertain_timeout") : readback.reason;
-      attempt.verificationEvidence = { checks: readback.checks, applied, error: sanitizeGiniText(err.message) };
+      attempt.verificationEvidence = {
+        checks: readback.checks,
+        applied,
+        imageIntegrity: readback.imageIntegrity,
+        error: sanitizeGiniText(err.message),
+      };
       attempt.errorMessage = sanitizeGiniText(err.message);
       attempt.finishedAt = new Date();
       if (state.parent) {
@@ -748,7 +779,12 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
     }
 
     const state = await readBackState(credentials, preview.remoteProductId);
-    const readback = verifyUpdatedState(before, verified.resolution.rows, state.parent, state.variants, before.visibility);
+    const readback = await attachImageIntegrity(
+      verifyUpdatedState(before, verified.resolution.rows, state.parent, state.variants, before.visibility),
+      beforeIntegrity,
+      state.parent,
+      state.variants
+    );
     if (readback.ok) {
       attempt.requestStatus = "verified_success";
       attempt.verificationResult = "verified";
@@ -757,7 +793,7 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
       attempt.verificationResult = readback.reason;
       attempt.errorMessage = "The remote variants were re-read, but the applied prices, quantities, or preserved fields did not match.";
     }
-    attempt.verificationEvidence = { checks: readback.checks, applied };
+    attempt.verificationEvidence = { checks: readback.checks, applied, imageIntegrity: readback.imageIntegrity };
     attempt.after = {
       price: state.parent?.price ?? null,
       quantity: state.parent?.quantity ?? null,

@@ -27,11 +27,13 @@ import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./serv
 import { canonicalColorKey, colorKeyFromColor } from "./utils/giniVariantPlan.js";
 import { resolveExistingColorVariantIdentities } from "./services/giniVariantIdentity.js";
 import { applyCommissionRate } from "./utils/commission.js";
+import { setGiniImageIntegrityFetch } from "./utils/giniImageIntegrity.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-sync-update-variants-secret";
 
 const CLIENT_ID = "gini-variant-update-client-id-9f3c";
 const CLIENT_SECRET = "gini-variant-update-client-secret-not-for-browser-aa11";
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
 
 let memory;
 let server;
@@ -84,6 +86,9 @@ function mockResponse(status, body = {}, headers = {}) {
     },
     async text() {
       return text;
+    },
+    async arrayBuffer() {
+      return PNG.buffer.slice(PNG.byteOffset, PNG.byteOffset + PNG.byteLength);
     },
   };
 }
@@ -353,6 +358,7 @@ describe("Gini existing color-only variant updates", { concurrency: 1, timeout: 
 
   after(async () => {
     setGiniFetch(null);
+    setGiniImageIntegrityFetch(null);
     await new Promise((resolve) => server.close(resolve));
     await mongoose.disconnect();
     await memory.stop();
@@ -369,6 +375,7 @@ describe("Gini existing color-only variant updates", { concurrency: 1, timeout: 
     resetGiniSyncOneLocks();
     resetGiniSyncOneVariantUpdateLocks();
     setGiniFetch(null);
+    setGiniImageIntegrityFetch(async () => mockResponse(200, {}, { "content-type": "image/png" }));
     await Promise.all([
       Partner.deleteMany({}),
       Commission.deleteMany({}),
@@ -448,6 +455,9 @@ describe("Gini existing color-only variant updates", { concurrency: 1, timeout: 
     assert.equal(parentState().is_visible, 0);
     assert.equal(writes.every((row) => row.method === "PATCH" && row.path.endsWith("/stock")), true);
     assert.equal(signed.filter((row) => row.method === "PATCH").every((row) => String(row.signatureVersion) === "2"), true);
+    assert.equal(confirmed.json.evidence.imageIntegrity.representation, "raw_bytes");
+    assert.equal(confirmed.json.evidence.imageIntegrity.complete, true);
+    assert.equal(confirmed.json.evidence.imageIntegrity.ok, true);
   });
 
   it("updates existing variant stock, including a valid zero-stock variant", async () => {

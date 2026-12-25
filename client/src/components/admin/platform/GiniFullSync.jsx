@@ -179,6 +179,7 @@ export default function GiniFullSync({ t }) {
     [t.giniChildVariantsCreated, live.childVariantsCreatedCount || 0],
     [t.giniVariantParentsUpdated, live.variantParentsUpdatedCount || 0],
     [t.giniChildVariantsUpdated, live.childVariantsUpdatedCount || 0],
+    [t.giniChildVariantsUnchanged, live.childVariantsUnchangedCount || 0],
     [t.giniUpToDate, live.alreadyUpToDateCount || 0],
     [t.giniSkippedProducts, live.skippedCount || 0],
     [t.giniBlocked, live.blockedItemCount || 0],

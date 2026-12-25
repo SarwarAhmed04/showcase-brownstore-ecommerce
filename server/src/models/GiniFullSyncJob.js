@@ -47,6 +47,7 @@ const giniFullSyncJobSchema = new mongoose.Schema(
     variantParentUpdateCount: { type: Number, default: 0 },
     variantParentsUpdatedCount: { type: Number, default: 0 },
     childVariantsUpdatedCount: { type: Number, default: 0 },
+    childVariantsUnchangedCount: { type: Number, default: 0 },
     alreadyUpToDateCount: { type: Number, default: 0 },
     skippedCount: { type: Number, default: 0 },
     blockedItemCount: { type: Number, default: 0 },
