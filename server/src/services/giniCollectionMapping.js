@@ -5,6 +5,7 @@ import { GiniCollectionMapping } from "../models/GiniCollectionMapping.js";
 import { GiniClientError, giniListCategories } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
+import { waitForGiniRetry } from "../utils/giniRetry.js";
 
 const MAX_RETRIES = 3;
 let refreshInFlight = null;
@@ -240,7 +241,7 @@ async function requestCategories() {
         err?.code === "network_error" ||
         err?.code === "server_error";
       if (!retryable || attempt > MAX_RETRIES) {
-        throw new GiniClientError(sanitizeGiniText(err?.message || "Gini category request failed.", [
+        const wrapped = new GiniClientError(sanitizeGiniText(err?.message || "Gini category request failed.", [
           credentials.clientId,
           credentials.clientSecret,
         ]), {
@@ -248,10 +249,24 @@ async function requestCategories() {
           code: err?.code || "request_failed",
           httpStatus: err?.httpStatus || 0,
         });
+        wrapped.retryAfter = err?.retryAfter;
+        wrapped.retryAt = err?.retryAt;
+        throw wrapped;
       }
-      const retryAfter = Number(err?.retryAfter);
-      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 400 * 2 ** (attempt - 1);
-      await sleep(Math.min(waitMs, 15000));
+      const waited = await waitForGiniRetry(err, attempt, sleep);
+      if (!waited) {
+        const wrapped = new GiniClientError(sanitizeGiniText(err?.message || "Gini category request failed.", [
+          credentials.clientId,
+          credentials.clientSecret,
+        ]), {
+          status: err?.status || 429,
+          code: err?.code || "rate_limited",
+          httpStatus: err?.httpStatus || 429,
+        });
+        wrapped.retryAfter = err?.retryAfter;
+        wrapped.retryAt = err?.retryAt;
+        throw wrapped;
+      }
     }
   }
 }

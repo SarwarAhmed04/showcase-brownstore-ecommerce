@@ -248,6 +248,7 @@ describe("Elryan collection dimension storage", () => {
       email: "dimensions@brownstore.test",
       passwordHash: "x",
       role: "admin",
+      isPrimary: true,
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);
     await ElryanCollectionDimension.syncIndexes();

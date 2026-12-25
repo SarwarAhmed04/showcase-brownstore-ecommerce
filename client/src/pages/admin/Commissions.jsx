@@ -18,6 +18,7 @@ import GiniOldProducts from "../../components/admin/platform/GiniOldProducts";
 import GiniVendorMapping from "../../components/admin/platform/GiniVendorMapping";
 import GiniCollectionMapping from "../../components/admin/platform/GiniCollectionMapping";
 import GiniColorMapping from "../../components/admin/platform/GiniColorMapping";
+import GiniSizeMapping from "../../components/admin/platform/GiniSizeMapping";
 import GiniVariantsManagement from "../../components/admin/platform/GiniVariantsManagement";
 import GiniCommissionPreview from "../../components/admin/platform/GiniCommissionPreview";
 import GiniSyncOneProduct from "../../components/admin/platform/GiniSyncOneProduct";
@@ -2165,6 +2166,7 @@ function PartnerCommission({ partnerSlug, t, lang }) {
 
       {tab === "collectionMapping" && partnerSlug === "gini" ? <GiniCollectionMapping t={t} lang={lang} /> : null}
       {tab === "colorMapping" && partnerSlug === "gini" ? <GiniColorMapping t={t} lang={lang} /> : null}
+      {tab === "sizeMapping" && partnerSlug === "gini" ? <GiniSizeMapping t={t} lang={lang} /> : null}
       {tab === "variantsManagement" && partnerSlug === "gini" ? <GiniVariantsManagement t={t} /> : null}
       {tab === "syncOne" && partnerSlug === "gini" ? <GiniSyncOneProduct t={t} /> : null}
       {tab === "fullSyncPreview" && partnerSlug === "gini" ? <GiniFullSyncPreview t={t} /> : null}
@@ -2229,7 +2231,7 @@ function PartnerCommission({ partnerSlug, t, lang }) {
               <div className="ms-auto flex items-end gap-3">
                 <div className="w-28 shrink-0">
                   <label className="mb-1 block text-xs font-semibold text-brown/50">
-                    {t.commissionPercentage}
+                    {partnerSlug === "gini" ? t.giniBrownstorePricingPercent : t.commissionPercentage}
                   </label>
                   <input
                     type="number"
@@ -2318,7 +2320,7 @@ function PartnerCommission({ partnerSlug, t, lang }) {
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
                   <div className="sm:w-40">
                     <label className="mb-1 block text-xs font-semibold text-brown/50">
-                      {t.commissionPercentage}
+                      {partnerSlug === "gini" ? t.giniBrownstorePricingPercent : t.commissionPercentage}
                     </label>
                     <input
                       type="number"
@@ -2476,6 +2478,9 @@ function PartnerCommission({ partnerSlug, t, lang }) {
               </label>
             ) : null}
           </div>
+          {partnerSlug === "gini" ? (
+            <p className="mt-4 max-w-3xl text-sm text-brown/55">{t.giniMerchantFeeUnverified}</p>
+          ) : null}
           {partnerSlug === "gini" ? (
             <div className="mt-4 grid gap-3 md:grid-cols-3">
               <input

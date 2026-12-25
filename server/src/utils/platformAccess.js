@@ -4,6 +4,7 @@ const BLOCKED_PLATFORM_SECTIONS = [
   /^\/platforms\/gini\/vendor-mapping(?:\/|$)/,
   /^\/platforms\/gini\/collection-mapping(?:\/|$)/,
   /^\/platforms\/gini\/color-mapping(?:\/|$)/,
+  /^\/platforms\/gini\/size-mapping(?:\/|$)/,
   /^\/platforms\/gini\/variants(?:\/|$)/,
   /^\/platforms\/gini\/attributes(?:\/|$)/,
   /^\/platforms\/gini\/commissions(?:\/|$)/,

@@ -246,6 +246,7 @@ describe("Elryan Sync All preview", { concurrency: 1 }, () => {
       email: "elryan-sync@brownstore.test",
       passwordHash: "x",
       role: "admin",
+      isPrimary: true,
       name: "Elryan Sync",
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);

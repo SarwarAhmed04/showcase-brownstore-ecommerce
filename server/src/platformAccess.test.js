@@ -46,6 +46,7 @@ describe("regular admin platform access", () => {
       ["DELETE", "/commissions/abc"],
       ["POST", "/platforms/elryan/staging-price-approvals"],
       ["GET", "/platforms/gini/color-mapping"],
+      ["GET", "/platforms/gini/size-mapping"],
       ["GET", "/platforms/gini/variants"],
       ["POST", "/platforms/gini/attributes/refresh"],
       ["GET", "/platforms/gini/commissions"],

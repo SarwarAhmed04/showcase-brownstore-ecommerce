@@ -459,7 +459,7 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
     assert.notEqual(listed.json.products[0].proposedAction, "READY_TO_CREATE_COLOR_VARIANTS");
   });
 
-  it("marks genuine color and size products as unsupported", async () => {
+  it("classifies genuine color and size products and blocks them until Size mapping is available", async () => {
     await connectMerchant();
     await createProduct({
       ibsherId: "SIZE-1",
@@ -487,7 +487,8 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
     await mapCollection();
     const { listed } = await generateAndWait();
     assert.equal(listed.json.products[0].productType, "color_size");
-    assert.equal(listed.json.products[0].proposedAction, "UNSUPPORTED_OPERATION");
+    assert.equal(listed.json.products[0].proposedAction, "BLOCKED");
+    assert.equal(listed.json.products[0].blockers.includes("size_attribute_missing"), true);
   });
 
   it("blocks missing and stale collection mappings", async () => {

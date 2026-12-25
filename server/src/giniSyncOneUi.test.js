@@ -20,6 +20,7 @@ const t = {
   giniSyncOneHidden: "Hidden",
   giniSyncOneHistoryCompleted: "Completed",
   giniSyncOneHistoryConsumed: "Consumed",
+  giniSyncOneHistoryExpired: "Expired",
 };
 
 describe("Gini Sync One result and confirmation rendering", () => {
@@ -143,10 +144,31 @@ describe("Gini Sync One result and confirmation rendering", () => {
     );
   });
 
+  it("displays an expired unused preview as Expired and not confirmable", () => {
+    const attempt = {
+      requestStatus: "ready_for_confirmation",
+      persistedStatus: "ready_for_confirmation",
+      displayStatus: "expired",
+      consumed: false,
+      expired: true,
+      confirmable: true,
+    };
+    assert.equal(attemptHistoryStatus(attempt, t), "Expired");
+    assert.equal(isAttemptConfirmable(attempt), false);
+  });
+
   it("shows the exact remote blocking reason instead of only the generic blocked message", () => {
     const source = fs.readFileSync(new URL("../../client/src/components/admin/platform/GiniSyncOneProduct.jsx", import.meta.url), "utf8");
     assert.match(source, /giniSyncOneBlockReason/);
     assert.match(source, /remote\.remoteIdentity\.reason/);
     assert.match(source, /operatingMode !== "update_variants"/);
+  });
+
+  it("keeps confirmation blocked after a lookup or rate-limit failure until a fresh preview", () => {
+    const source = fs.readFileSync(new URL("../../client/src/components/admin/platform/GiniSyncOneProduct.jsx", import.meta.url), "utf8");
+    assert.match(source, /giniRateLimited/);
+    assert.match(source, /lookupFailed/);
+    assert.match(source, /blockUntilFreshPreview/);
+    assert.match(source, /retryAt/);
   });
 });

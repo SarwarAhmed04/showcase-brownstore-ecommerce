@@ -100,9 +100,15 @@ export function attemptHistoryStatus(attempt, t) {
   const status = attempt?.displayStatus || attempt?.requestStatus || "";
   if (status === "completed") return t.giniSyncOneHistoryCompleted;
   if (status === "consumed") return t.giniSyncOneHistoryConsumed;
+  if (status === "expired") return t.giniSyncOneHistoryExpired;
   return displayValue(status);
 }
 
 export function isAttemptConfirmable(attempt) {
-  return attempt?.confirmable === true && attempt?.consumed !== true && attempt?.requestStatus === "ready_for_confirmation";
+  return (
+    attempt?.confirmable === true &&
+    attempt?.consumed !== true &&
+    attempt?.expired !== true &&
+    attempt?.requestStatus === "ready_for_confirmation"
+  );
 }

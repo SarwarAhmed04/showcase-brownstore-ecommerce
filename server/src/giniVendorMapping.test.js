@@ -201,6 +201,7 @@ describe("Gini vendor mapping", { concurrency: 1 }, () => {
   before(async () => {
     memory = await MongoMemoryServer.create();
     await mongoose.connect(memory.getUri("brownstore-gini-mapping"));
+    await GiniVendorMapping.syncIndexes();
     const user = await User.create({
       email: "gini-mapping@brownstore.test",
       passwordHash: "hash",

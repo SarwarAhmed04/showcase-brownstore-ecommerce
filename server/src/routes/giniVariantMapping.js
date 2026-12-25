@@ -7,6 +7,7 @@ import {
   clearGiniSizeMapping,
   getGiniAttributeSnapshot,
   getGiniColorMappingSummary,
+  getGiniSizeMappingSummary,
   getGiniVariantPreview,
   getGiniVariantSummary,
   listGiniColorMappings,
@@ -88,6 +89,44 @@ giniVariantMappingRouter.delete("/platforms/gini/color-mapping/colors/:colorKey"
   }
 });
 
+giniVariantMappingRouter.get("/platforms/gini/size-mapping", async (_req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await getGiniSizeMappingSummary(), ""));
+  } catch (err) {
+    fail(res, err, "Failed to load Gini size mapping summary");
+  }
+});
+
+giniVariantMappingRouter.get("/platforms/gini/size-mapping/sizes", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await listGiniSizeMappings(req.query), ""));
+  } catch (err) {
+    fail(res, err, "Failed to list Gini size mappings");
+  }
+});
+
+giniVariantMappingRouter.put("/platforms/gini/size-mapping/sizes/:sizeKey", async (req, res) => {
+  try {
+    const saved = await saveGiniSizeMapping({
+      sizeKey: decodeURIComponent(req.params.sizeKey || ""),
+      giniSizeValue: req.body?.giniSizeValue,
+      revision: req.body?.revision,
+    });
+    res.json(assertNoGiniSecretLeak(saved, ""));
+  } catch (err) {
+    fail(res, err, "Failed to save Gini size mapping");
+  }
+});
+
+giniVariantMappingRouter.delete("/platforms/gini/size-mapping/sizes/:sizeKey", async (req, res) => {
+  try {
+    const cleared = await clearGiniSizeMapping(decodeURIComponent(req.params.sizeKey || ""));
+    res.json(assertNoGiniSecretLeak(cleared, ""));
+  } catch (err) {
+    fail(res, err, "Failed to clear Gini size mapping");
+  }
+});
+
 giniVariantMappingRouter.get("/platforms/gini/variants", async (_req, res) => {
   try {
     res.json(assertNoGiniSecretLeak(await getGiniVariantSummary(), ""));
@@ -104,9 +143,9 @@ giniVariantMappingRouter.get("/platforms/gini/variants/products", async (req, re
   }
 });
 
-giniVariantMappingRouter.get("/platforms/gini/variants/sizes", async (_req, res) => {
+giniVariantMappingRouter.get("/platforms/gini/variants/sizes", async (req, res) => {
   try {
-    res.json(assertNoGiniSecretLeak(await listGiniSizeMappings(), ""));
+    res.json(assertNoGiniSecretLeak(await listGiniSizeMappings(req.query), ""));
   } catch (err) {
     fail(res, err, "Failed to list Gini size mappings");
   }

@@ -32,6 +32,22 @@ function display(value) {
   return displayValue(value);
 }
 
+function formatRetryTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString();
+}
+
+function giniActionError(err, t) {
+  if (err?.code === "rate_limited" || err?.status === 429) {
+    const when = formatRetryTime(err.retryAt) || err.retryAfter || "";
+    return `${t.giniRateLimited}${when ? ` ${t.giniRetryAt}: ${when}` : ""}`;
+  }
+  if (err?.code === "lookup_failed") return t.giniLookupFailedFreshPreview;
+  return err?.message || t.giniSyncOneSafeError;
+}
+
 export default function GiniSyncOneProduct({ t }) {
   const [q, setQ] = useState("");
   const [vendor, setVendor] = useState("");
@@ -87,12 +103,7 @@ export default function GiniSyncOneProduct({ t }) {
     }
   }
 
-  function selectProduct(product) {
-    setSelected(product);
-    setValidation(null);
-    setRemote(null);
-    setPreview(null);
-    setResult(null);
+  function resetConfirmations() {
     setAckNoRule(false);
     setAckNoCreate(false);
     setAckVisibility(false);
@@ -106,6 +117,22 @@ export default function GiniSyncOneProduct({ t }) {
     setAckReviewedVariants(false);
     setAckVariantPayload(false);
     setAckResumeParent(false);
+    setAckPreserveVariants(false);
+  }
+
+  function blockUntilFreshPreview() {
+    setPreview(null);
+    setResult(null);
+    resetConfirmations();
+  }
+
+  function selectProduct(product) {
+    setSelected(product);
+    setValidation(null);
+    setRemote(null);
+    setPreview(null);
+    setResult(null);
+    resetConfirmations();
     setError("");
   }
 
@@ -116,7 +143,10 @@ export default function GiniSyncOneProduct({ t }) {
     try {
       await action();
     } catch (err) {
-      setError(err.message || t.giniSyncOneSafeError);
+      setError(giniActionError(err, t));
+      if (err?.code === "lookup_failed" || err?.code === "rate_limited" || err?.status === 429) {
+        blockUntilFreshPreview();
+      }
     } finally {
       setBusy(false);
     }
@@ -258,7 +288,17 @@ export default function GiniSyncOneProduct({ t }) {
               disabled={busy}
               onClick={() =>
                 run(async () => {
-                  setRemote(await api.verifyGiniSyncOneRemote(selected.productId));
+                  const data = await api.verifyGiniSyncOneRemote(selected.productId);
+                  setRemote(data);
+                  if (data.remoteIdentity?.lookupFailed) {
+                    blockUntilFreshPreview();
+                    const when = formatRetryTime(data.remoteIdentity.retryAt) || data.remoteIdentity.retryAfter || "";
+                    setError(
+                      data.remoteIdentity.reason === "rate_limited"
+                        ? `${t.giniRateLimited}${when ? ` ${t.giniRetryAt}: ${when}` : ""}`
+                        : t.giniLookupFailedFreshPreview
+                    );
+                  }
                 })
               }
             >
@@ -376,7 +416,7 @@ export default function GiniSyncOneProduct({ t }) {
           </ul>
           {validation.pricing ? (
             <p className="mt-3 text-sm text-brown/70">
-              {t.giniCommissionPercent}: {validation.pricing.noRuleApplies ? "0%" : validation.pricing.commissionPercentage != null ? `${validation.pricing.commissionPercentage}%` : "—"} ·{" "}
+              {t.giniBrownstorePricingPercent}: {validation.pricing.noRuleApplies ? "0%" : validation.pricing.commissionPercentage != null ? `${validation.pricing.commissionPercentage}%` : "—"} ·{" "}
               {t.giniFinalPrice}: {money(validation.pricing.finalPrice)}
             </p>
           ) : null}
@@ -409,6 +449,14 @@ export default function GiniSyncOneProduct({ t }) {
               {t.giniSyncOneBlockReason}: {remote.remoteIdentity.reason}
               {Array.isArray(remote.resolution?.blockers) && remote.resolution.blockers.length
                 ? ` (${remote.resolution.blockers.join(", ")})`
+                : ""}
+            </p>
+          ) : null}
+          {remote.remoteIdentity.lookupFailed ? (
+            <p className="mt-1 text-sm text-amber-800">
+              {remote.remoteIdentity.reason === "rate_limited" ? t.giniRateLimited : t.giniLookupFailedFreshPreview}
+              {remote.remoteIdentity.retryAt || remote.remoteIdentity.retryAfter
+                ? ` ${t.giniRetryAt}: ${formatRetryTime(remote.remoteIdentity.retryAt) || remote.remoteIdentity.retryAfter}`
                 : ""}
             </p>
           ) : null}
@@ -445,7 +493,7 @@ export default function GiniSyncOneProduct({ t }) {
                 {display(preview.confirmation?.remoteProductId)}
               </p>
               <p>
-                {t.giniSyncOneVariantCount}: {display(preview.confirmation?.variantCount)} · {t.giniCommissionPercent}:{" "}
+                {t.giniSellableVariants}: {display(preview.confirmation?.variantCount)} · {t.giniBrownstorePricingPercent}:{" "}
                 {preview.pricing?.noRuleApplies ? "0%" : preview.pricing?.commissionPercentage != null ? `${preview.pricing.commissionPercentage}%` : "—"}
               </p>
               <p>
@@ -463,13 +511,15 @@ export default function GiniSyncOneProduct({ t }) {
               ))}
               <div className="grid gap-3">
                 {(preview.variants || []).map((variant) => (
-                  <article key={variant.giniVariantId || variant.variantId} className="rounded-2xl bg-cream p-3">
+                  <article key={`${variant.giniVariantId || variant.variantId}:${variant.sizeId || ""}`} className="rounded-2xl bg-cream p-3">
                     <div className="flex flex-wrap items-start gap-3">
                       {variant.image ? (
                         <img src={productImg(variant.image)} alt="" className="h-20 w-20 rounded-xl object-cover" />
                       ) : null}
                       <div>
-                        <p className="font-semibold">{display(variant.mappedColor)}</p>
+                        <p className="font-semibold">
+                          {[variant.mappedColor, variant.mappedSize || variant.sizeLabel].filter(Boolean).join(" / ") || "—"}
+                        </p>
                         <p>
                           {t.giniSyncOneBrownStoreSku}: {display(variant.brownstoreSku)}
                         </p>
@@ -481,7 +531,7 @@ export default function GiniSyncOneProduct({ t }) {
                           {display(variant.proposedQuantity)}
                         </p>
                         <p>
-                          {t.giniCommissionPercent}: {variant.commissionPercentage != null ? `${variant.commissionPercentage}%` : "—"}
+                          {t.giniBrownstorePricingPercent}: {variant.commissionPercentage != null ? `${variant.commissionPercentage}%` : "—"}
                           {variant.winningRule?.scope ? ` · ${variant.winningRule.scope}` : ""}
                         </p>
                       </div>
@@ -505,7 +555,7 @@ export default function GiniSyncOneProduct({ t }) {
                 {preview.brand?.brand ? `${preview.brand.brand.name} (${preview.brand.brand.id})` : "—"}
               </p>
               <p>
-                {t.giniCommissionPercent}: {preview.pricing?.noRuleApplies ? "0%" : preview.pricing?.commissionPercentage != null ? `${preview.pricing.commissionPercentage}%` : "—"} ·{" "}
+                {t.giniBrownstorePricingPercent}: {preview.pricing?.noRuleApplies ? "0%" : preview.pricing?.commissionPercentage != null ? `${preview.pricing.commissionPercentage}%` : "—"} ·{" "}
                 {t.giniSyncOneTotalStock}: {display(preview.totalStock)}
               </p>
               {(preview.warnings || []).map((warning) => (
@@ -515,9 +565,10 @@ export default function GiniSyncOneProduct({ t }) {
               ))}
               <div className="grid gap-3">
                 {(preview.variants || []).map((variant) => (
-                  <article key={variant.variantId} className="rounded-2xl bg-cream p-3">
+                  <article key={`${variant.variantId}:${variant.sizeId || ""}`} className="rounded-2xl bg-cream p-3">
                     <p className="font-semibold">
-                      {display(variant.sourceColor?.en || variant.colorKey)} → {display(variant.mappedColor)}
+                      {[variant.sourceColor?.en || variant.colorKey, variant.sizeLabel].filter(Boolean).join(" / ") || "—"} →{" "}
+                      {[variant.mappedColor, variant.mappedSize].filter(Boolean).join(" / ") || "—"}
                     </p>
                     <p>
                       SKU {display(variant.approvedSku)} · {money(variant.finalPrice)} · {display(variant.stock)}
@@ -554,7 +605,7 @@ export default function GiniSyncOneProduct({ t }) {
                 {preview.brand?.brand ? `${preview.brand.brand.name} (${preview.brand.brand.id})` : "—"}
               </p>
               <p>
-                SKU {display(preview.payload?.sku)} · {money(preview.pricing?.sellingPrice ?? preview.pricing?.storePrice)} · {t.giniCommissionPercent}:{" "}
+                SKU {display(preview.payload?.sku)} · {money(preview.pricing?.sellingPrice ?? preview.pricing?.storePrice)} · {t.giniBrownstorePricingPercent}:{" "}
                 {preview.pricing?.noRuleApplies ? "0%" : preview.pricing?.commissionPercentage != null ? `${preview.pricing.commissionPercentage}%` : "—"} · {t.giniFinalPrice}:{" "}
                 {money(preview.payload?.price)}
               </p>
@@ -795,6 +846,16 @@ export default function GiniSyncOneProduct({ t }) {
           {completedVerification ? (
             <p className="mt-1 text-sm text-brown/70">
               {t.giniSyncOneVerificationStatus}: {display(completedVerification)}
+            </p>
+          ) : null}
+          {result?.evidence?.imageIntegrityStatus || result?.evidence?.imageIntegrity ? (
+            <p className="mt-1 text-sm text-brown/70">
+              {t.giniImageIntegrity}:{" "}
+              {result.evidence.imageIntegrityStatus === "verified" && result.evidence.imageIntegrity?.complete
+                ? t.giniImageIntegrityVerified
+                : result.evidence.imageIntegrityStatus === "mismatch"
+                  ? t.giniImageIntegrityMismatch
+                  : t.giniImageIntegrityIncomplete}
             </p>
           ) : null}
           {resumeAvailable ? (

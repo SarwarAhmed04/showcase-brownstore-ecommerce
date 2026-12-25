@@ -48,6 +48,10 @@ function actionLabel(t, action) {
   if (action === "READY_TO_UPDATE_SIMPLE") return t.giniActionReadyUpdateSimple;
   if (action === "READY_TO_CREATE_COLOR_VARIANTS") return t.giniActionReadyCreateColor;
   if (action === "READY_TO_UPDATE_COLOR_VARIANTS") return t.giniActionReadyUpdateColor;
+  if (action === "READY_TO_CREATE_SIZE_VARIANTS") return t.giniActionReadyCreateSize;
+  if (action === "READY_TO_UPDATE_SIZE_VARIANTS") return t.giniActionReadyUpdateSize;
+  if (action === "READY_TO_CREATE_COLOR_SIZE_VARIANTS") return t.giniActionReadyCreateColorSize;
+  if (action === "READY_TO_UPDATE_COLOR_SIZE_VARIANTS") return t.giniActionReadyUpdateColorSize;
   if (action === "UP_TO_DATE") return t.giniActionUpToDate;
   if (action === "REMOTE_VERIFICATION_REQUIRED") return t.giniActionRemoteRequired;
   if (action === "UNSUPPORTED_OPERATION") return t.giniActionUnsupported;
@@ -308,6 +312,10 @@ export default function GiniFullSync({ t }) {
             <option value="READY_TO_UPDATE_SIMPLE">{t.giniActionReadyUpdateSimple}</option>
             <option value="READY_TO_CREATE_COLOR_VARIANTS">{t.giniActionReadyCreateColor}</option>
             <option value="READY_TO_UPDATE_COLOR_VARIANTS">{t.giniActionReadyUpdateColor}</option>
+            <option value="READY_TO_CREATE_SIZE_VARIANTS">{t.giniActionReadyCreateSize}</option>
+            <option value="READY_TO_UPDATE_SIZE_VARIANTS">{t.giniActionReadyUpdateSize}</option>
+            <option value="READY_TO_CREATE_COLOR_SIZE_VARIANTS">{t.giniActionReadyCreateColorSize}</option>
+            <option value="READY_TO_UPDATE_COLOR_SIZE_VARIANTS">{t.giniActionReadyUpdateColorSize}</option>
             <option value="BLOCKED">{t.giniActionBlocked}</option>
             <option value="UNSUPPORTED_OPERATION">{t.giniActionUnsupported}</option>
           </select>

@@ -6,6 +6,12 @@ const giniSizeMappingSchema = new mongoose.Schema(
     platform: { type: String, required: true, default: "gini" },
     sizeKey: { type: String, required: true },
     sourceSize: { type: String, default: "" },
+    labels: {
+      en: { type: String, default: "" },
+      ku: { type: String, default: "" },
+      ar: { type: String, default: "" },
+    },
+    sourceSizeIds: { type: [String], default: [] },
     giniAttributeId: { type: String, default: "" },
     giniSizeValue: { type: String, default: "" },
     status: {

@@ -854,7 +854,7 @@ describe("Gini existing color-only variant updates", { concurrency: 1, timeout: 
     assert.equal(parentState().is_visible, 0);
   });
 
-  it("blocks Size-only and Color + Size products", async () => {
+  it("blocks Size-only updates until Size mappings exist", async () => {
     await connectMerchant();
     const sizeOnly = await Product.create({
       ibsherId: "size-1",

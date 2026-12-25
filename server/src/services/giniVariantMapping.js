@@ -11,6 +11,7 @@ import { GiniCatalogAuditProduct } from "../models/GiniCatalogAuditProduct.js";
 import { GiniClientError, giniGetAttribute, giniListAttributes } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
+import { waitForGiniRetry } from "../utils/giniRetry.js";
 import { collectProductSkuEntries, effectiveParentSku, productVariants } from "../utils/giniSkuGroups.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import {
@@ -20,6 +21,7 @@ import {
   localizedLabels,
   planProductVariants,
   previewMultipartPayload,
+  productHasGenuineSizeDimension,
   sizeKeyFromSize,
   validateGiniSku,
 } from "../utils/giniVariantPlan.js";
@@ -93,17 +95,30 @@ async function requestSignedGet(run) {
         err?.code === "network_error" ||
         err?.code === "server_error";
       if (!retryable || attempt > MAX_RETRIES) {
-        throw new GiniClientError(
+        const wrapped = new GiniClientError(
           sanitizeGiniText(err?.message || "Gini attribute request failed.", [
             credentials.clientId,
             credentials.clientSecret,
           ]),
           { status: err?.status || 502, code: err?.code || "request_failed", httpStatus: err?.httpStatus || 0 }
         );
+        wrapped.retryAfter = err?.retryAfter;
+        wrapped.retryAt = err?.retryAt;
+        throw wrapped;
       }
-      const retryAfter = Number(err?.retryAfter);
-      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 400 * 2 ** (attempt - 1);
-      await sleep(Math.min(waitMs, 15000));
+      const waited = await waitForGiniRetry(err, attempt, sleep);
+      if (!waited) {
+        const wrapped = new GiniClientError(
+          sanitizeGiniText(err?.message || "Gini attribute request failed.", [
+            credentials.clientId,
+            credentials.clientSecret,
+          ]),
+          { status: err?.status || 429, code: err?.code || "rate_limited", httpStatus: err?.httpStatus || 429 }
+        );
+        wrapped.retryAfter = err?.retryAfter;
+        wrapped.retryAt = err?.retryAt;
+        throw wrapped;
+      }
     }
   }
 }
@@ -242,21 +257,44 @@ export async function loadBrownstoreColors() {
   return rows;
 }
 
+function sizeLabelsFromValue(size) {
+  if (size && typeof size === "object" && (size.en || size.ku || size.ar || size.name)) {
+    return localizedLabels(size.name || size);
+  }
+  const text = String(size?.size || size || "").trim();
+  return { ku: text, en: text, ar: text };
+}
+
 export async function loadBrownstoreSizes() {
   const merchantId = String((await GiniConnection.findOne({ singletonKey: "default" }).lean())?.merchantId || "");
   if (sizeCache && sizeCache.merchantId === merchantId && Date.now() - sizeCache.at < CACHE_MS) return sizeCache.rows;
   const products = await Product.find().select("variants overrides").lean();
   const sizes = new Map();
   for (const product of products) {
+    if (!productHasGenuineSizeDimension(product)) continue;
     const seen = new Set();
     const variants = Array.isArray(product?.overrides?.variants) ? product.overrides.variants : product.variants || [];
     for (const variant of variants) {
       for (const size of variant?.sizes || []) {
         const key = sizeKeyFromSize(size?.size);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        const current = sizes.get(key) || { sizeKey: key, sourceSize: String(size.size || "").trim(), productCount: 0 };
-        current.productCount += 1;
+        if (!key) continue;
+        const labels = sizeLabelsFromValue(size);
+        const current = sizes.get(key) || {
+          sizeKey: key,
+          sourceSize: String(size.size || "").trim(),
+          labels,
+          sourceSizeIds: [],
+          sourceVariantIds: [],
+          productCount: 0,
+        };
+        if (!seen.has(key)) {
+          seen.add(key);
+          current.productCount += 1;
+        }
+        const sizeId = String(size?._id || size?.id || "").trim();
+        const variantId = String(variant?._id || variant?.id || "").trim();
+        if (sizeId && !current.sourceSizeIds.includes(sizeId)) current.sourceSizeIds.push(sizeId);
+        if (variantId && !current.sourceVariantIds.includes(variantId)) current.sourceVariantIds.push(variantId);
         sizes.set(key, current);
       }
     }
@@ -490,7 +528,7 @@ export async function clearGiniColorMapping(colorKey) {
   return mappingPublic(existing);
 }
 
-export async function listGiniSizeMappings() {
+export async function getGiniSizeMappingSummary() {
   const { merchantId } = await currentMerchant();
   await revalidateSizeMappings(merchantId);
   const [sizes, mappings, attributes] = await Promise.all([
@@ -499,11 +537,53 @@ export async function listGiniSizeMappings() {
     getGiniAttributeSnapshot(),
   ]);
   const byKey = new Map(mappings.map((row) => [row.sizeKey, row]));
+  let mapped = 0;
+  let unmapped = 0;
+  let stale = 0;
+  for (const size of sizes) {
+    const status = mappingStatus(byKey.get(size.sizeKey));
+    if (status === "mapped") mapped += 1;
+    else if (status === "stale") stale += 1;
+    else unmapped += 1;
+  }
   return {
-    sizes: sizes.map((size) => {
+    totalSizes: sizes.length,
+    mappedSizes: mapped,
+    unmappedSizes: unmapped,
+    staleSizes: stale,
+    attributes,
+  };
+}
+
+export async function listGiniSizeMappings(query = {}) {
+  const { merchantId } = await currentMerchant();
+  const page = Math.max(1, Number(query.page) || 1);
+  const limit = Math.min(48, Math.max(1, Number(query.limit) || 12));
+  const q = String(query.q || "").trim().toLowerCase();
+  const status = String(query.status || "").trim();
+  await revalidateSizeMappings(merchantId);
+  const [sizes, mappings, attributes] = await Promise.all([
+    loadBrownstoreSizes(),
+    GiniSizeMapping.find({ merchantId, platform: "gini" }).lean(),
+    getGiniAttributeSnapshot(),
+  ]);
+  const byKey = new Map(mappings.map((row) => [row.sizeKey, row]));
+  const filtered = sizes.filter((size) => {
+    const mapping = byKey.get(size.sizeKey);
+    if (status && mappingStatus(mapping) !== status) return false;
+    if (!q) return true;
+    return `${size.sizeKey} ${size.sourceSize} ${size.labels?.en || ""} ${size.labels?.ku || ""} ${size.labels?.ar || ""} ${(size.sourceSizeIds || []).join(" ")}`
+      .toLowerCase()
+      .includes(q);
+  });
+  const slice = query.page || query.limit || query.q || query.status ? filtered.slice((page - 1) * limit, page * limit) : filtered;
+  return {
+    sizes: slice.map((size) => {
       const mapping = byKey.get(size.sizeKey) || null;
       return { ...size, mappingStatus: mappingStatus(mapping), mapping: mappingPublic(mapping) };
     }),
+    pagination: { page, limit, total: filtered.length, pages: Math.ceil(filtered.length / limit) || 0 },
+    summary: await getGiniSizeMappingSummary(),
     attributes,
   };
 }
@@ -515,7 +595,8 @@ export async function saveGiniSizeMapping({ sizeKey, giniSizeValue, revision } =
     throw new GiniClientError("Select a BrownStore size and a Gini size.", { status: 400, code: "invalid_mapping" });
   }
   const sizes = await loadBrownstoreSizes();
-  if (!sizes.some((row) => row.sizeKey === key)) {
+  const source = sizes.find((row) => row.sizeKey === key);
+  if (!source) {
     throw new GiniClientError("BrownStore size was not found.", { status: 404, code: "size_not_found" });
   }
   const attributes = await getGiniAttributeSnapshot();
@@ -538,7 +619,7 @@ export async function saveGiniSizeMapping({ sizeKey, giniSizeValue, revision } =
     valueField: "giniSizeValue",
     value,
     attributeId: attributes.sizeAttribute.id,
-    extra: { sourceSize: key },
+    extra: { sourceSize: source.sourceSize || key, labels: source.labels, sourceSizeIds: source.sourceSizeIds || [] },
     revision,
   });
 }
@@ -708,7 +789,14 @@ export function readinessFor(plan, context, vendor, collection, conflicts) {
   }
   if (plan.issues.includes("missing_stock") || plan.rows.some((row) => row.stock == null)) filters.push("missing_stock");
   if (conflicts.length) filters.push("sku_conflict");
-  if (plan.issues.includes("missing_color") || plan.issues.includes("missing_variants")) filters.push("other_invalid");
+  if (
+    plan.issues.includes("missing_color") ||
+    plan.issues.includes("missing_variants") ||
+    plan.issues.includes("missing_source_id") ||
+    plan.shape === "ambiguous"
+  ) {
+    filters.push("other_invalid");
+  }
   if (!filters.length) filters.push("ready");
   return filters;
 }
@@ -835,6 +923,8 @@ function summarizeVariantRows(rows) {
     genuineVariantProducts: rows.filter((row) => row.genuineVariants).length,
     colorOnlyProducts: rows.filter((row) => row.shape === "color_only").length,
     colorSizeProducts: rows.filter((row) => row.shape === "color_size").length,
+    sizeOnlyProducts: rows.filter((row) => row.shape === "size_only").length,
+    ambiguousProducts: rows.filter((row) => row.shape === "ambiguous").length,
     ready: count("ready"),
     needsColor: count("needs_color"),
     needsSize: count("needs_size"),

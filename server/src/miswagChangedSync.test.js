@@ -418,6 +418,7 @@ describe("Miswag changed-product sync", { concurrency: 1 }, () => {
       email: "miswag-changed-sync@brownstore.test",
       passwordHash: "hash",
       role: "admin",
+      isPrimary: true,
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);
     await Partner.create({ slug: "miswag", name: "Miswag", isActive: true });

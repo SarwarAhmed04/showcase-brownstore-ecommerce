@@ -79,6 +79,7 @@ describe("Miswag category/brand discovery helpers", { concurrency: 1 }, () => {
       email: "miswag-discovery@brownstore.test",
       passwordHash: "hash",
       role: "admin",
+      isPrimary: true,
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);
     server = await listen(app());

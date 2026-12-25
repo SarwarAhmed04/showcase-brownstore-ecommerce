@@ -193,6 +193,7 @@ describe("Elryan Phase 3 catalog sync + mapping preview (mocked)", { concurrency
       email: "elryan-phase3@brownstore.test",
       passwordHash: "x",
       role: "admin",
+      isPrimary: true,
       name: "Elryan Phase3",
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);

@@ -72,6 +72,7 @@ function SharedPlatformOverview({ partnerSlug, partner, t, onOpen, onPartner }) 
           ["vendorMapping", t.giniVendorMapping],
           ["collectionMapping", t.giniCollectionMapping],
           ["colorMapping", t.giniColorMapping],
+          ["sizeMapping", t.giniSizeMapping],
           ["variantsManagement", t.giniVariantsManagement],
           ["commissions", t.existingCommissions],
           ["syncOne", t.giniSyncOneProduct],

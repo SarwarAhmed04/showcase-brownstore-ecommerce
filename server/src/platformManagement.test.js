@@ -81,6 +81,7 @@ describe("platform management", { concurrency: 1 }, () => {
       email: "platform-test@brownstore.test",
       passwordHash: "hash",
       role: "admin",
+      isPrimary: true,
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);
     await Partner.create({ slug: "old-shop", name: "Old Shop", isActive: true });

@@ -15,6 +15,7 @@ import {
   verifyRemoteIdentity,
 } from "./giniFullSyncReadiness.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
+import { waitForGiniRetry } from "../utils/giniRetry.js";
 import { vendorFromProduct } from "../utils/giniSkuMatch.js";
 
 const LOCAL_BATCH = 40;
@@ -82,6 +83,10 @@ function emptyActionCounts() {
     READY_TO_UPDATE_SIMPLE: 0,
     READY_TO_CREATE_COLOR_VARIANTS: 0,
     READY_TO_UPDATE_COLOR_VARIANTS: 0,
+    READY_TO_CREATE_SIZE_VARIANTS: 0,
+    READY_TO_UPDATE_SIZE_VARIANTS: 0,
+    READY_TO_CREATE_COLOR_SIZE_VARIANTS: 0,
+    READY_TO_UPDATE_COLOR_SIZE_VARIANTS: 0,
     UP_TO_DATE: 0,
     BLOCKED: 0,
     REMOTE_VERIFICATION_REQUIRED: 0,
@@ -110,7 +115,9 @@ function blockerBucket(code) {
   }
   if (["unresolved_duplicate", "stale_mapping", "blocked_for_gini"].includes(code)) return "unresolved_duplicate_sku";
   if (["unmapped_color", "stale_color_mapping", "mapped_color_not_on_gini"].includes(code)) return "missing_color_mapping";
-  if (["unmapped_size", "stale_size_mapping"].includes(code)) return "missing_size_mapping";
+  if (["unmapped_size", "stale_size_mapping", "mapped_size_not_on_gini", "size_attribute_missing"].includes(code)) {
+    return "missing_size_mapping";
+  }
   if (code === "variant_sku_not_approved") return "unapproved_variant_sku";
   if (["invalid_price", "price_review", "ambiguous_commission", "missing_regular_price", "ambiguous_regular_price"].includes(code)) {
     return "invalid_price";
@@ -259,9 +266,8 @@ async function requestWithRetry(fn, jobId) {
         err?.code === "network_error" ||
         err?.code === "server_error";
       if (!retryable || attempt > MAX_RETRIES) throw err;
-      const retryAfter = Number(err?.retryAfter);
-      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 400 * 2 ** (attempt - 1);
-      await sleep(Math.min(waitMs, 15000));
+      const waited = await waitForGiniRetry(err, attempt, sleep);
+      if (!waited) throw err;
     }
   }
 }

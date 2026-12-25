@@ -53,6 +53,7 @@ describe("Elryan mapping preview performance bounds", { concurrency: 1 }, () => 
       email: "elryan-perf@brownstore.test",
       passwordHash: "x",
       role: "admin",
+      isPrimary: true,
       name: "Perf",
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);

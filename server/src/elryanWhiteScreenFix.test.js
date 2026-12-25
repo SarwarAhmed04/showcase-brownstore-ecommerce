@@ -91,6 +91,7 @@ describe("Elryan catalog status excludes categories payload", { concurrency: 1 }
       email: "elryan-ws@brownstore.test",
       passwordHash: "x",
       role: "admin",
+      isPrimary: true,
       name: "WS",
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);

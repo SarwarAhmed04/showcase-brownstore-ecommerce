@@ -34,12 +34,30 @@ const STALE_HEARTBEAT_MS = 120000;
 const PAGE_LIMIT_MAX = 50;
 const DEFAULT_BATCH_LIMIT = 5;
 const SYSTEMIC_FAILURE_LIMIT = 3;
+const CREATE_VARIANT_ACTIONS = [
+  "READY_TO_CREATE_COLOR_VARIANTS",
+  "READY_TO_CREATE_SIZE_VARIANTS",
+  "READY_TO_CREATE_COLOR_SIZE_VARIANTS",
+];
+const UPDATE_VARIANT_ACTIONS = [
+  "READY_TO_UPDATE_COLOR_VARIANTS",
+  "READY_TO_UPDATE_SIZE_VARIANTS",
+  "READY_TO_UPDATE_COLOR_SIZE_VARIANTS",
+];
 const ELIGIBLE_ACTIONS = [
   "READY_TO_CREATE_SIMPLE",
   "READY_TO_UPDATE_SIMPLE",
-  "READY_TO_CREATE_COLOR_VARIANTS",
-  "READY_TO_UPDATE_COLOR_VARIANTS",
+  ...CREATE_VARIANT_ACTIONS,
+  ...UPDATE_VARIANT_ACTIONS,
 ];
+
+function isCreateVariantAction(action) {
+  return CREATE_VARIANT_ACTIONS.includes(action);
+}
+
+function isUpdateVariantAction(action) {
+  return UPDATE_VARIANT_ACTIONS.includes(action);
+}
 const PROCESSING_STATUSES = ["validating", "creating", "updating", "creating_variants", "verifying"];
 const TERMINAL_JOB_STATUSES = ["cancelled", "completed", "completed_with_issues", "failed"];
 
@@ -425,15 +443,15 @@ async function recountJob(jobId) {
     (row) => row.status === "verified_success" && row.requestedAction === "READY_TO_UPDATE_SIMPLE"
   ).length;
   const variantParentsCreatedCount = items.filter(
-    (row) => row.status === "verified_success" && row.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS"
+    (row) => row.status === "verified_success" && isCreateVariantAction(row.requestedAction)
   ).length;
   const childVariantsCreatedCount = items
-    .filter((row) => row.status === "verified_success" && row.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS")
+    .filter((row) => row.status === "verified_success" && isCreateVariantAction(row.requestedAction))
     .reduce((sum, row) => sum + (row.verifiedVariantIds || []).length, 0);
   const variantParentsUpdatedCount = items.filter(
-    (row) => row.status === "verified_success" && row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
+    (row) => row.status === "verified_success" && isUpdateVariantAction(row.requestedAction)
   ).length;
-  const updateItems = items.filter((row) => row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS");
+  const updateItems = items.filter((row) => isUpdateVariantAction(row.requestedAction));
   const relevantUpdateItems = updateItems.filter(
     (row) => ["verified_success", "partial_failure"].includes(row.status) || row.reason === "already_up_to_date"
   );
@@ -530,7 +548,7 @@ async function resolveSelection(merchant, input = {}) {
   } else if (mode === "ready_to_update") {
     rows = await GiniFullSyncPreviewResult.find({
       ...resultFilter(previewJob, filters),
-      proposedAction: { $in: ["READY_TO_UPDATE_SIMPLE", "READY_TO_UPDATE_COLOR_VARIANTS"] },
+      proposedAction: { $in: ["READY_TO_UPDATE_SIMPLE", ...UPDATE_VARIANT_ACTIONS] },
     }).lean();
   } else if (mode === "filters") {
     rows = await GiniFullSyncPreviewResult.find(resultFilter(previewJob, filters)).lean();
@@ -699,11 +717,7 @@ export async function prepareGiniFullSync(input = {}, administrator = {}) {
   const warnings = [];
   if (manifest.some((row) => row.noRuleApplies)) warnings.push("zero_commission_products");
   if (manifest.some((row) => Number(row.approvedStock) === 0)) warnings.push("zero_stock_products");
-  const limitations = [
-    "color_size_unsupported",
-    "size_only_unsupported",
-    "visibility_never_changed",
-  ];
+  const limitations = ["visibility_never_changed"];
 
   const job = await GiniFullSyncJob.create({
     merchantId: merchant.merchantId,
@@ -717,8 +731,8 @@ export async function prepareGiniFullSync(input = {}, administrator = {}) {
     selectedCount: manifest.length,
     createCount: manifest.filter((row) => row.requestedAction === "READY_TO_CREATE_SIMPLE").length,
     updateCount: manifest.filter((row) => row.requestedAction === "READY_TO_UPDATE_SIMPLE").length,
-    variantParentCount: manifest.filter((row) => row.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS").length,
-    variantParentUpdateCount: manifest.filter((row) => row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS").length,
+    variantParentCount: manifest.filter((row) => isCreateVariantAction(row.requestedAction)).length,
+    variantParentUpdateCount: manifest.filter((row) => isUpdateVariantAction(row.requestedAction)).length,
     variantChildCount: manifest.reduce((sum, row) => sum + Number(row.variantCount || 0), 0),
     excludedCount: resolved.excluded.length,
     blockedCount: resolved.excluded.filter((row) => row.proposedAction === "BLOCKED").length,
@@ -984,7 +998,7 @@ async function revalidateItem(item, merchant, credentials, context) {
     }
     if (
       remote.proposedAction === "UP_TO_DATE" &&
-      (item.requestedAction === "READY_TO_UPDATE_SIMPLE" || item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS")
+      (item.requestedAction === "READY_TO_UPDATE_SIMPLE" || isUpdateVariantAction(item.requestedAction))
     ) {
       return { ok: true, alreadyMatches: true, local, remote, product };
     }
@@ -1004,8 +1018,8 @@ async function revalidateItem(item, merchant, credentials, context) {
 
 function syncOneMode(action) {
   if (action === "READY_TO_CREATE_SIMPLE") return "create_new";
-  if (action === "READY_TO_CREATE_COLOR_VARIANTS") return "create_variants";
-  if (action === "READY_TO_UPDATE_COLOR_VARIANTS") return "update_variants";
+  if (isCreateVariantAction(action)) return "create_variants";
+  if (isUpdateVariantAction(action)) return "update_variants";
   return "update_existing";
 }
 
@@ -1023,7 +1037,7 @@ function confirmPayload(action, previewId) {
       acknowledgeSecurityStock: true,
     };
   }
-  if (action === "READY_TO_CREATE_COLOR_VARIANTS") {
+  if (isCreateVariantAction(action)) {
     return {
       previewId,
       confirm: true,
@@ -1037,7 +1051,7 @@ function confirmPayload(action, previewId) {
       acknowledgeSecurityStock: true,
     };
   }
-  if (action === "READY_TO_UPDATE_COLOR_VARIANTS") {
+  if (isUpdateVariantAction(action)) {
     return {
       previewId,
       confirm: true,
@@ -1069,30 +1083,30 @@ async function executeApprovedAction(item, administrator, lockOwner, jobId) {
   if (item.requestedAction === "READY_TO_UPDATE_SIMPLE" && previewOperation && previewOperation !== "update_existing") {
     return { status: "requires_revalidation", reason: "update_target_missing", preview };
   }
-  if (item.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS" && previewOperation !== "create_variants") {
+  if (isCreateVariantAction(item.requestedAction) && previewOperation !== "create_variants") {
     return { status: "requires_revalidation", reason: "variant_create_no_longer_eligible", preview };
   }
-  if (item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS" && previewOperation !== "update_variants") {
+  if (isUpdateVariantAction(item.requestedAction) && previewOperation !== "update_variants") {
     return { status: "requires_revalidation", reason: "variant_update_no_longer_eligible", preview };
   }
   if (
     preview.payload?.price != null &&
     Number(preview.payload.price) !== Number(item.approvedPrice) &&
-    item.requestedAction !== "READY_TO_CREATE_COLOR_VARIANTS" &&
-    item.requestedAction !== "READY_TO_UPDATE_COLOR_VARIANTS"
+    !isCreateVariantAction(item.requestedAction) &&
+    !isUpdateVariantAction(item.requestedAction)
   ) {
     return { status: "requires_revalidation", reason: "approved_price_or_stock_changed", preview };
   }
   if (
     preview.payload?.quantity != null &&
     Number(preview.payload.quantity) !== Number(item.approvedStock) &&
-    item.requestedAction !== "READY_TO_CREATE_COLOR_VARIANTS" &&
-    item.requestedAction !== "READY_TO_UPDATE_COLOR_VARIANTS"
+    !isCreateVariantAction(item.requestedAction) &&
+    !isUpdateVariantAction(item.requestedAction)
   ) {
     return { status: "requires_revalidation", reason: "approved_price_or_stock_changed", preview };
   }
   if (
-    item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS" &&
+    isUpdateVariantAction(item.requestedAction) &&
     (Number(preview.confirmation?.proposedPrice) !== Number(item.approvedPrice) ||
       Number(preview.confirmation?.proposedStock) !== Number(item.approvedStock))
   ) {
@@ -1106,9 +1120,9 @@ async function executeApprovedAction(item, administrator, lockOwner, jobId) {
         syncOnePreviewId: preview.previewId,
         idempotencyKey: preview.idempotencyKey || item.idempotencyKey || "",
         status:
-          item.requestedAction === "READY_TO_UPDATE_SIMPLE" || item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
+          item.requestedAction === "READY_TO_UPDATE_SIMPLE" || isUpdateVariantAction(item.requestedAction)
             ? "updating"
-            : item.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS"
+            : isCreateVariantAction(item.requestedAction)
               ? "creating_variants"
               : "creating",
       },
@@ -1119,9 +1133,9 @@ async function executeApprovedAction(item, administrator, lockOwner, jobId) {
   let result;
   if (item.requestedAction === "READY_TO_CREATE_SIMPLE") {
     result = await confirmGiniSyncOneCreate(confirmPayload(item.requestedAction, preview.previewId), administrator, options);
-  } else if (item.requestedAction === "READY_TO_CREATE_COLOR_VARIANTS") {
+  } else if (isCreateVariantAction(item.requestedAction)) {
     result = await confirmGiniSyncOneCreateVariants(confirmPayload(item.requestedAction, preview.previewId), administrator, options);
-  } else if (item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS") {
+  } else if (isUpdateVariantAction(item.requestedAction)) {
     result = await confirmGiniSyncOneUpdateVariants(confirmPayload(item.requestedAction, preview.previewId), administrator, options);
   } else {
     result = await confirmGiniSyncOneUpdate(confirmPayload(item.requestedAction, preview.previewId), administrator, options);
@@ -1138,7 +1152,7 @@ function mapSyncOneResult(item, executed) {
     );
     const evidence = result.evidence || result.attempt?.verificationEvidence || {};
     const mutations =
-      item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
+      isUpdateVariantAction(item.requestedAction)
         ? variantMutationIds(item, evidence, verifiedVariantIds)
         : { updatedVariantIds: item.updatedVariantIds, unchangedVariantIds: item.unchangedVariantIds };
     return {
@@ -1155,7 +1169,7 @@ function mapSyncOneResult(item, executed) {
     const evidence = result.evidence || result.attempt?.verificationEvidence || {};
     const verifiedVariantIds = (evidence.checks?.variants || []).map((row) => String(row.giniVariantId || row.id || ""));
     const mutations =
-      item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
+      isUpdateVariantAction(item.requestedAction)
         ? variantMutationIds(item, evidence, verifiedVariantIds)
         : {};
     return {
@@ -1222,7 +1236,7 @@ async function processItem(job, item, merchant, administrator) {
         brownstoreProductId: item.brownstoreProductId,
       }).lean();
       const unchangedVariantIds =
-        item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS"
+        isUpdateVariantAction(item.requestedAction)
           ? uniqueIds((identity?.variants || []).map((row) => row.giniVariantId))
           : [];
       await GiniFullSyncItem.updateOne(
@@ -1232,7 +1246,7 @@ async function processItem(job, item, merchant, administrator) {
             status: "skipped",
             reason: "already_up_to_date",
             verifiedRemoteId: checked.remote.remoteGiniId || item.remoteGiniId,
-            updatedVariantIds: item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS" ? [] : item.updatedVariantIds,
+            updatedVariantIds: isUpdateVariantAction(item.requestedAction) ? [] : item.updatedVariantIds,
             unchangedVariantIds,
             finishedAt: new Date(),
           },
@@ -1411,7 +1425,7 @@ async function reconcileInterruptedItems(job, merchant) {
           item.verifiedRemoteId = attempt.remoteProductId || item.verifiedRemoteId;
           const evidence = attempt.verificationEvidence || {};
           const verifiedVariantIds = (evidence.checks?.variants || []).map((row) => String(row.giniVariantId || row.id || ""));
-          if (item.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS") {
+          if (isUpdateVariantAction(item.requestedAction)) {
             const mutations = variantMutationIds(item, evidence, verifiedVariantIds);
             item.verifiedVariantIds = verifiedVariantIds;
             item.updatedVariantIds = mutations.updatedVariantIds;
@@ -1423,7 +1437,7 @@ async function reconcileInterruptedItems(job, merchant) {
           continue;
         }
       }
-      if (item.requestedAction !== "READY_TO_UPDATE_SIMPLE" && item.requestedAction !== "READY_TO_UPDATE_COLOR_VARIANTS" && item.sku) {
+      if (item.requestedAction !== "READY_TO_UPDATE_SIMPLE" && !isUpdateVariantAction(item.requestedAction) && item.sku) {
         if (!item.verifiedRemoteId && !item.remoteGiniId) {
           await reconcileUncertainCreate(item, credentials);
           continue;

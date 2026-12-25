@@ -102,6 +102,7 @@ describe("platform products page", { concurrency: 1, timeout: 180000 }, () => {
       email: "platform-products@brownstore.test",
       passwordHash: "hash",
       role: "admin",
+      isPrimary: true,
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);
     await seedPartners();

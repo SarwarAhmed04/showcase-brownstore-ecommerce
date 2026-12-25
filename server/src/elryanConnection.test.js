@@ -321,6 +321,7 @@ describe("Elryan connection state and catalog reads", { concurrency: 1 }, () => 
       email: "elryan-admin@brownstore.test",
       passwordHash: "x",
       role: "admin",
+      isPrimary: true,
       name: "Elryan Admin",
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);

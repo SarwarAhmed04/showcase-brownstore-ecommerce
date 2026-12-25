@@ -88,7 +88,9 @@ export function itemStatusLabel(t, status) {
 export function completedResultLabel(t, row = {}) {
   if (row.status !== "verified_success") return itemStatusLabel(t, row.status);
   if (row.requestedAction === "READY_TO_UPDATE_SIMPLE") return t.giniUpdatedSuccessfully;
-  if (row.requestedAction === "READY_TO_UPDATE_COLOR_VARIANTS") return t.giniVariantParentsUpdated;
+  if (String(row.requestedAction || "").startsWith("READY_TO_UPDATE") && String(row.requestedAction || "").includes("VARIANT")) {
+    return t.giniVariantParentsUpdated;
+  }
   if (String(row.requestedAction || "").startsWith("READY_TO_CREATE")) return t.giniCreatedSuccessfully;
   return t.giniItemVerifiedSuccess;
 }
@@ -133,6 +135,11 @@ const CODE_KEYS = {
   unmapped_color: "giniMissingColorMappings",
   stale_color_mapping: "giniMissingColorMappings",
   mapped_color_not_on_gini: "giniMissingColorMappings",
+  unmapped_size: "giniNeedsSizeMapping",
+  stale_size_mapping: "giniNeedsSizeMapping",
+  mapped_size_not_on_gini: "giniNeedsSizeMapping",
+  size_attribute_missing: "giniSizeAttributeRequired",
+  ambiguous_variant_structure: "giniTypeAmbiguous",
   variant_sku_not_approved: "giniUnapprovedVariantSkus",
   invalid_variant_stock: "giniBlockInvalidVariantStock",
   invalid_variant_image: "giniBlockInvalidVariantImage",

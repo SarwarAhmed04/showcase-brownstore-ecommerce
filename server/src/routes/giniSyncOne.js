@@ -1,5 +1,4 @@
 import { Router } from "express";
-import { GiniClientError } from "../services/giniClient.js";
 import {
   confirmGiniSyncOneUpdate,
   listGiniSyncOneAttempts,
@@ -15,21 +14,12 @@ import {
 } from "../services/giniSyncOneCreateVariants.js";
 import { confirmGiniSyncOneUpdateVariants } from "../services/giniSyncOneUpdateVariants.js";
 import { assertNoGiniSecretLeak } from "../utils/giniRedact.js";
+import { sendGiniRouteError } from "../utils/giniRouteError.js";
 
 export const giniSyncOneRouter = Router();
 
 function fail(res, err, fallback) {
-  if (err instanceof GiniClientError) {
-    return res.status(err.status >= 400 && err.status < 600 ? err.status : 400).json({
-      message: err.message || fallback,
-      code: err.code || undefined,
-    });
-  }
-  const status = Number(err?.status) || 500;
-  if (status >= 500) console.error("Gini sync-one route error");
-  return res.status(status >= 400 && status < 600 ? status : 500).json({
-    message: status >= 500 ? fallback : err?.message || fallback,
-  });
+  return sendGiniRouteError(res, err, fallback, "Gini sync-one route error");
 }
 
 function administrator(req) {

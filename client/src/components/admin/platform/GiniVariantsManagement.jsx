@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../../api";
 import { imgUrl } from "../../../lib/img";
+import {
+  colorGroupCount,
+  displayOptionLabel,
+  displayOptionList,
+  sellableVariantCount,
+} from "../../../lib/giniVariantsDisplay";
 
 const BUTTON =
   "rounded-full bg-brown px-4 py-2.5 text-sm font-semibold text-cream disabled:opacity-50";
@@ -80,7 +86,9 @@ export default function GiniVariantsManagement({ t }) {
     () => [
       [t.giniGenuineVariantProducts, summary?.genuineVariantProducts ?? 0],
       [t.giniColorOnlyProducts, summary?.colorOnlyProducts ?? 0],
+      [t.giniSizeOnlyProducts, summary?.sizeOnlyProducts ?? 0],
       [t.giniColorSizeProducts, summary?.colorSizeProducts ?? 0],
+      [t.giniAmbiguousProducts, summary?.ambiguousProducts ?? 0],
       [t.giniVariantReady, summary?.ready ?? 0],
       [t.giniNeedsColorMapping, summary?.needsColor ?? 0],
       [t.giniNeedsSizeMapping, summary?.needsSize ?? 0],
@@ -199,24 +207,35 @@ export default function GiniVariantsManagement({ t }) {
         {notice ? <p className="mt-4 text-sm text-emerald-800">{notice}</p> : null}
       </section>
 
-      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        {cards.map(([label, value]) => (
-          <div key={label} className="rounded-3xl bg-white p-4 shadow-sm ring-1 ring-brown/5">
-            <p className="text-xs font-semibold text-brown/50">{label}</p>
-            <p className="mt-2 font-display text-2xl">{value}</p>
-          </div>
-        ))}
+      <section className="space-y-3">
+        <p className="text-[11px] font-semibold tracking-[0.2em] text-tan uppercase">{t.giniProductSummaryCounters}</p>
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          {cards.map(([label, value]) => (
+            <div key={label} className="rounded-3xl bg-white p-4 shadow-sm ring-1 ring-brown/5">
+              <p className="text-xs font-semibold text-brown/50">{label}</p>
+              <p className="mt-2 font-display text-2xl">{value}</p>
+            </div>
+          ))}
+        </div>
       </section>
 
       <section className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5">
         <p className="text-[11px] font-semibold tracking-[0.2em] text-tan uppercase">{t.giniSizeMapping}</p>
+        <p className="mt-2 text-sm text-brown/55">{t.giniSizeMappingHint}</p>
+        {attributes.sizeConfigurationRequired ? (
+          <p className="mt-2 text-sm text-amber-800">{t.giniSizeAttributeManualSetup}</p>
+        ) : null}
         <div className="mt-4 grid gap-3">
           {sizes.map((size) => (
             <div key={size.sizeKey} className="grid gap-3 rounded-2xl bg-cream p-4 md:grid-cols-[1fr_1fr_auto]">
               <div>
-                <p className="text-sm font-semibold">{size.sourceSize}</p>
+                <p className="text-sm font-semibold">{displayOptionLabel(size.sourceSize)}</p>
                 <p className="text-xs text-brown/50">
                   {t.giniProductCount}: {size.productCount}
+                  {size.mappingStatus ? ` · ${size.mappingStatus}` : ""}
+                </p>
+                <p className="text-xs text-brown/50">
+                  {[size.labels?.en, size.labels?.ku, size.labels?.ar].filter(Boolean).join(" · ") || size.sourceSize}
                 </p>
               </div>
               <select
@@ -233,7 +252,12 @@ export default function GiniVariantsManagement({ t }) {
                 ))}
               </select>
               <div className="flex flex-wrap gap-2">
-                <button type="button" className={BUTTON} disabled={busy} onClick={() => onSaveSize(size)}>
+                <button
+                  type="button"
+                  className={BUTTON}
+                  disabled={busy || attributes.sizeConfigurationRequired}
+                  onClick={() => onSaveSize(size)}
+                >
                   {t.giniSaveMapping}
                 </button>
                 {size.mapping && size.mapping.status !== "cleared" ? (
@@ -299,18 +323,29 @@ export default function GiniVariantsManagement({ t }) {
                 {statusLabel(t, row.validationStatus)}
               </span>
             </div>
-            <dl className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <p className="mt-4 text-[11px] font-semibold tracking-[0.2em] text-tan uppercase">{t.giniSellableVariantCounters}</p>
+            <dl className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
               <div>
-                <dt className="text-xs font-semibold text-brown/50">{t.giniVariantCount}</dt>
-                <dd className="mt-1 text-sm font-semibold">{row.variantCount}</dd>
+                <dt className="text-xs font-semibold text-brown/50">{t.giniSellableVariants}</dt>
+                <dd className="mt-1 text-sm font-semibold">{sellableVariantCount(row)}</dd>
               </div>
+              {colorGroupCount(row) != null ? (
+                <div>
+                  <dt className="text-xs font-semibold text-brown/50">{t.giniColorGroups}</dt>
+                  <dd className="mt-1 text-sm font-semibold">{colorGroupCount(row)}</dd>
+                </div>
+              ) : null}
               <div>
                 <dt className="text-xs font-semibold text-brown/50">{t.giniColors}</dt>
-                <dd className="mt-1 text-sm font-semibold">{(row.colors || []).join(", ") || "—"}</dd>
+                <dd className="mt-1 text-sm font-semibold">{displayOptionList(row.colors)}</dd>
               </div>
               <div>
                 <dt className="text-xs font-semibold text-brown/50">{t.giniSizes}</dt>
-                <dd className="mt-1 text-sm font-semibold">{(row.sizes || []).join(", ") || "—"}</dd>
+                <dd className="mt-1 text-sm font-semibold">{displayOptionList(row.sizes)}</dd>
+              </div>
+              <div>
+                <dt className="text-xs font-semibold text-brown/50">{t.giniTotalStock}</dt>
+                <dd className="mt-1 text-sm font-semibold">{row.stock}</dd>
               </div>
               <div>
                 <dt className="text-xs font-semibold text-brown/50">{t.giniSourcePriceStock}</dt>
@@ -332,7 +367,9 @@ export default function GiniVariantsManagement({ t }) {
             </p>
             {row.pricing ? (
               <p className="mt-1 text-xs text-brown/55">
-                {t.giniWinningRule}: {row.pricing.priceReview ? t.giniPriceReviewRequired : row.pricing.winningRule ? `${row.pricing.commissionScope} · ${row.pricing.commissionPercentage}%` : t.giniNoCommissionRule}
+                {t.giniBrownstorePricingRule}: {row.pricing.priceReview ? t.giniPriceReviewRequired : row.pricing.winningRule ? `${row.pricing.commissionScope} · ${row.pricing.commissionPercentage}%` : t.giniNoCommissionRule}
+                {" · "}
+                {t.giniMerchantFeeUnverified}
                 {" · "}
                 {t.giniFinalPrice}: {row.pricing.finalPrice == null ? "—" : row.pricing.finalPrice}
               </p>
@@ -357,6 +394,12 @@ export default function GiniVariantsManagement({ t }) {
           <p className="mt-2 text-sm text-brown/55">
             {preview.plan?.name} · {preview.plan?.parentSku}
           </p>
+          <p className="mt-2 text-[11px] font-semibold tracking-[0.2em] text-tan uppercase">{t.giniSellableVariantCounters}</p>
+          <p className="mt-1 text-sm text-brown/70">
+            {t.giniSellableVariants}: {sellableVariantCount(preview.plan)}
+            {colorGroupCount(preview.plan) != null ? ` · ${t.giniColorGroups}: ${colorGroupCount(preview.plan)}` : ""}
+            {` · ${t.giniTotalStock}: ${(preview.plan?.rows || []).reduce((sum, row) => sum + (Number(row.stock) || 0), 0)}`}
+          </p>
           <p className="mt-1 text-xs text-brown/55">
             {t.giniRemoteVariantStatus}: {preview.remoteVariantStatus === "checked" ? t.giniRemoteChecked : t.giniRemoteUnverified}
           </p>
@@ -372,7 +415,7 @@ export default function GiniVariantsManagement({ t }) {
                   {row.image ? <img src={productImg(row.image)} alt="" className="h-12 w-12 rounded-xl object-cover" /> : null}
                   <div>
                     <p className="text-sm font-semibold">
-                      {(row.colorLabels?.en || row.colorKey || "—") + (row.sizeLabel ? ` · ${row.sizeLabel}` : "")}
+                      {(row.colorLabels?.en || row.colorKey || "—") + (row.sizeLabel ? ` · ${displayOptionLabel(row.sizeLabel)}` : "")}
                     </p>
                     <p className="text-xs text-brown/55">
                       {t.giniSourcePriceStock}: {row.price} · {row.stock == null ? "—" : row.stock}
@@ -384,7 +427,7 @@ export default function GiniVariantsManagement({ t }) {
                       if (!priced) return null;
                       return (
                         <p className="text-xs text-brown/55">
-                          {t.giniBasePrice}: {priced.sourcePrice == null ? "—" : priced.sourcePrice} · {t.giniCommissionPercent}:{" "}
+                          {t.giniBasePrice}: {priced.sourcePrice == null ? "—" : priced.sourcePrice} · {t.giniBrownstorePricingPercent}:{" "}
                           {priced.commissionPercentage}% · {t.giniFinalPrice}: {priced.finalPrice == null ? "—" : priced.finalPrice}
                           {priced.priceReview ? ` · ${t.giniPriceReviewRequired}` : ""}
                         </p>

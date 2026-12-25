@@ -12,6 +12,13 @@ import { GiniClientError, giniCreateProduct, giniGetProduct, giniListProductBran
 import { resolveGiniCredentials } from "./giniConnection.js";
 import { giniSyncOneLockOwner, verifyGiniSyncOneRemote } from "./giniSyncOne.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
+import {
+  claimReadyGiniPreview,
+  expireGiniPreviewAfterLookupFailure,
+  isUncertainGiniWrite,
+  releaseGiniPreviewClaim,
+  withGiniReadRetry,
+} from "../utils/giniRetry.js";
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -129,9 +136,11 @@ async function resolveBrand(credentials, categoryId, sourceBrand) {
   if (!sourceBrand || !categoryId) {
     return { matched: false, omitted: true, reason: "no_source_brand", brand: null };
   }
-  const listed = await giniListProductBrands(
-    { ...credentials, timeoutMs: 15000 },
-    { category_id: categoryId, query: sourceBrand, per_page: 50 }
+  const listed = await withGiniReadRetry(() =>
+    giniListProductBrands(
+      { ...credentials, timeoutMs: 15000 },
+      { category_id: categoryId, query: sourceBrand, per_page: 50 }
+    )
   );
   const rows = Array.isArray(listed.json?.data) ? listed.json.data : [];
   const exact = rows.filter((row) => String(row?.name || "").trim().toLowerCase() === sourceBrand.toLowerCase());
@@ -360,7 +369,7 @@ export async function previewGiniSyncOneCreateFromRequest(productId, administrat
 }
 
 async function lookupSku(credentials, sku) {
-  const listed = await giniListProducts({ ...credentials, timeoutMs: 15000 }, { sku, per_page: 5 });
+  const listed = await withGiniReadRetry(() => giniListProducts({ ...credentials, timeoutMs: 15000 }, { sku, per_page: 5 }));
   if (!Array.isArray(listed.json?.data) && !Array.isArray(listed.json)) {
     fail("The Gini SKU lookup returned an incomplete response.", 502, "lookup_failed");
   }
@@ -369,7 +378,7 @@ async function lookupSku(credentials, sku) {
 }
 
 async function readCreated(credentials, productId) {
-  const result = await giniGetProduct({ ...credentials, timeoutMs: 15000 }, productId);
+  const result = await withGiniReadRetry(() => giniGetProduct({ ...credentials, timeoutMs: 15000 }, productId));
   return result.json?.data || null;
 }
 
@@ -427,7 +436,7 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
     fail("Confirm that no existing Gini products will be updated or deleted.", 400, "confirmation_required");
   }
 
-  const preview = await GiniSyncOnePreview.findById(input.previewId);
+  let preview = await GiniSyncOnePreview.findById(input.previewId);
   if (!preview) fail("Create preview was not found.", 404, "missing_preview");
   if (preview.operation !== "create_new") fail("This preview is not a create preview.", 409, "wrong_operation");
   if (preview.consumedAt) fail("This preview was already used.", 409, "duplicate_submission");
@@ -442,9 +451,15 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
     owner: lockOwner,
     jobId: options.jobId || "",
   });
+  let claimedPreview = preview;
   try {
+  claimedPreview = await claimReadyGiniPreview(preview._id);
+  preview = claimedPreview;
   const verified = await verifyGiniSyncOneRemote(preview.brownstoreProductId);
-  if (verified.remoteIdentity?.lookupFailed) fail("Remote SKU lookup failed. Creation is blocked.", 409, "lookup_failed");
+  if (verified.remoteIdentity?.lookupFailed) {
+    await expireGiniPreviewAfterLookupFailure(claimedPreview);
+    fail("Remote SKU lookup failed. Creation is blocked. Generate a new preview after revalidation.", 409, "lookup_failed");
+  }
   if (!verified.remoteIdentity?.confirmedAbsent) fail("The SKU is not confirmed absent from Gini.", 409, "sku_not_absent");
   if (verified.blocked) fail("Local validation failed. Generate a new preview.", 409, "validation_failed");
   if (verified.noRuleApplies && input.acknowledgeNoCommissionRule !== true) {
@@ -476,9 +491,11 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
   if (existing.length) fail("The SKU already exists in Gini. Creation stopped.", 409, "duplicate_sku_conflict");
 
   await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey);
-  preview.consumedAt = new Date();
-  preview.status = "creating";
-  await preview.save();
+  claimedPreview.consumedAt = new Date();
+  claimedPreview.status = "creating";
+  await claimedPreview.save();
+  preview.consumedAt = claimedPreview.consumedAt;
+  preview.status = claimedPreview.status;
 
   const payload = preview.createPayload || preview.payload;
   const fields = [
@@ -538,11 +555,12 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
         attempt.errorMessage = "Gini rejected the SKU as a duplicate. The SKU was not renamed and no existing product was updated.";
         attempt.finishedAt = new Date();
         await attempt.save();
-        preview.status = attempt.requestStatus;
-        await preview.save();
+        claimedPreview.status = attempt.requestStatus;
+        await claimedPreview.save();
+        preview.status = claimedPreview.status;
         return { status: attempt.requestStatus, verified: false, retried: false, attempt: publicAttempt(attempt) };
       }
-      const timedOut = err?.code === "timeout" || err?.classification === "timeout";
+      const timedOut = isUncertainGiniWrite(err);
       if (timedOut) {
         const found = await lookupSku(credentials, preview.sku).catch(() => null);
         if (found?.length === 1) {
@@ -565,8 +583,9 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
               { upsert: true }
             );
           }
-          preview.status = attempt.requestStatus;
-          await preview.save();
+          claimedPreview.status = attempt.requestStatus;
+          await claimedPreview.save();
+          preview.status = claimedPreview.status;
           return {
             status: attempt.requestStatus,
             verified: readback.ok,
@@ -580,8 +599,9 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
         attempt.errorMessage = sanitizeGiniText(err.message);
         attempt.finishedAt = new Date();
         await attempt.save();
-        preview.status = attempt.requestStatus;
-        await preview.save();
+        claimedPreview.status = attempt.requestStatus;
+        await claimedPreview.save();
+        preview.status = claimedPreview.status;
         return { status: attempt.requestStatus, verified: false, retried: false, attempt: publicAttempt(attempt) };
       }
       attempt.requestStatus = "failed";
@@ -589,8 +609,9 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
       attempt.errorMessage = sanitizeGiniText(err.message);
       attempt.finishedAt = new Date();
       await attempt.save();
-      preview.status = "failed";
-      await preview.save();
+      claimedPreview.status = "failed";
+      await claimedPreview.save();
+      preview.status = claimedPreview.status;
       err.syncOneAttemptId = String(attempt._id);
       err.syncOnePreviewId = String(preview._id);
       throw err;
@@ -616,8 +637,9 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
     }
     attempt.finishedAt = new Date();
     await attempt.save();
-    preview.status = attempt.requestStatus;
-    await preview.save();
+    claimedPreview.status = attempt.requestStatus;
+    await claimedPreview.save();
+    preview.status = claimedPreview.status;
     if (remoteId) {
       await GiniProductIdentity.findOneAndUpdate(
         { merchantId: preview.merchantId, brownstoreProductId: preview.brownstoreProductId },
@@ -642,6 +664,7 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
     await GiniSyncOneCreateLock.deleteOne({ merchantId: preview.merchantId, sku: preview.sku });
   }
   } finally {
+    await releaseGiniPreviewClaim(claimedPreview);
     if (writeLock?.created !== false) {
       await releaseGiniProductWriteLock({
         merchantId: preview.merchantId,

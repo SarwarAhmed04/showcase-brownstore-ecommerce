@@ -157,6 +157,7 @@ describe("Elryan Phase 3.1 smart + manual mapping save", () => {
       email: "elryan-p31@example.com",
       passwordHash: "x",
       role: "admin",
+      isPrimary: true,
       name: "Elryan P31 Admin",
     });
     token = jwt.sign({ sub: String(admin._id), role: "admin" }, process.env.JWT_SECRET, {

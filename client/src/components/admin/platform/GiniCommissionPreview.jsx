@@ -53,6 +53,7 @@ export default function GiniCommissionPreview({ t }) {
       <p className="text-[11px] font-semibold tracking-[0.2em] text-tan uppercase">{t.giniPricePreview}</p>
       <p className="mt-2 max-w-3xl text-sm text-brown/55">{t.giniPricePreviewHint}</p>
       <p className="mt-2 max-w-3xl text-sm text-brown/55">{t.giniNoRuleBehavior}</p>
+      <p className="mt-2 max-w-3xl text-sm text-brown/55">{t.giniMerchantFeeUnverified}</p>
       <div className="mt-4">
         <input
           className={CONTROL}
@@ -95,7 +96,7 @@ export default function GiniCommissionPreview({ t }) {
                   </dd>
                 </div>
                 <div>
-                  <dt className="text-xs font-semibold text-brown/50">{t.giniWinningRule}</dt>
+                  <dt className="text-xs font-semibold text-brown/50">{t.giniBrownstorePricingRule}</dt>
                   <dd className="mt-1 text-sm font-semibold">{ruleLabel(t, pricing)}</dd>
                 </div>
                 <div>
@@ -122,7 +123,7 @@ export default function GiniCommissionPreview({ t }) {
                     <dd className="mt-1 text-sm font-semibold">{pricing.commissionScope || t.giniNoCommissionRule}</dd>
                   </div>
                   <div>
-                    <dt className="text-xs font-semibold text-brown/50">{t.giniCommissionPercent}</dt>
+                    <dt className="text-xs font-semibold text-brown/50">{t.giniBrownstorePricingPercent}</dt>
                     <dd className="mt-1 text-sm font-semibold">{pricing.commissionPercentage}%</dd>
                   </div>
                   <div>
@@ -144,7 +145,7 @@ export default function GiniCommissionPreview({ t }) {
                     <p key={`${variant.variantId}:${variant.sizeId}`} className="mt-2 text-xs text-brown/60">
                       {variant.variantId}
                       {variant.sizeId ? ` · ${variant.sizeId}` : ""} · {t.giniSourcePriceStock}: {money(variant.sourcePrice)} ·{" "}
-                      {t.giniCommissionPercent}: {variant.commissionPercentage}% · {t.giniFinalPrice}: {money(variant.finalPrice)}
+                      {t.giniBrownstorePricingPercent}: {variant.commissionPercentage}% · {t.giniFinalPrice}: {money(variant.finalPrice)}
                       {variant.priceReview ? ` · ${t.giniPriceReviewRequired}` : ""}
                     </p>
                   ))

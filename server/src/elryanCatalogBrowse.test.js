@@ -154,6 +154,7 @@ describe("Elryan category children API (mocked)", { concurrency: 1 }, () => {
       email: "elryan-browse-admin@brownstore.test",
       passwordHash: "x",
       role: "admin",
+      isPrimary: true,
       name: "Elryan Browse Admin",
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);

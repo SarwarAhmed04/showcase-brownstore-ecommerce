@@ -24,6 +24,7 @@ import { setGiniFetch } from "./services/giniClient.js";
 import { setGiniImageFetch } from "./utils/giniImageDownload.js";
 import { refreshGiniCategories, saveGiniCollectionMapping } from "./services/giniCollectionMapping.js";
 import { resetGiniSyncOneLocks } from "./services/giniSyncOne.js";
+import { setGiniRetrySleep } from "./utils/giniRetry.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-sync-one-test-secret";
 
@@ -65,13 +66,15 @@ async function call(method, urlPath, { body, auth = true, tokenValue = token } =
   return { status: response.status, json, raw: JSON.stringify(json) };
 }
 
-function mockResponse(status, body = {}) {
+function mockResponse(status, body = {}, extraHeaders = {}) {
   const text = JSON.stringify(body);
   return {
     status,
     headers: {
       get(name) {
-        return String(name || "").toLowerCase() === "content-type" ? "application/json" : null;
+        const key = String(name || "").toLowerCase();
+        if (key === "content-type") return "application/json";
+        return extraHeaders[key] || extraHeaders[name] || null;
       },
     },
     async text() {
@@ -231,6 +234,7 @@ describe("Gini sync one product", { concurrency: 1, timeout: 120000 }, () => {
   after(async () => {
     setGiniFetch(null);
     setGiniImageFetch(null);
+    setGiniRetrySleep(null);
     await new Promise((resolve) => server.close(resolve));
     await mongoose.disconnect();
     await memory.stop();
@@ -242,6 +246,7 @@ describe("Gini sync one product", { concurrency: 1, timeout: 120000 }, () => {
     patchImpl = null;
     timeoutOnce = false;
     resetGiniSyncOneLocks();
+    setGiniRetrySleep(async () => {});
     setGiniFetch(null);
     setGiniImageFetch(async () => ({
       status: 404,
@@ -589,5 +594,183 @@ describe("Gini sync one product", { concurrency: 1, timeout: 120000 }, () => {
     const miswag = await Commission.find({ partner: "miswag" }).lean();
     assert.equal(miswag.length, 1);
     assert.equal(miswag[0].percentage, 12);
+  });
+
+  it("retries a rate-limited lookup after Retry-After and then verifies the remote product", async () => {
+    await connectMerchant();
+    const product = await readyProduct();
+    let hits = 0;
+    const waits = [];
+    setGiniRetrySleep(async (ms) => {
+      waits.push(ms);
+    });
+    setGiniFetch(async (url, options) => {
+      const method = String(options?.method || "GET").toUpperCase();
+      methods.push(method);
+      const parsed = new URL(url);
+      if (method === "GET" && parsed.pathname === "/api/v2.0/third-party/products") {
+        hits += 1;
+        if (hits === 1) return mockResponse(429, { error: "slow down" }, { "retry-after": "0" });
+        const sku = parsed.searchParams.get("sku") || "";
+        const data = remoteProducts.filter((row) => !sku || row.sku === sku);
+        return mockResponse(200, { data, meta: { current_page: 1, last_page: 1, total: data.length } });
+      }
+      const detail = parsed.pathname.match(/^\/api\/v2\.0\/third-party\/products\/([^/]+)$/);
+      if (method === "GET" && detail) {
+        const found = remoteProducts.find((row) => String(row.id) === decodeURIComponent(detail[1]));
+        return found ? mockResponse(200, { data: found }) : mockResponse(404, { message: "Product not found." });
+      }
+      if (method !== "GET") return mockResponse(500, { error: "unexpected write" });
+      return mockResponse(404, { error: "not found" });
+    });
+    const verified = await call("POST", "/api/admin/platforms/gini/sync-one/verify-remote", {
+      body: { productId: String(product._id) },
+    });
+    assert.equal(verified.status, 200, verified.raw);
+    assert.equal(verified.json.remoteIdentity.verified, true);
+    assert.equal(verified.json.remoteIdentity.lookupFailed, false);
+    assert.equal(hits >= 2, true);
+    assert.deepEqual(waits, [0]);
+    assert.equal(methods.includes("PATCH"), false);
+  });
+
+  it("honors an HTTP-date Retry-After and exhausts bounded read retries without treating lookup failure as absence", async () => {
+    await connectMerchant();
+    const product = await readyProduct();
+    const waits = [];
+    setGiniRetrySleep(async (ms) => {
+      waits.push(ms);
+    });
+    const retryAt = new Date(Date.now() + 1500).toUTCString();
+    setGiniFetch(async (url, options) => {
+      const method = String(options?.method || "GET").toUpperCase();
+      methods.push(method);
+      const parsed = new URL(url);
+      if (method === "GET" && parsed.pathname === "/api/v2.0/third-party/products") {
+        return mockResponse(429, { error: "slow down" }, { "retry-after": retryAt });
+      }
+      if (method !== "GET") return mockResponse(500, { error: "unexpected write" });
+      return mockResponse(404, { error: "not found" });
+    });
+    const verified = await call("POST", "/api/admin/platforms/gini/sync-one/verify-remote", {
+      body: { productId: String(product._id) },
+    });
+    assert.equal(verified.status, 200, verified.raw);
+    assert.equal(verified.json.remoteIdentity.lookupFailed, true);
+    assert.equal(verified.json.remoteIdentity.confirmedAbsent, false);
+    assert.equal(verified.json.remoteIdentity.reason, "rate_limited");
+    assert.equal(Boolean(verified.json.remoteIdentity.retryAfter), true);
+    assert.equal(waits.length, 3);
+    assert.equal(waits.every((ms) => ms >= 0 && ms <= 1500), true);
+    assert.equal(methods.includes("PATCH"), false);
+    assert.equal(methods.includes("POST"), false);
+  });
+
+  it("blocks confirmation after a failed lookup and requires a fresh preview", async () => {
+    await connectMerchant();
+    const product = await readyProduct();
+    const preview = await call("POST", "/api/admin/platforms/gini/sync-one/preview", {
+      body: { productId: String(product._id) },
+    });
+    assert.equal(preview.json.status, "ready_for_confirmation", preview.raw);
+    setGiniFetch(async (url, options) => {
+      const method = String(options?.method || "GET").toUpperCase();
+      methods.push(method);
+      if (method !== "GET") return mockResponse(500, { error: "unexpected write" });
+      return mockResponse(429, { error: "slow down" }, { "retry-after": "0" });
+    });
+    const blocked = await call("POST", "/api/admin/platforms/gini/sync-one/confirm", {
+      body: {
+        previewId: preview.json.previewId,
+        confirm: true,
+        acknowledgeNoCreate: true,
+        acknowledgeVisibilityUnchanged: true,
+        acknowledgeNoCommissionRule: true,
+      },
+    });
+    assert.equal(blocked.status, 409);
+    assert.equal(["lookup_failed", "rate_limited"].includes(blocked.json.code), true);
+    assert.equal(methods.includes("PATCH"), false);
+    const stale = await GiniSyncOnePreview.findById(preview.json.previewId).lean();
+    assert.notEqual(stale.status, "ready_for_confirmation");
+    installFetch();
+    const reused = await call("POST", "/api/admin/platforms/gini/sync-one/confirm", {
+      body: {
+        previewId: preview.json.previewId,
+        confirm: true,
+        acknowledgeNoCreate: true,
+        acknowledgeVisibilityUnchanged: true,
+        acknowledgeNoCommissionRule: true,
+      },
+    });
+    assert.equal(reused.status, 409);
+    assert.equal(methods.filter((method) => method === "PATCH").length, 0);
+  });
+
+  it("does not automatically retry a rate-limited mutation and reconciles with a read-only lookup", async () => {
+    await connectMerchant();
+    const product = await readyProduct();
+    const preview = await call("POST", "/api/admin/platforms/gini/sync-one/preview", {
+      body: { productId: String(product._id) },
+    });
+    let patches = 0;
+    setGiniFetch(async (url, options) => {
+      const method = String(options?.method || "GET").toUpperCase();
+      methods.push(method);
+      const parsed = new URL(url);
+      if (method === "GET" && parsed.pathname === "/api/v2.0/third-party/products") {
+        const sku = parsed.searchParams.get("sku") || "";
+        const data = remoteProducts.filter((row) => !sku || row.sku === sku);
+        return mockResponse(200, { data, meta: { current_page: 1, last_page: 1, total: data.length } });
+      }
+      const detail = parsed.pathname.match(/^\/api\/v2\.0\/third-party\/products\/([^/]+)$/);
+      if (method === "GET" && detail) {
+        const found = remoteProducts.find((row) => String(row.id) === decodeURIComponent(detail[1]));
+        return found ? mockResponse(200, { data: found }) : mockResponse(404, { message: "Product not found." });
+      }
+      const stock = parsed.pathname.match(/^\/api\/v2\.0\/third-party\/products\/([^/]+)\/stock$/);
+      if (method === "PATCH" && stock) {
+        patches += 1;
+        return mockResponse(429, { error: "slow down" }, { "retry-after": "0" });
+      }
+      if (method !== "GET") return mockResponse(500, { error: "unexpected write" });
+      return mockResponse(404, { error: "not found" });
+    });
+    const confirmed = await call("POST", "/api/admin/platforms/gini/sync-one/confirm", {
+      body: {
+        previewId: preview.json.previewId,
+        confirm: true,
+        acknowledgeNoCreate: true,
+        acknowledgeVisibilityUnchanged: true,
+        acknowledgeNoCommissionRule: true,
+      },
+    });
+    assert.equal(patches, 1);
+    assert.equal(confirmed.json.retried, false);
+    assert.notEqual(confirmed.json.status, "verified_success");
+    assert.equal(remoteProducts[0].price, 45000);
+  });
+
+  it("rejects concurrent confirmation of the same preview", async () => {
+    await connectMerchant();
+    const product = await readyProduct();
+    const preview = await call("POST", "/api/admin/platforms/gini/sync-one/preview", {
+      body: { productId: String(product._id) },
+    });
+    const body = {
+      previewId: preview.json.previewId,
+      confirm: true,
+      acknowledgeNoCreate: true,
+      acknowledgeVisibilityUnchanged: true,
+      acknowledgeNoCommissionRule: true,
+    };
+    const [first, second] = await Promise.all([
+      call("POST", "/api/admin/platforms/gini/sync-one/confirm", { body }),
+      call("POST", "/api/admin/platforms/gini/sync-one/confirm", { body }),
+    ]);
+    const statuses = [first.status, second.status].sort();
+    assert.equal(statuses[0], 200);
+    assert.equal(statuses[1], 409);
+    assert.equal(methods.filter((method) => method === "PATCH").length, 1);
   });
 });

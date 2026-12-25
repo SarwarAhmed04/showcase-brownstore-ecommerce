@@ -6,6 +6,7 @@ const giniProductIdentitySchema = new mongoose.Schema(
     brownstoreProductId: { type: String, required: true },
     giniProductId: { type: String, required: true },
     sku: { type: String, required: true },
+    ibsherProductId: { type: String, default: "" },
     createdByAttemptId: { type: String, default: "" },
     variants: {
       type: [
@@ -16,6 +17,8 @@ const giniProductIdentitySchema = new mongoose.Schema(
           sku: { type: String, default: "" },
           colorKey: { type: String, default: "" },
           mappedColor: { type: String, default: "" },
+          sizeKey: { type: String, default: "" },
+          mappedSize: { type: String, default: "" },
         },
       ],
       default: [],

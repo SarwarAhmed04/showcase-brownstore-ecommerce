@@ -140,17 +140,41 @@ export function validateVariantImage(url) {
   return { ok: true, reason: "", sizeStatus: "unverified" };
 }
 
+function sizeLabelsForVariant(variant) {
+  const labels = new Set();
+  for (const size of variant?.sizes || []) {
+    const key = sizeKeyFromSize(size?.size);
+    if (key) labels.add(key);
+  }
+  return labels;
+}
+
 export function productHasGenuineSizeDimension(product) {
   const variants = productVariants(product);
-  const sizeCounts = variants.map((variant) => (Array.isArray(variant?.sizes) ? variant.sizes.length : 0));
-  const sizeLabels = new Set();
-  for (const variant of variants) {
-    for (const size of variant?.sizes || []) {
-      const key = sizeKeyFromSize(size?.size);
-      if (key) sizeLabels.add(key);
-    }
+  if (variants.some((variant) => (Array.isArray(variant?.sizes) ? variant.sizes.length : 0) > 1)) {
+    return true;
   }
-  return sizeCounts.some((count) => count > 1) || sizeLabels.size > 1;
+  const byColor = new Map();
+  for (const variant of variants) {
+    const color = colorKeyFromColor(variant?.color) || "_";
+    const labels = byColor.get(color) || new Set();
+    for (const key of sizeLabelsForVariant(variant)) labels.add(key);
+    byColor.set(color, labels);
+  }
+  return [...byColor.values()].some((labels) => labels.size > 1);
+}
+
+export function productHasAmbiguousSizeStructure(product) {
+  if (productHasGenuineSizeDimension(product)) return false;
+  const variants = productVariants(product);
+  const labels = new Set();
+  let singleSizeVariants = 0;
+  for (const variant of variants) {
+    const sizes = Array.isArray(variant?.sizes) ? variant.sizes : [];
+    if (sizes.length === 1) singleSizeVariants += 1;
+    for (const key of sizeLabelsForVariant(variant)) labels.add(key);
+  }
+  return singleSizeVariants > 1 && labels.size > 1;
 }
 
 export function productHasGenuineVariants(product) {
@@ -162,21 +186,26 @@ export function productHasGenuineVariants(product) {
 export function classifyProductShape(product) {
   const variants = productVariants(product);
   if (!variants.length) return "missing_variants";
+  if (productHasAmbiguousSizeStructure(product)) return "ambiguous";
   const colors = new Set(variants.map((variant) => colorKeyFromColor(variant?.color)).filter(Boolean));
-  const genuine = productHasGenuineVariants(product);
+  const genuineSize = productHasGenuineSizeDimension(product);
+  const genuine = colors.size > 1 || genuineSize;
   if (!genuine) return "simple";
-  const sizeCounts = variants.map((variant) => (Array.isArray(variant?.sizes) ? variant.sizes.length : 0));
-  const sizeLabels = new Set();
-  for (const variant of variants) {
-    for (const size of variant?.sizes || []) {
-      const key = sizeKeyFromSize(size?.size);
-      if (key) sizeLabels.add(key);
-    }
-  }
-  const multiSize = sizeCounts.some((count) => count > 1) || sizeLabels.size > 1;
-  if (colors.size > 1 && multiSize) return "color_size";
+  if (colors.size > 1 && genuineSize) return "color_size";
   if (colors.size > 1) return "color_only";
   return "size_only";
+}
+
+export function isSupportedVariantShape(shape) {
+  return shape === "color_only" || shape === "size_only" || shape === "color_size";
+}
+
+export function variantShapeRequiresColor(shape) {
+  return shape === "color_only" || shape === "color_size";
+}
+
+export function variantShapeRequiresSize(shape) {
+  return shape === "size_only" || shape === "color_size";
 }
 
 export function planProductVariants(product, context = {}) {
@@ -202,10 +231,12 @@ export function planProductVariants(product, context = {}) {
     if (!imageCheck.ok) issues.add(imageCheck.reason);
     const sizes = Array.isArray(variant?.sizes) && variant.sizes.length ? variant.sizes : [null];
     if (!variant?.sizes?.length) issues.add("missing_stock");
+    if (!variantId) issues.add("missing_source_id");
     for (const size of sizes) {
       const sizeId = String(size?._id || size?.id || "").trim();
       const sizeLabel = String(size?.size || "").trim();
       const sizeKey = sizeKeyFromSize(sizeLabel);
+      if (productHasGenuineSizeDimension(product) && !sizeId) issues.add("missing_source_id");
       const stock = size && size.stockQuantity != null && Number.isFinite(Number(size.stockQuantity))
         ? Number(size.stockQuantity)
         : null;

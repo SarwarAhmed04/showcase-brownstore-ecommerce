@@ -520,6 +520,7 @@ describe("Elryan Production selected send", { concurrency: 1 }, () => {
       email: "selection-page@brownstore.test",
       passwordHash: "not-used",
       role: "admin",
+      isPrimary: true,
     });
     const auth = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);
     const app = express();

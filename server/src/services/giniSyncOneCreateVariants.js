@@ -3,6 +3,7 @@ import { Product } from "../models/Product.js";
 import { GiniAttributeSnapshot } from "../models/GiniAttributeSnapshot.js";
 import { GiniCatalogAuditProduct } from "../models/GiniCatalogAuditProduct.js";
 import { GiniColorMapping } from "../models/GiniColorMapping.js";
+import { GiniSizeMapping } from "../models/GiniSizeMapping.js";
 import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
 import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
 import { GiniSyncOneCreateLock } from "../models/GiniSyncOneCreateLock.js";
@@ -14,10 +15,13 @@ import { collectProductSkuEntries, effectiveParentSku, productAvailability } fro
 import { normalizeGiniSku, productDisplayName, vendorFromProduct } from "../utils/giniSkuMatch.js";
 import {
   classifyProductShape,
+  isSupportedVariantShape,
   planProductVariants,
-  productHasGenuineSizeDimension,
   validateGiniSku,
+  variantShapeRequiresColor,
+  variantShapeRequiresSize,
 } from "../utils/giniVariantPlan.js";
+import { plannedSourceRows, variantImagesAreValid } from "../utils/giniVariantRows.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import {
   GiniClientError,
@@ -36,6 +40,13 @@ import { evaluateGiniVendorEligibility } from "./giniVendorMapping.js";
 import { loadEligibilityContext, skuConflicts } from "./giniVariantMapping.js";
 import { giniSyncOneLockOwner, verifyGiniSyncOneRemote } from "./giniSyncOne.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
+import {
+  claimReadyGiniPreview,
+  expireGiniPreviewAfterLookupFailure,
+  isUncertainGiniWrite,
+  releaseGiniPreviewClaim,
+  withGiniReadRetry,
+} from "../utils/giniRetry.js";
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
 const CREATE_LOCK_MS = 2 * 60 * 1000;
@@ -166,6 +177,10 @@ function findColorAttribute(attributes) {
   );
 }
 
+function findSizeAttribute(attributes) {
+  return (attributes || []).find((row) => /size|مقاس|قەبارە|قياس/i.test(row.name)) || null;
+}
+
 function parseAttributes(payload) {
   const rows = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : payload?.id ? [payload] : [];
   return rows.map((row) => ({
@@ -184,14 +199,14 @@ async function loadLiveColorAttribute(credentials, merchantId) {
   try {
     let color = snapshotColor;
     if (snapshotColor?.id) {
-      const detail = await giniGetAttribute({ ...credentials, timeoutMs: 15000 }, snapshotColor.id);
+      const detail = await withGiniReadRetry(() => giniGetAttribute({ ...credentials, timeoutMs: 15000 }, snapshotColor.id));
       const parsed = parseAttributes(detail.json?.data ? detail.json.data : detail.json);
       color = parsed[0] || snapshotColor;
     } else {
-      const listed = await giniListAttributes({ ...credentials, timeoutMs: 15000 }, { page: 1 });
+      const listed = await withGiniReadRetry(() => giniListAttributes({ ...credentials, timeoutMs: 15000 }, { page: 1 }));
       color = findColorAttribute(parseAttributes(listed.json));
       if (color?.id && !color.values.length) {
-        const detail = await giniGetAttribute({ ...credentials, timeoutMs: 15000 }, color.id);
+        const detail = await withGiniReadRetry(() => giniGetAttribute({ ...credentials, timeoutMs: 15000 }, color.id));
         const parsed = parseAttributes(detail.json?.data ? detail.json.data : detail.json);
         color = parsed[0] || color;
       }
@@ -205,8 +220,35 @@ async function loadLiveColorAttribute(credentials, merchantId) {
   }
 }
 
+async function loadLiveSizeAttribute(credentials, merchantId) {
+  const snapshot = await GiniAttributeSnapshot.findOne({ merchantId }).lean();
+  const snapshotSize = findSizeAttribute(snapshot?.attributes || []);
+  try {
+    let size = snapshotSize;
+    if (snapshotSize?.id) {
+      const detail = await withGiniReadRetry(() => giniGetAttribute({ ...credentials, timeoutMs: 15000 }, snapshotSize.id));
+      const parsed = parseAttributes(detail.json?.data ? detail.json.data : detail.json);
+      size = parsed[0] || snapshotSize;
+    } else {
+      const listed = await withGiniReadRetry(() => giniListAttributes({ ...credentials, timeoutMs: 15000 }, { page: 1 }));
+      size = findSizeAttribute(parseAttributes(listed.json));
+      if (size?.id && !size.values.length) {
+        const detail = await withGiniReadRetry(() => giniGetAttribute({ ...credentials, timeoutMs: 15000 }, size.id));
+        const parsed = parseAttributes(detail.json?.data ? detail.json.data : detail.json);
+        size = parsed[0] || size;
+      }
+    }
+    if (!size?.id) {
+      return { ok: false, reason: "size_attribute_missing", attribute: null, values: [] };
+    }
+    return { ok: true, reason: "", attribute: size, values: size.values || [] };
+  } catch (err) {
+    return { ok: false, reason: err.code || "attribute_lookup_failed", attribute: snapshotSize, values: snapshotSize?.values || [] };
+  }
+}
+
 async function lookupSku(credentials, sku) {
-  const listed = await giniListProducts({ ...credentials, timeoutMs: 15000 }, { sku, per_page: 5 });
+  const listed = await withGiniReadRetry(() => giniListProducts({ ...credentials, timeoutMs: 15000 }, { sku, per_page: 5 }));
   if (!Array.isArray(listed.json?.data) && !Array.isArray(listed.json)) {
     fail("The Gini SKU lookup returned an incomplete response.", 502, "lookup_failed");
   }
@@ -222,9 +264,11 @@ async function resolveBrand(credentials, categoryId, sourceBrand) {
   if (!sourceBrand || !categoryId) {
     return { matched: false, omitted: true, reason: "no_source_brand", brand: null };
   }
-  const listed = await giniListProductBrands(
-    { ...credentials, timeoutMs: 15000 },
-    { category_id: categoryId, query: sourceBrand, per_page: 50 }
+  const listed = await withGiniReadRetry(() =>
+    giniListProductBrands(
+      { ...credentials, timeoutMs: 15000 },
+      { category_id: categoryId, query: sourceBrand, per_page: 50 }
+    )
   );
   const rows = Array.isArray(listed.json?.data) ? listed.json.data : [];
   const exact = rows.filter((row) => String(row?.name || "").trim().toLowerCase() === sourceBrand.toLowerCase());
@@ -317,7 +361,7 @@ async function localSkuConflicts(merchantId, sku, productId, { allowOwnIdentity 
   return [...new Set(conflicts)];
 }
 
-async function downloadVariantImages(rows) {
+async function downloadVariantImages(rows, shape = "color_only") {
   const images = [];
   for (const [index, row] of rows.entries()) {
     try {
@@ -325,6 +369,7 @@ async function downloadVariantImages(rows) {
       images.push({
         index,
         variantId: row.variantId,
+        sizeId: row.sizeId,
         colorKey: row.colorKey,
         sourceUrl: row.image,
         filename: `variant-${index}.${file.ext}`,
@@ -336,9 +381,8 @@ async function downloadVariantImages(rows) {
       return { ok: false, reason: err.code || "invalid_image", images: [] };
     }
   }
-  const urls = images.map((image) => image.sourceUrl);
-  if (new Set(urls).size !== urls.length) {
-    return { ok: false, reason: "shared_variant_image", images: [] };
+  if (!variantImagesAreValid(shape, rows.map((row) => ({ ...row, imageCheck: { ok: true } })))) {
+    return { ok: false, reason: shape === "color_only" ? "shared_variant_image" : "invalid_variant_image", images: [] };
   }
   return { ok: true, reason: "", images };
 }
@@ -376,64 +420,110 @@ export async function validateGiniSyncOneVariantCreate(productId) {
   add("collection_mapping", collection.eligible, collection.reason || "collection_mapping");
   add("availability", availability.available, "unavailable");
   add("sku", Boolean(sku), "missing_sku");
-  add("color_only_variants", shape === "color_only", shape === "color_size" ? "color_size_not_supported" : "not_color_only");
-  add("no_genuine_size", !productHasGenuineSizeDimension(product), "genuine_size_dimension");
+  add(
+    "supported_variants",
+    isSupportedVariantShape(shape),
+    shape === "ambiguous" ? "ambiguous_variant_structure" : "unsupported_variant_structure"
+  );
   add("commission", !pricing.priceReview && !variantPricing.priceReview, pricing.priceReviewReason || "price_review");
 
-  const colorRows = [];
-  const seenColors = new Set();
-  for (const row of plan.rows) {
-    if (seenColors.has(row.colorKey)) continue;
-    seenColors.add(row.colorKey);
-    colorRows.push(row);
-  }
-  add("variant_count", colorRows.length >= 2, "insufficient_colors");
+  const colorRows = plannedSourceRows(plan);
+  add("variant_count", colorRows.length >= 2, variantShapeRequiresSize(shape) ? "insufficient_variants" : "insufficient_colors");
+  add(
+    "source_identity",
+    colorRows.every((row) => row.variantId && (!variantShapeRequiresSize(shape) || row.sizeId)),
+    "missing_source_id"
+  );
+  add(
+    "duplicate_combinations",
+    new Set(colorRows.map((row) => `${variantShapeRequiresColor(shape) ? row.colorKey : ""}|${variantShapeRequiresSize(shape) ? row.sizeKey : ""}`)).size ===
+      colorRows.length,
+    "duplicate_combination"
+  );
 
   const credentials = merchant.connected ? await resolveGiniCredentials() : null;
-  const liveColor = credentials
+  const liveColor = credentials && variantShapeRequiresColor(shape)
     ? await loadLiveColorAttribute(credentials, merchant.merchantId)
-    : { ok: false, reason: "not_connected", attribute: null, values: [] };
-  add("color_attribute", liveColor.ok, liveColor.reason || "color_attribute_missing");
+    : { ok: !variantShapeRequiresColor(shape), reason: variantShapeRequiresColor(shape) ? "not_connected" : "", attribute: null, values: [] };
+  const liveSize = credentials && variantShapeRequiresSize(shape)
+    ? await loadLiveSizeAttribute(credentials, merchant.merchantId)
+    : { ok: !variantShapeRequiresSize(shape), reason: variantShapeRequiresSize(shape) ? "not_connected" : "", attribute: null, values: [] };
+  if (variantShapeRequiresColor(shape)) add("color_attribute", liveColor.ok, liveColor.reason || "color_attribute_missing");
+  if (variantShapeRequiresSize(shape)) add("size_attribute", liveSize.ok, liveSize.reason || "size_attribute_missing");
 
   const mappings = [];
   for (const row of colorRows) {
-    const mapping = await GiniColorMapping.findOne({
-      merchantId: merchant.merchantId,
-      platform: "gini",
-      colorKey: row.colorKey,
-    }).lean();
+    const mapping = variantShapeRequiresColor(shape)
+      ? await GiniColorMapping.findOne({
+          merchantId: merchant.merchantId,
+          platform: "gini",
+          colorKey: row.colorKey,
+        }).lean()
+      : null;
+    const sizeMapping = variantShapeRequiresSize(shape)
+      ? await GiniSizeMapping.findOne({
+          merchantId: merchant.merchantId,
+          platform: "gini",
+          sizeKey: row.sizeKey,
+        }).lean()
+      : null;
     const mappedValue = mapping?.status === "active" ? String(mapping.giniColorValue || "") : "";
-    const liveOk = Boolean(mappedValue) && liveColor.values.some((value) => String(value) === mappedValue);
+    const mappedSize = sizeMapping?.status === "active" ? String(sizeMapping.giniSizeValue || "") : "";
+    const liveOk = !variantShapeRequiresColor(shape) || (Boolean(mappedValue) && liveColor.values.some((value) => String(value) === mappedValue));
+    const liveSizeOk = !variantShapeRequiresSize(shape) || (Boolean(mappedSize) && liveSize.values.some((value) => String(value) === mappedSize));
     const approved = context.skuByIdentity.get(`${String(product._id)}:${row.variantId}:${row.sizeId}`);
     const approvedSku = String(approved?.approvedSku || "").trim();
     const skuCheck = validateGiniSku(approvedSku);
+    const priced =
+      variantPricing.rows.find((item) => item.variantId === row.variantId && item.sizeId === row.sizeId) ||
+      variantPricing.rows.find((item) => item.variantId === row.variantId) ||
+      {};
     mappings.push({
       variantId: row.variantId,
       sizeId: row.sizeId,
       colorKey: row.colorKey,
+      sizeKey: row.sizeKey,
+      sizeLabel: row.sizeLabel,
       sourceColor: row.colorLabels,
       mappedColor: mappedValue,
-      mappingStatus: mapping?.status || "unmapped",
+      mappedSize,
+      mappingStatus: mapping?.status || (variantShapeRequiresColor(shape) ? "unmapped" : "not_required"),
+      sizeMappingStatus: sizeMapping?.status || (variantShapeRequiresSize(shape) ? "unmapped" : "not_required"),
       liveValueOk: liveOk,
+      liveSizeOk,
       approvedSku,
       skuApproved: approved?.status === "approved" && Boolean(approvedSku) && skuCheck.ok,
       skuLengthOk: skuCheck.ok,
       stock: row.stock,
       image: row.image,
-      sourcePrice: variantPricing.rows.find((item) => item.variantId === row.variantId)?.sourcePrice ?? null,
-      finalPrice: variantPricing.rows.find((item) => item.variantId === row.variantId)?.finalPrice ?? null,
+      imageCheck: row.imageCheck,
+      sourcePrice: priced.sourcePrice ?? null,
+      finalPrice: priced.finalPrice ?? null,
     });
   }
 
-  add(
-    "color_mapping",
-    mappings.every((row) => row.mappingStatus === "active" && row.mappedColor && row.liveValueOk),
-    mappings.find((row) => row.mappingStatus !== "active")
-      ? mappings.find((row) => row.mappingStatus === "stale")
-        ? "stale_color_mapping"
-        : "unmapped_color"
-      : "mapped_color_not_on_gini"
-  );
+  if (variantShapeRequiresColor(shape)) {
+    add(
+      "color_mapping",
+      mappings.every((row) => row.mappingStatus === "active" && row.mappedColor && row.liveValueOk),
+      mappings.find((row) => row.mappingStatus !== "active")
+        ? mappings.find((row) => row.mappingStatus === "stale")
+          ? "stale_color_mapping"
+          : "unmapped_color"
+        : "mapped_color_not_on_gini"
+    );
+  }
+  if (variantShapeRequiresSize(shape)) {
+    add(
+      "size_mapping",
+      mappings.every((row) => row.sizeMappingStatus === "active" && row.mappedSize && row.liveSizeOk),
+      mappings.find((row) => row.sizeMappingStatus !== "active")
+        ? mappings.find((row) => row.sizeMappingStatus === "stale")
+          ? "stale_size_mapping"
+          : "unmapped_size"
+        : "mapped_size_not_on_gini"
+    );
+  }
   add(
     "approved_variant_skus",
     mappings.every((row) => row.skuApproved),
@@ -444,11 +534,7 @@ export async function validateGiniSyncOneVariantCreate(productId) {
     mappings.every((row) => Number.isInteger(row.stock) && row.stock >= 0),
     "invalid_variant_stock"
   );
-  add(
-    "variant_images",
-    mappings.every((row) => Boolean(row.image)) && new Set(mappings.map((row) => row.image)).size === mappings.length,
-    "invalid_variant_image"
-  );
+  add("variant_images", variantImagesAreValid(shape, mappings), "invalid_variant_image");
   add(
     "variant_prices",
     mappings.every((row) => Number(row.finalPrice) > 0),
@@ -463,7 +549,13 @@ export async function validateGiniSyncOneVariantCreate(productId) {
     if (normalizeGiniSku(row.approvedSku) === normalizeGiniSku(sku)) variantConflicts.push("variant_sku_matches_parent");
   }
   const planConflicts = skuConflicts(
-    { ...plan, rows: colorRows.map((row) => ({ ...row, approvedSku: mappings.find((item) => item.variantId === row.variantId)?.approvedSku || "" })) },
+    {
+      ...plan,
+      rows: colorRows.map((row) => ({
+        ...row,
+        approvedSku: mappings.find((item) => item.variantId === row.variantId && item.sizeId === row.sizeId)?.approvedSku || "",
+      })),
+    },
     context,
     new Map(),
     new Map()
@@ -491,14 +583,16 @@ export async function validateGiniSyncOneVariantCreate(productId) {
     variantPricing,
     mappings,
     colorAttribute: liveColor.attribute,
+    sizeAttribute: liveSize.attribute,
     liveColorValues: liveColor.values,
+    liveSizeValues: liveSize.values,
     plan,
     colorRows,
     checks,
     blocked,
     noRuleApplies: Boolean(pricing.noRuleApplies),
     requiresNoRuleAcknowledgment: Boolean(pricing.noRuleApplies),
-    sizeMappingRequired: false,
+    sizeMappingRequired: variantShapeRequiresSize(shape),
     warnings: [VARIANT_SKU_COVERAGE_NOTE],
   };
 }
@@ -550,7 +644,7 @@ async function previewCreateVariantsFromSource(productId, administrator, options
     }
   }
 
-  const images = await downloadVariantImages(local.mappings);
+  const images = await downloadVariantImages(local.mappings, local.shape);
   const parentAbsent = Boolean(verified.remoteIdentity?.confirmedAbsent) && !verified.remoteIdentity?.lookupFailed;
   let skuLookups = [];
   let lookupFailed = Boolean(verified.remoteIdentity?.lookupFailed);
@@ -580,13 +674,18 @@ async function previewCreateVariantsFromSource(productId, administrator, options
   add("parent_sku_absent", parentAbsent, lookupFailed ? "lookup_failed" : verified.remoteIdentity?.status || "sku_not_confirmed_absent");
   add("variant_sku_lookup", !lookupFailed && remoteConflicts.length === 0, lookupFailed ? "lookup_failed" : "remote_sku_conflict");
   add("hidden_default", true, "");
-  add("size_mapping_not_required", true, "");
+  add("size_mapping_ready", !local.sizeMappingRequired || local.mappings.every((row) => row.mappedSize), "unmapped_size");
 
   const blocked = checks.some((check) => !check.ok) || local.blocked || verified.remoteIdentity?.lookupFailed;
   const variantPrices = local.mappings.map((row) => Number(row.finalPrice));
   const parentPrice = variantPrices.length ? Math.min(...variantPrices) : local.pricing.finalPrice;
   const totalStock = local.mappings.reduce((sum, row) => sum + (Number(row.stock) || 0), 0);
-  const parentImages = images.images.map((image, index) => ({
+  const uniqueParentImages = [];
+  for (const image of images.images) {
+    if (uniqueParentImages.some((row) => row.sourceUrl === image.sourceUrl)) continue;
+    uniqueParentImages.push(image);
+  }
+  const parentImages = uniqueParentImages.map((image, index) => ({
     field: `images[${index}]`,
     filename: image.filename,
     contentType: image.contentType,
@@ -627,13 +726,24 @@ async function previewCreateVariantsFromSource(productId, administrator, options
         sourceUrl: row.image,
       },
       attributes: [
-        {
-          attribute_id: local.colorAttribute?.id || "",
-          value: row.mappedColor,
-        },
-      ],
+        variantShapeRequiresColor(local.shape)
+          ? {
+              attribute_id: local.colorAttribute?.id || "",
+              value: row.mappedColor,
+            }
+          : null,
+        variantShapeRequiresSize(local.shape)
+          ? {
+              attribute_id: local.sizeAttribute?.id || "",
+              value: row.mappedSize,
+            }
+          : null,
+      ].filter(Boolean),
       sourceColor: row.sourceColor,
       colorKey: row.colorKey,
+      mappedColor: row.mappedColor,
+      sizeKey: row.sizeKey,
+      mappedSize: row.mappedSize,
       variantId: row.variantId,
       sizeId: row.sizeId,
     })),
@@ -647,12 +757,14 @@ async function previewCreateVariantsFromSource(productId, administrator, options
       sku: row.sku,
       price: row.price,
       quantity: row.quantity,
-      color: row.attributes[0]?.value,
+      color: row.attributes.find((item) => String(item.attribute_id) === String(local.colorAttribute?.id || ""))?.value || "",
+      size: row.attributes.find((item) => String(item.attribute_id) === String(local.sizeAttribute?.id || ""))?.value || "",
       image: row.image.sourceUrl,
-      size: row.image.size,
+      imageSize: row.image.size,
     })),
     brand: brand.brand?.id || "",
     colorAttributeId: local.colorAttribute?.id || "",
+    sizeAttributeId: local.sizeAttribute?.id || "",
   });
   const idempotencyKey = persist ? crypto.randomUUID() : options.idempotencyKey || "";
   const responseBase = {
@@ -692,7 +804,7 @@ async function previewCreateVariantsFromSource(productId, administrator, options
     createsProduct: true,
     createsVariants: true,
     visibilityHidden: true,
-    sizeMappingRequired: false,
+    sizeMappingRequired: Boolean(local.sizeMappingRequired),
     warnings: [
       VARIANT_SKU_COVERAGE_NOTE,
       "Parent quantity is sent as 0 until variants are saved. Official Gini documentation states that a product with variants uses the cheapest variant price and the sum of variant quantities.",
@@ -786,6 +898,7 @@ async function acquireCreateLock(merchantId, sku, previewId, idempotencyKey) {
 }
 
 async function persistParentIdentity(preview, remoteId, attemptId) {
+  const product = await Product.findById(preview.brownstoreProductId).select("ibsherId").lean();
   await GiniProductIdentity.findOneAndUpdate(
     { merchantId: preview.merchantId, brownstoreProductId: preview.brownstoreProductId },
     {
@@ -793,6 +906,7 @@ async function persistParentIdentity(preview, remoteId, attemptId) {
       brownstoreProductId: preview.brownstoreProductId,
       giniProductId: String(remoteId),
       sku: preview.sku,
+      ibsherProductId: String(product?.ibsherId || ""),
       createdByAttemptId: String(attemptId),
     },
     { upsert: true }
@@ -800,12 +914,14 @@ async function persistParentIdentity(preview, remoteId, attemptId) {
 }
 
 async function readParent(credentials, productId) {
-  const result = await giniGetProduct({ ...credentials, timeoutMs: 15000 }, productId);
+  const result = await withGiniReadRetry(() => giniGetProduct({ ...credentials, timeoutMs: 15000 }, productId));
   return result.json?.data || null;
 }
 
 async function readVariants(credentials, productId) {
-  const listed = await giniListProductVariants({ ...credentials, timeoutMs: 15000 }, productId, { page: 1 });
+  const listed = await withGiniReadRetry(() =>
+    giniListProductVariants({ ...credentials, timeoutMs: 15000 }, productId, { page: 1 })
+  );
   if (Array.isArray(listed.json?.data)) return listed.json.data;
   if (Array.isArray(listed.json)) return listed.json;
   fail("The Gini variant lookup returned an incomplete response.", 502, "lookup_failed");
@@ -836,8 +952,10 @@ function variantSaveFields(variants) {
     fields.push([`variants[${index}][sku]`, variant.sku]);
     fields.push([`variants[${index}][price]`, String(variant.price)]);
     fields.push([`variants[${index}][quantity]`, String(variant.quantity)]);
-    fields.push([`variants[${index}][attributes][0][attribute_id]`, String(variant.attributes[0].attribute_id)]);
-    fields.push([`variants[${index}][attributes][0][value]`, String(variant.attributes[0].value)]);
+    (variant.attributes || []).forEach((attribute, attrIndex) => {
+      fields.push([`variants[${index}][attributes][${attrIndex}][attribute_id]`, String(attribute.attribute_id)]);
+      fields.push([`variants[${index}][attributes][${attrIndex}][value]`, String(attribute.value)]);
+    });
   });
   return fields;
 }
@@ -879,7 +997,17 @@ async function verifyCreatedVariants(credentials, remoteId, payload) {
   for (const row of expected) {
     const found = variants.find((item) => String(item?.sku || "") === String(row.sku));
     const imagePresent = Boolean(found?.image);
-    const colorOk = variantColor(found) === String(row.attributes[0].value);
+    const expectedAttributes = Array.isArray(row.attributes) ? row.attributes : [];
+    const colorOk = expectedAttributes.every((attribute) => {
+      const remoteAttributes = Array.isArray(found?.attributes) ? found.attributes : [];
+      const matched = remoteAttributes.some(
+        (item) =>
+          String(item.product_attribute_id || item.attribute_id || item.id || "") === String(attribute.attribute_id) &&
+          String(item.value || "") === String(attribute.value)
+      );
+      if (matched) return true;
+      return remoteAttributes.some((item) => String(item.value || "") === String(attribute.value));
+    });
     const priceOk = Number(found?.price) === Number(row.price);
     const qtyOk = Number(found?.quantity) === Number(row.quantity);
     checks.variants.push({
@@ -938,14 +1066,22 @@ async function finishVerified(preview, attempt, remoteId, evidence) {
   preview.status = "verified_success";
   preview.remoteProductId = remoteId;
   await preview.save();
-  const identityVariants = (evidence.checks?.variants || []).map((row, index) => ({
-    brownstoreVariantId: preview.createPayload?.variants?.variants?.[index]?.variantId || "",
-    brownstoreSizeId: preview.createPayload?.variants?.variants?.[index]?.sizeId || "",
-    giniVariantId: row.giniVariantId,
-    sku: row.sku,
-    colorKey: preview.createPayload?.variants?.variants?.[index]?.colorKey || "",
-    mappedColor: preview.createPayload?.variants?.variants?.[index]?.attributes?.[0]?.value || "",
-  }));
+  const payloadBySku = new Map(
+    (preview.createPayload?.variants?.variants || []).map((row) => [String(row.sku || ""), row])
+  );
+  const identityVariants = (evidence.checks?.variants || []).map((row) => {
+    const source = payloadBySku.get(String(row.sku || "")) || {};
+    return {
+      brownstoreVariantId: source.variantId || "",
+      brownstoreSizeId: source.sizeId || "",
+      giniVariantId: row.giniVariantId,
+      sku: row.sku,
+      colorKey: source.colorKey || "",
+      mappedColor: source.mappedColor || source.attributes?.[0]?.value || "",
+      sizeKey: source.sizeKey || "",
+      mappedSize: source.mappedSize || "",
+    };
+  });
   await GiniProductIdentity.findOneAndUpdate(
     { merchantId: preview.merchantId, brownstoreProductId: preview.brownstoreProductId },
     { $set: { variants: identityVariants, giniProductId: remoteId } }
@@ -968,7 +1104,7 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
     fail("Confirm that no existing Gini products will be changed or deleted.", 400, "confirmation_required");
   }
 
-  const preview = await GiniSyncOnePreview.findById(input.previewId);
+  let preview = await GiniSyncOnePreview.findById(input.previewId);
   if (!preview) fail("Create preview was not found.", 404, "missing_preview");
   if (preview.operation !== "create_variants") fail("This preview is not a variant create preview.", 409, "wrong_operation");
   if (preview.consumedAt) fail("This preview was already used.", 409, "duplicate_submission");
@@ -983,14 +1119,20 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
     owner: lockOwner,
     jobId: options.jobId || "",
   });
+  let claimedPreview = preview;
   try {
+  claimedPreview = await claimReadyGiniPreview(preview._id);
+  preview = claimedPreview;
   const rebuilt = await previewCreateVariantsFromSource(
     preview.brownstoreProductId,
     administrator,
     { securityStock: preview.securityStock, idempotencyKey: preview.idempotencyKey },
     { persist: false }
   );
-  if (rebuilt.remoteIdentity?.lookupFailed) fail("Remote SKU lookup failed. Creation is blocked.", 409, "lookup_failed");
+  if (rebuilt.remoteIdentity?.lookupFailed) {
+    await expireGiniPreviewAfterLookupFailure(claimedPreview);
+    fail("Remote SKU lookup failed. Creation is blocked. Generate a new preview after revalidation.", 409, "lookup_failed");
+  }
   if (!rebuilt.remoteIdentity?.confirmedAbsent) fail("The parent SKU is not confirmed absent from Gini.", 409, "sku_not_absent");
   if (rebuilt.blocked) fail("Create validation failed. Generate a new preview.", 409, "validation_failed");
   if (rebuilt.fingerprint !== preview.fingerprint) {
@@ -1013,9 +1155,11 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
   }
 
   await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey);
-  preview.consumedAt = new Date();
-  preview.status = "creating_parent";
-  await preview.save();
+  claimedPreview.consumedAt = new Date();
+  claimedPreview.status = "creating_parent";
+  await claimedPreview.save();
+  preview.consumedAt = claimedPreview.consumedAt;
+  preview.status = claimedPreview.status;
 
   const payload = preview.createPayload || preview.payload;
   const images = { images: rebuilt.imageFiles || [] };
@@ -1068,7 +1212,7 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
         await preview.save();
         return variantCreateResult(attempt, { verified: false });
       }
-      const timedOut = err?.code === "timeout" || err?.classification === "timeout";
+      const timedOut = isUncertainGiniWrite(err);
       if (timedOut) {
         let found = null;
         try {
@@ -1157,6 +1301,7 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
     await GiniSyncOneCreateLock.deleteOne({ merchantId: preview.merchantId, sku: preview.sku });
   }
   } finally {
+    await releaseGiniPreviewClaim(claimedPreview);
     if (writeLock?.created !== false) {
       await releaseGiniProductWriteLock({
         merchantId: preview.merchantId,
@@ -1193,7 +1338,7 @@ async function completeVariantCreation({ credentials, preview, attempt, remoteId
   try {
     await createRemoteVariants(credentials, remoteId, payload, images.images);
   } catch (err) {
-    const timedOut = err?.code === "timeout" || err?.classification === "timeout";
+    const timedOut = isUncertainGiniWrite(err);
     let remoteVariants = [];
     try {
       remoteVariants = await readVariants(credentials, remoteId);

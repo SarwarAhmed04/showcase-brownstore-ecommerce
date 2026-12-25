@@ -155,6 +155,7 @@ describe("Elryan Brand/list verification (mocked)", () => {
       email: "elryan-brand-list@brownstore.test",
       passwordHash: "x",
       role: "admin",
+      isPrimary: true,
       name: "Elryan Brand List",
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);

@@ -18,17 +18,21 @@ import {
 import { normalizeGiniSku, productDisplayName, vendorFromProduct } from "../utils/giniSkuMatch.js";
 import {
   classifyProductShape,
+  isSupportedVariantShape,
   planProductVariants,
   productHasGenuineSizeDimension,
   productHasGenuineVariants,
   validateGiniSku,
   validateVariantImage,
+  variantShapeRequiresColor,
+  variantShapeRequiresSize,
 } from "../utils/giniVariantPlan.js";
+import { plannedSourceRows, variantImagesAreValid } from "../utils/giniVariantRows.js";
 import { GiniClientError, giniGetProduct, giniListProducts } from "./giniClient.js";
 import {
   listAllGiniProductVariants,
   parentDerivedFromVariants,
-  resolveExistingColorVariantIdentities,
+  resolveExistingVariantIdentities,
 } from "./giniVariantIdentity.js";
 import { loadBrownstoreCollections } from "./giniCollectionMapping.js";
 import {
@@ -46,6 +50,10 @@ export const PROPOSED_ACTIONS = [
   "READY_TO_UPDATE_SIMPLE",
   "READY_TO_CREATE_COLOR_VARIANTS",
   "READY_TO_UPDATE_COLOR_VARIANTS",
+  "READY_TO_CREATE_SIZE_VARIANTS",
+  "READY_TO_UPDATE_SIZE_VARIANTS",
+  "READY_TO_CREATE_COLOR_SIZE_VARIANTS",
+  "READY_TO_UPDATE_COLOR_SIZE_VARIANTS",
   "UP_TO_DATE",
   "BLOCKED",
   "REMOTE_VERIFICATION_REQUIRED",
@@ -103,6 +111,7 @@ export function classifyPreviewProductType(product) {
   if (shape === "color_only") return "color_only";
   if (shape === "color_size") return "color_size";
   if (shape === "size_only") return "size_only";
+  if (shape === "ambiguous") return "ambiguous";
   return "unsupported";
 }
 
@@ -110,6 +119,7 @@ export function productTypeLabel(type) {
   if (type === "color_only") return "Color-only variant product";
   if (type === "color_size") return "Color-and-size variant product";
   if (type === "size_only") return "Size-only variant product";
+  if (type === "ambiguous") return "Ambiguous variant structure";
   if (type === "unsupported") return "Unsupported or invalid variant structure";
   return "Simple product";
 }
@@ -287,6 +297,7 @@ export async function loadPreviewContext(merchantId, { liveDuplicateGroups = tru
     (snapshot?.attributes || []).find((row) => row.type === "color") ||
     (snapshot?.attributes || []).find((row) => /color|colour|لون|ڕەنگ/i.test(row.name)) ||
     null;
+  const sizeAttribute = (snapshot?.attributes || []).find((row) => /size|مقاس|قەبارە|قياس/i.test(row.name)) || null;
   const context = {
     merchantId,
     connected,
@@ -301,6 +312,9 @@ export async function loadPreviewContext(merchantId, { liveDuplicateGroups = tru
     auditBySku,
     auditByProduct,
     colorValues: colorAttribute?.values || [],
+    sizeAttributeId: sizeAttribute?.id || "",
+    sizeValues: sizeAttribute?.values || [],
+    sizeConfigurationRequired: !sizeAttribute,
     brownCollections: new Map((taxonomy.collections || []).map((row) => [row.collectionId, row])),
     categorySnapshot,
     categoryIndex: categoryIndexFromSnapshot(categorySnapshot),
@@ -353,6 +367,31 @@ function colorMappingState(row, context) {
     mappingStatus: mapping?.status || "unmapped",
     liveOk,
   };
+}
+
+function sizeMappingState(row, context) {
+  const mapping = context.eligibility.sizeByKey.get(row.sizeKey);
+  const mappedValue = mapping?.status === "active" ? String(mapping.giniSizeValue || "") : "";
+  const liveOk =
+    Boolean(context.sizeValues?.length) && Boolean(mappedValue) && context.sizeValues.some((value) => String(value) === mappedValue);
+  return {
+    mapping,
+    mappedValue,
+    mappingStatus: mapping?.status || "unmapped",
+    liveOk,
+  };
+}
+
+function createVariantAction(productType) {
+  if (productType === "size_only") return "READY_TO_CREATE_SIZE_VARIANTS";
+  if (productType === "color_size") return "READY_TO_CREATE_COLOR_SIZE_VARIANTS";
+  return "READY_TO_CREATE_COLOR_VARIANTS";
+}
+
+function updateVariantAction(productType) {
+  if (productType === "size_only") return "READY_TO_UPDATE_SIZE_VARIANTS";
+  if (productType === "color_size") return "READY_TO_UPDATE_COLOR_SIZE_VARIANTS";
+  return "READY_TO_UPDATE_COLOR_VARIANTS";
 }
 
 export function evaluateLocalReadiness(product, context) {
@@ -419,7 +458,7 @@ export function evaluateLocalReadiness(product, context) {
     );
   }
 
-  if (productType === "color_only") {
+  if (isSupportedVariantShape(productType)) {
     addCheck(checks, blockers, "title", Boolean(title), "missing_title");
     addCheck(
       checks,
@@ -428,20 +467,35 @@ export function evaluateLocalReadiness(product, context) {
       Boolean(description) && wordCount(description) <= 1000,
       description ? "description_too_long" : "missing_description"
     );
-    const seen = new Set();
-    for (const row of plan.rows) {
-      if (seen.has(row.colorKey)) continue;
-      seen.add(row.colorKey);
+    if (variantShapeRequiresSize(productType) && context.sizeConfigurationRequired) {
+      blockers.add("size_attribute_missing");
+    }
+    for (const row of plannedSourceRows(plan)) {
       const color = colorMappingState(row, context);
+      const size = sizeMappingState(row, context);
       const approved = context.eligibility.skuByIdentity.get(`${String(product._id)}:${row.variantId}:${row.sizeId}`);
       const approvedSku = String(approved?.approvedSku || "").trim();
       const approvedCheck = validateGiniSku(approvedSku);
-      const rowPricing = variantPricing?.rows?.find((item) => item.variantId === row.variantId) || {};
+      const rowPricing =
+        variantPricing?.rows?.find((item) => item.variantId === row.variantId && item.sizeId === row.sizeId) ||
+        variantPricing?.rows?.find((item) => item.variantId === row.variantId) ||
+        {};
       const rowBlockers = [];
-      if (color.mappingStatus !== "active" || !color.mappedValue) {
-        rowBlockers.push(color.mappingStatus === "stale" ? "stale_color_mapping" : "unmapped_color");
-      } else if (!color.liveOk) {
-        rowBlockers.push("mapped_color_not_on_gini");
+      if (variantShapeRequiresColor(productType)) {
+        if (color.mappingStatus !== "active" || !color.mappedValue) {
+          rowBlockers.push(color.mappingStatus === "stale" ? "stale_color_mapping" : "unmapped_color");
+        } else if (!color.liveOk) {
+          rowBlockers.push("mapped_color_not_on_gini");
+        }
+      }
+      if (variantShapeRequiresSize(productType)) {
+        if (!row.sizeId) rowBlockers.push("missing_source_id");
+        if (context.sizeConfigurationRequired) rowBlockers.push("size_attribute_missing");
+        else if (size.mappingStatus !== "active" || !size.mappedValue) {
+          rowBlockers.push(size.mappingStatus === "stale" ? "stale_size_mapping" : "unmapped_size");
+        } else if (!size.liveOk) {
+          rowBlockers.push("mapped_size_not_on_gini");
+        }
       }
       if (!(approved?.status === "approved" && approvedSku && approvedCheck.ok)) {
         rowBlockers.push("variant_sku_not_approved");
@@ -456,27 +510,46 @@ export function evaluateLocalReadiness(product, context) {
         variantId: row.variantId,
         sizeId: row.sizeId,
         colorKey: row.colorKey,
+        sizeKey: row.sizeKey,
         sourceColor: row.colorLabels,
         mappedColor: color.mappedValue,
+        mappedSize: size.mappedValue,
         mappingStatus: color.mappingStatus,
+        sizeMappingStatus: size.mappingStatus,
         sizeLabel: row.sizeLabel,
         approvedSku,
         skuApproved: approved?.status === "approved" && Boolean(approvedSku),
         image: row.image,
+        imageCheck: row.imageCheck,
         stock: row.stock,
         sourcePrice: rowPricing.sourcePrice ?? null,
         finalPrice: rowPricing.finalPrice ?? null,
         blockers: rowBlockers,
       });
     }
-    addCheck(checks, blockers, "variant_count", variantRows.length >= 2, "insufficient_colors");
-    addCheck(
-      checks,
-      blockers,
-      "color_mapping",
-      variantRows.every((row) => row.mappingStatus === "active" && row.mappedColor),
-      variantRows.find((row) => row.mappingStatus === "stale") ? "stale_color_mapping" : "unmapped_color"
-    );
+    addCheck(checks, blockers, "variant_count", variantRows.length >= 2, variantShapeRequiresSize(productType) ? "insufficient_variants" : "insufficient_colors");
+    if (variantShapeRequiresColor(productType)) {
+      addCheck(
+        checks,
+        blockers,
+        "color_mapping",
+        variantRows.every((row) => row.mappingStatus === "active" && row.mappedColor),
+        variantRows.find((row) => row.mappingStatus === "stale") ? "stale_color_mapping" : "unmapped_color"
+      );
+    }
+    if (variantShapeRequiresSize(productType)) {
+      addCheck(
+        checks,
+        blockers,
+        "size_mapping",
+        !context.sizeConfigurationRequired && variantRows.every((row) => row.sizeMappingStatus === "active" && row.mappedSize),
+        context.sizeConfigurationRequired
+          ? "size_attribute_missing"
+          : variantRows.find((row) => row.sizeMappingStatus === "stale")
+            ? "stale_size_mapping"
+            : "unmapped_size"
+      );
+    }
     addCheck(
       checks,
       blockers,
@@ -491,13 +564,7 @@ export function evaluateLocalReadiness(product, context) {
       variantRows.every((row) => Number.isInteger(row.stock) && row.stock >= 0),
       "invalid_variant_stock"
     );
-    addCheck(
-      checks,
-      blockers,
-      "variant_images",
-      variantRows.every((row) => Boolean(row.image)) && new Set(variantRows.map((row) => row.image)).size === variantRows.length,
-      "invalid_variant_image"
-    );
+    addCheck(checks, blockers, "variant_images", variantImagesAreValid(productType, variantRows), "invalid_variant_image");
     addCheck(
       checks,
       blockers,
@@ -505,32 +572,10 @@ export function evaluateLocalReadiness(product, context) {
       variantRows.every((row) => Number(row.finalPrice) > 0),
       "invalid_price"
     );
-    addCheck(checks, blockers, "no_genuine_size", !genuineSize, "genuine_size_dimension");
   }
 
-  if (productType === "color_size" || productType === "size_only") {
-    blockers.add(productType === "color_size" ? "color_size_not_supported" : "size_only_not_supported");
-    if (genuineVariants) {
-      for (const row of plan.rows) {
-        if (!row.colorKey) continue;
-        const color = colorMappingState(row, context);
-        if (color.mappingStatus !== "active") {
-          blockers.add(color.mappingStatus === "stale" ? "stale_color_mapping" : "unmapped_color");
-        }
-      }
-    }
-    if (genuineSize) {
-      for (const row of plan.rows) {
-        if (!row.sizeKey) {
-          blockers.add("unmapped_size");
-          continue;
-        }
-        const mapping = context.eligibility.sizeByKey.get(row.sizeKey);
-        if (!mapping || mapping.status !== "active") {
-          blockers.add(mapping?.status === "stale" ? "stale_size_mapping" : "unmapped_size");
-        }
-      }
-    }
+  if (productType === "ambiguous") {
+    blockers.add("ambiguous_variant_structure");
   }
 
   if (productType === "unsupported") {
@@ -538,7 +583,7 @@ export function evaluateLocalReadiness(product, context) {
   }
 
   const conflictReasons = sku ? localSkuConflictReasons(product, sku, context, genuineVariants ? plan : null) : [];
-  if (productType === "color_only") {
+  if (isSupportedVariantShape(productType)) {
     for (const row of variantRows) {
       if (!row.approvedSku) continue;
       conflictReasons.push(...localSkuConflictReasons(product, row.approvedSku, context, null));
@@ -555,7 +600,7 @@ export function evaluateLocalReadiness(product, context) {
 
   const identity = context.identityByProduct.get(String(product._id)) || null;
   const audit = context.auditByProduct.get(String(product._id)) || (sku ? (context.auditBySku.get(normalizeGiniSku(sku)) || [])[0] : null);
-  const unsupported = productType === "color_size" || productType === "size_only" || productType === "unsupported";
+  const unsupported = productType === "unsupported" || productType === "ambiguous";
   const hardBlockers = [...blockers].filter(
     (code) =>
       code !== "already_created" &&
@@ -603,11 +648,11 @@ export function evaluateLocalReadiness(product, context) {
     commissionRule: pricing.winningRule,
     commissionPercentage: pricing.commissionPercentage,
     proposedPrice:
-      productType === "color_only" && variantRows.length
+      isSupportedVariantShape(productType) && variantRows.length
         ? parentDerivedFromVariants(variantRows).price
         : pricing.finalPrice,
     proposedStock:
-      productType === "color_only" && variantRows.length
+      isSupportedVariantShape(productType) && variantRows.length
         ? parentDerivedFromVariants(variantRows).quantity
         : Number.isFinite(Number(stock))
           ? Number(stock)
@@ -912,7 +957,7 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
 
   if (!detail) {
     const variantSkuChecks = [];
-    if (result.productType === "color_only") {
+    if (isSupportedVariantShape(result.productType)) {
       const approved = result.variantPreview?.approvedSkus || [];
       if (!approved.length) {
         return {
@@ -962,7 +1007,7 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
     if (result.proposedAction === "UNSUPPORTED_OPERATION") proposedAction = "UNSUPPORTED_OPERATION";
     else if (!result.localEligible || (result.blockers || []).some((code) => code !== "already_created")) proposedAction = "BLOCKED";
     else if (result.productType === "simple") proposedAction = "READY_TO_CREATE_SIMPLE";
-    else if (result.productType === "color_only") proposedAction = "READY_TO_CREATE_COLOR_VARIANTS";
+    else if (isSupportedVariantShape(result.productType)) proposedAction = createVariantAction(result.productType);
     else proposedAction = "UNSUPPORTED_OPERATION";
 
     return {
@@ -983,20 +1028,21 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
       remoteVerifiedAt: verifiedAt,
       variantSkuChecks,
       nestedCoverage:
-        result.productType === "color_only" ? "parent_and_approved_variant_skus_checked" : "parent_sku_absence_only",
+        isSupportedVariantShape(result.productType) ? "parent_and_approved_variant_skus_checked" : "parent_sku_absence_only",
     };
   }
 
   const blockers = [...(result.blockers || [])];
   let proposedAction = result.proposedAction;
   let identityResolution = null;
-  if (result.productType === "color_only" && remoteHasVariants) {
-    identityResolution = resolveExistingColorVariantIdentities({
+  if (isSupportedVariantShape(result.productType) && remoteHasVariants) {
+    identityResolution = resolveExistingVariantIdentities({
       identity,
       parentSku: sku,
       remoteParent: detail,
       sourceRows: result.variantPreview?.rows || [],
       remoteVariants,
+      shape: result.productType,
     });
     if (!result.localEligible || !identityResolution.ok) {
       proposedAction = "BLOCKED";
@@ -1004,7 +1050,7 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
       if (!identity) blockers.push("missing_parent_identity");
     } else {
       const unchanged = identityResolution.rows.every((row) => !row.changed);
-      proposedAction = unchanged ? "UP_TO_DATE" : "READY_TO_UPDATE_COLOR_VARIANTS";
+      proposedAction = unchanged ? "UP_TO_DATE" : updateVariantAction(result.productType);
     }
   } else if (result.productType !== "simple" || remoteHasVariants) {
     proposedAction = "UNSUPPORTED_OPERATION";

@@ -85,6 +85,7 @@ export function platformSectionsFor(partnerSlug, elryanSections = null) {
       ["vendorMapping", "giniVendorMapping"],
       ["collectionMapping", "giniCollectionMapping"],
       ["colorMapping", "giniColorMapping"],
+      ["sizeMapping", "giniSizeMapping"],
       ["variantsManagement", "giniVariantsManagement"],
       ["commissions", "existingCommissions"],
       ["syncOne", "giniSyncOneProduct"],

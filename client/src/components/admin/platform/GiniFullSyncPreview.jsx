@@ -38,6 +38,10 @@ function actionLabel(t, action) {
   if (action === "READY_TO_UPDATE_SIMPLE") return t.giniActionReadyUpdateSimple;
   if (action === "READY_TO_CREATE_COLOR_VARIANTS") return t.giniActionReadyCreateColor;
   if (action === "READY_TO_UPDATE_COLOR_VARIANTS") return t.giniActionReadyUpdateColor;
+  if (action === "READY_TO_CREATE_SIZE_VARIANTS") return t.giniActionReadyCreateSize;
+  if (action === "READY_TO_UPDATE_SIZE_VARIANTS") return t.giniActionReadyUpdateSize;
+  if (action === "READY_TO_CREATE_COLOR_SIZE_VARIANTS") return t.giniActionReadyCreateColorSize;
+  if (action === "READY_TO_UPDATE_COLOR_SIZE_VARIANTS") return t.giniActionReadyUpdateColorSize;
   if (action === "UP_TO_DATE") return t.giniActionUpToDate;
   if (action === "REMOTE_VERIFICATION_REQUIRED") return t.giniActionRemoteRequired;
   if (action === "UNSUPPORTED_OPERATION") return t.giniActionUnsupported;
@@ -48,6 +52,7 @@ function typeLabel(t, type) {
   if (type === "color_only") return t.giniTypeColorOnly;
   if (type === "color_size") return t.giniTypeColorSize;
   if (type === "size_only") return t.giniTypeSizeOnly;
+  if (type === "ambiguous") return t.giniTypeAmbiguous;
   if (type === "unsupported") return t.giniTypeUnsupported;
   return t.giniTypeSimple;
 }
@@ -216,6 +221,10 @@ export default function GiniFullSyncPreview({ t }) {
       [t.giniReadyUpdateSimple, live.actionCounts?.READY_TO_UPDATE_SIMPLE || 0],
       [t.giniReadyCreateColor, live.actionCounts?.READY_TO_CREATE_COLOR_VARIANTS || 0],
       [t.giniReadyUpdateColor, live.actionCounts?.READY_TO_UPDATE_COLOR_VARIANTS || 0],
+      [t.giniReadyCreateSize, live.actionCounts?.READY_TO_CREATE_SIZE_VARIANTS || 0],
+      [t.giniReadyUpdateSize, live.actionCounts?.READY_TO_UPDATE_SIZE_VARIANTS || 0],
+      [t.giniReadyCreateColorSize, live.actionCounts?.READY_TO_CREATE_COLOR_SIZE_VARIANTS || 0],
+      [t.giniReadyUpdateColorSize, live.actionCounts?.READY_TO_UPDATE_COLOR_SIZE_VARIANTS || 0],
       [t.giniUpToDate, live.actionCounts?.UP_TO_DATE || 0],
       [t.giniBlocked, live.actionCounts?.BLOCKED || 0],
       [t.giniRemoteRequired, live.actionCounts?.REMOTE_VERIFICATION_REQUIRED || 0],
@@ -553,6 +562,7 @@ export default function GiniFullSyncPreview({ t }) {
             <option value="color_only">{t.giniTypeColorOnly}</option>
             <option value="color_size">{t.giniTypeColorSize}</option>
             <option value="size_only">{t.giniTypeSizeOnly}</option>
+            <option value="ambiguous">{t.giniTypeAmbiguous}</option>
             <option value="unsupported">{t.giniTypeUnsupported}</option>
           </select>
           <select className={CONTROL} value={proposedAction} onChange={(event) => { setPage(1); setProposedAction(event.target.value); }}>
@@ -561,6 +571,10 @@ export default function GiniFullSyncPreview({ t }) {
             <option value="READY_TO_UPDATE_SIMPLE">{t.giniActionReadyUpdateSimple}</option>
             <option value="READY_TO_CREATE_COLOR_VARIANTS">{t.giniActionReadyCreateColor}</option>
             <option value="READY_TO_UPDATE_COLOR_VARIANTS">{t.giniActionReadyUpdateColor}</option>
+            <option value="READY_TO_CREATE_SIZE_VARIANTS">{t.giniActionReadyCreateSize}</option>
+            <option value="READY_TO_UPDATE_SIZE_VARIANTS">{t.giniActionReadyUpdateSize}</option>
+            <option value="READY_TO_CREATE_COLOR_SIZE_VARIANTS">{t.giniActionReadyCreateColorSize}</option>
+            <option value="READY_TO_UPDATE_COLOR_SIZE_VARIANTS">{t.giniActionReadyUpdateColorSize}</option>
             <option value="UP_TO_DATE">{t.giniActionUpToDate}</option>
             <option value="BLOCKED">{t.giniActionBlocked}</option>
             <option value="REMOTE_VERIFICATION_REQUIRED">{t.giniActionRemoteRequired}</option>
@@ -684,7 +698,7 @@ export default function GiniFullSyncPreview({ t }) {
               </dd>
             </div>
             <div className="rounded-2xl bg-cream px-4 py-3">
-              <dt className="text-[11px] font-semibold uppercase text-brown/45">{t.existingCommissions}</dt>
+              <dt className="text-[11px] font-semibold uppercase text-brown/45">{t.giniBrownstorePricingRule}</dt>
               <dd className="mt-1 text-sm font-semibold">
                 {detail.commissionRule?.scope || "0%"} · {detail.commissionPercentage || 0}%
               </dd>

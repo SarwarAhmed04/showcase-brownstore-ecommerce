@@ -11,6 +11,7 @@ import {
   recommendedActionFor,
 } from "../utils/giniSkuMatch.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
+import { waitForGiniRetry } from "../utils/giniRetry.js";
 import { lookupGiniVendorMappings } from "./giniVendorMapping.js";
 
 const PER_PAGE = 100;
@@ -233,15 +234,27 @@ async function requestWithRetry(fn, secrets, jobId) {
         err?.code === "server_error";
       if (!retryable || attempt > MAX_RETRIES) {
         const message = sanitizeGiniText(err?.message || "Gini catalog request failed.", secrets);
-        throw new GiniClientError(message, {
+        const wrapped = new GiniClientError(message, {
           status: err?.status || 502,
           code: err?.code || "request_failed",
           httpStatus: err?.httpStatus || 0,
         });
+        wrapped.retryAfter = err?.retryAfter;
+        wrapped.retryAt = err?.retryAt;
+        throw wrapped;
       }
-      const retryAfter = Number(err?.retryAfter);
-      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 400 * 2 ** (attempt - 1);
-      await sleep(Math.min(waitMs, 15000));
+      const waited = await waitForGiniRetry(err, attempt, sleep);
+      if (!waited) {
+        const message = sanitizeGiniText(err?.message || "Gini catalog request failed.", secrets);
+        const wrapped = new GiniClientError(message, {
+          status: err?.status || 429,
+          code: err?.code || "rate_limited",
+          httpStatus: err?.httpStatus || 429,
+        });
+        wrapped.retryAfter = err?.retryAfter;
+        wrapped.retryAt = err?.retryAt;
+        throw wrapped;
+      }
     }
   }
 }

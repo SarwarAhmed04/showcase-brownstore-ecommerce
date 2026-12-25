@@ -34,6 +34,8 @@ async function request(path, options = {}) {
     err.method = json.method;
     err.operation = json.operation;
     err.miswagHttpStatus = json.miswagHttpStatus;
+    err.retryAfter = json.retryAfter;
+    err.retryAt = json.retryAt;
     throw err;
   }
   return json;
@@ -638,7 +640,24 @@ export const api = {
     const suffix = query.toString() ? `?${query.toString()}` : "";
     return request(`/api/admin/platforms/gini/variants/products${suffix}`);
   },
-  giniVariantSizes: () => request("/api/admin/platforms/gini/variants/sizes"),
+  giniVariantSizes: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/variants/sizes${suffix}`);
+  },
+  giniSizeMappingSizes: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/size-mapping/sizes${suffix}`);
+  },
   saveGiniSizeMapping: (sizeKey, body) =>
     request(`/api/admin/platforms/gini/variants/sizes/${encodeURIComponent(sizeKey)}`, {
       method: "PUT",

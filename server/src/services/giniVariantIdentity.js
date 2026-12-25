@@ -12,6 +12,16 @@ export function remoteVariantColor(variant) {
   return String(named?.value || attributes[0]?.value || "").trim();
 }
 
+export function remoteVariantSize(variant) {
+  const attributes = Array.isArray(variant?.attributes) ? variant.attributes : [];
+  const named = attributes.find((row) => /size|مقاس|قەبارە|قياس/i.test(String(row?.name || "")));
+  if (named) return String(named.value || "").trim();
+  if (attributes.length === 1 && !/color|colour/i.test(String(attributes[0]?.name || ""))) {
+    return String(attributes[0]?.value || "").trim();
+  }
+  return "";
+}
+
 export function remoteListFrom(json) {
   if (Array.isArray(json?.data)) return json.data;
   if (Array.isArray(json)) return json;
@@ -42,13 +52,16 @@ function uniqueCount(values) {
   return new Set(values.filter(Boolean)).size;
 }
 
-export function resolveExistingColorVariantIdentities({
+export function resolveExistingVariantIdentities({
   identity,
   parentSku,
   remoteParent,
   sourceRows = [],
   remoteVariants = [],
+  shape = "color_only",
 } = {}) {
+  const requireColor = shape === "color_only" || shape === "color_size";
+  const requireSize = shape === "size_only" || shape === "color_size";
   const blockers = [];
   const add = (code) => {
     if (code && !blockers.includes(code)) blockers.push(code);
@@ -65,7 +78,10 @@ export function resolveExistingColorVariantIdentities({
   if (!identityVariants.length) add("missing_variant_identity");
 
   const sourceKeys = sourceRows.map((row) => `${row.variantId}:${row.sizeId || ""}`);
+  if (sourceRows.some((row) => !row.variantId || (requireSize && !row.sizeId))) add("missing_source_id");
   if (uniqueCount(sourceKeys) !== sourceKeys.length) add("duplicate_source_variant");
+  const comboKeys = sourceRows.map((row) => `${requireColor ? row.colorKey || "" : ""}|${requireSize ? row.sizeKey || "" : ""}`);
+  if (uniqueCount(comboKeys) !== comboKeys.length) add("duplicate_combination");
   const approvedSkus = sourceRows.map((row) => String(row.approvedSku || "").trim()).filter(Boolean);
   if (uniqueCount(approvedSkus.map((sku) => normalizeGiniSku(sku))) !== approvedSkus.length) add("duplicate_variant_sku");
   if (approvedSkus.length !== sourceRows.length) add("variant_sku_not_approved");
@@ -119,15 +135,32 @@ export function resolveExistingColorVariantIdentities({
     ) {
       add("variant_combination_mismatch");
     }
-    if (source.mappingStatus && source.mappingStatus !== "active") {
-      add(source.mappingStatus === "stale" ? "stale_color_mapping" : "unmapped_color");
+    if (requireColor) {
+      if (source.mappingStatus && source.mappingStatus !== "active") {
+        add(source.mappingStatus === "stale" ? "stale_color_mapping" : "unmapped_color");
+      }
+      if (!source.mappedColor) add("unmapped_color");
+      const remoteColor = remoteVariantColor(remote);
+      if (!remoteColor) add("remote_variant_attributes_missing");
+      else if (source.mappedColor && remoteColor !== String(source.mappedColor)) add("stale_color_mapping");
+      if (stored.mappedColor && source.mappedColor && String(stored.mappedColor) !== String(source.mappedColor)) {
+        add("stale_color_mapping");
+      }
     }
-    if (!source.mappedColor) add("unmapped_color");
-    const remoteColor = remoteVariantColor(remote);
-    if (!remoteColor) add("remote_variant_attributes_missing");
-    else if (source.mappedColor && remoteColor !== String(source.mappedColor)) add("stale_color_mapping");
-    if (stored.mappedColor && source.mappedColor && String(stored.mappedColor) !== String(source.mappedColor)) {
-      add("stale_color_mapping");
+    if (requireSize) {
+      if (source.sizeMappingStatus && source.sizeMappingStatus !== "active") {
+        add(source.sizeMappingStatus === "stale" ? "stale_size_mapping" : "unmapped_size");
+      }
+      if (!source.mappedSize) add("unmapped_size");
+      const remoteSize = remoteVariantSize(remote);
+      if (!remoteSize) add("remote_variant_attributes_missing");
+      else if (source.mappedSize && remoteSize !== String(source.mappedSize)) add("stale_size_mapping");
+      if (stored.mappedSize && source.mappedSize && String(stored.mappedSize) !== String(source.mappedSize)) {
+        add("stale_size_mapping");
+      }
+      if (stored.sizeKey && source.sizeKey && String(stored.sizeKey) !== String(source.sizeKey)) {
+        add("variant_combination_mismatch");
+      }
     }
     if (remote.price == null || remote.quantity == null) add("remote_variant_incomplete");
     resolved.push({
@@ -135,6 +168,8 @@ export function resolveExistingColorVariantIdentities({
       sizeId: source.sizeId || "",
       colorKey: source.colorKey || stored.colorKey || "",
       mappedColor: source.mappedColor || "",
+      sizeKey: source.sizeKey || stored.sizeKey || "",
+      mappedSize: source.mappedSize || "",
       brownstoreSku: source.approvedSku || "",
       giniVariantId: asId(remote.id),
       giniSku: remote.sku || "",
@@ -165,6 +200,10 @@ export function resolveExistingColorVariantIdentities({
     primaryBlocker: blockers[0] || "",
     rows: resolved,
   };
+}
+
+export function resolveExistingColorVariantIdentities(args = {}) {
+  return resolveExistingVariantIdentities({ ...args, shape: args.shape || "color_only" });
 }
 
 export function parentDerivedFromVariants(rows = []) {

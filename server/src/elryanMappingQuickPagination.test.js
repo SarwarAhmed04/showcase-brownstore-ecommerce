@@ -232,6 +232,7 @@ describe("Elryan mapping preview pagination", { concurrency: 1 }, () => {
       email: "elryan-page@brownstore.test",
       passwordHash: "x",
       role: "admin",
+      isPrimary: true,
       name: "Page",
     });
     token = jwt.sign({ sub: user._id.toString(), role: "admin" }, process.env.JWT_SECRET);

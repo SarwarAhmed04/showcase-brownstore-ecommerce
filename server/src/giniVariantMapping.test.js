@@ -785,4 +785,81 @@ describe("Gini color and variant mapping", { concurrency: 1 }, () => {
     assert.equal(check.ok, true);
     assert.equal(check.sizeStatus, "unverified");
   });
+
+  it("detects genuine size-only products and ignores a single placeholder size", async () => {
+    const sizeOnly = await createProduct({
+      ibsherId: "size-only-1",
+      itemCode: "SIZE-ONLY-1",
+      variants: [
+        variant({
+          id: "v-black",
+          color: { en: "Black" },
+          sizes: [
+            { _id: "s-s", size: "S", stockQuantity: 2 },
+            { _id: "s-m", size: "M", stockQuantity: 3 },
+          ],
+        }),
+      ],
+    });
+    assert.equal(classifyProductShape(sizeOnly.toObject()), "size_only");
+    assert.equal(productHasGenuineSizeDimension(sizeOnly.toObject()), true);
+    const placeholder = await createProduct({
+      ibsherId: "placeholder-1",
+      itemCode: "PLACEHOLDER-1",
+      variants: [variant({ id: "v-simple", color: { en: "Black" }, sizes: [{ _id: "s1", size: "small", stockQuantity: 4 }] })],
+    });
+    assert.equal(classifyProductShape(placeholder.toObject()), "simple");
+    assert.equal(productHasGenuineSizeDimension(placeholder.toObject()), false);
+  });
+
+  it("classifies mixed one-size-per-color labels as ambiguous rather than genuine Color + Size", async () => {
+    const product = await createProduct({
+      ibsherId: "ambiguous-1",
+      itemCode: "AMBIGUOUS-1",
+      variants: [
+        variant({ id: "v-black", color: { en: "Black" }, sizes: [{ _id: "s1", size: "small", stockQuantity: 2 }] }),
+        variant({ id: "v-white", color: { en: "White" }, sizes: [{ _id: "s2", size: "medium", stockQuantity: 3 }] }),
+      ],
+    });
+    assert.equal(classifyProductShape(product.toObject()), "ambiguous");
+    assert.equal(productHasGenuineSizeDimension(product.toObject()), false);
+  });
+
+  it("lists only genuine size labels for Size Mapping and does not auto-create mappings", async () => {
+    await connectMerchant();
+    await refreshGiniAttributes();
+    await createProduct({
+      ibsherId: "map-size-1",
+      itemCode: "MAP-SIZE-1",
+      variants: [
+        variant({
+          id: "v-black",
+          color: { en: "Black" },
+          sizes: [
+            { _id: "s-s", size: "S", stockQuantity: 1 },
+            { _id: "s-m", size: "M", stockQuantity: 1 },
+          ],
+        }),
+        variant({
+          id: "v-blue",
+          color: { en: "Blue" },
+          sizes: [{ _id: "s-m-blue", size: "M", stockQuantity: 1 }],
+        }),
+      ],
+    });
+    await createProduct({
+      ibsherId: "placeholder-map",
+      itemCode: "PLACEHOLDER-MAP",
+      variants: [variant({ id: "v1", color: { en: "Black" }, sizes: [{ _id: "s1", size: "small", stockQuantity: 4 }] })],
+    });
+    const listed = await call("GET", "/api/admin/platforms/gini/size-mapping/sizes");
+    assert.equal(listed.status, 200);
+    const keys = (listed.json.sizes || []).map((row) => row.sizeKey).sort();
+    assert.deepEqual(keys, ["m", "s"]);
+    assert.equal(listed.json.sizes.every((row) => row.mappingStatus === "unmapped"), true);
+    assert.equal(await GiniSizeMapping.countDocuments({}), 0);
+    const medium = (listed.json.sizes || []).find((row) => row.sizeKey === "m");
+    assert.equal(medium?.productCount, 1);
+    assert.deepEqual((medium?.sourceSizeIds || []).slice().sort(), ["s-m", "s-m-blue"]);
+  });
 });
