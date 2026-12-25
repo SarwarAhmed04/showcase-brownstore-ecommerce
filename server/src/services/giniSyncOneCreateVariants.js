@@ -34,7 +34,8 @@ import { resolveGiniCredentials } from "./giniConnection.js";
 import { evaluateGiniCollectionEligibility } from "./giniCollectionMapping.js";
 import { evaluateGiniVendorEligibility } from "./giniVendorMapping.js";
 import { loadEligibilityContext, skuConflicts } from "./giniVariantMapping.js";
-import { verifyGiniSyncOneRemote } from "./giniSyncOne.js";
+import { giniSyncOneLockOwner, verifyGiniSyncOneRemote } from "./giniSyncOne.js";
+import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
 const CREATE_LOCK_MS = 2 * 60 * 1000;
@@ -951,7 +952,7 @@ async function finishVerified(preview, attempt, remoteId, evidence) {
   );
 }
 
-export async function confirmGiniSyncOneCreateVariants(input = {}, administrator = {}) {
+export async function confirmGiniSyncOneCreateVariants(input = {}, administrator = {}, options = {}) {
   if (input.confirm !== true) fail("Explicit administrator confirmation is required.", 400, "confirmation_required");
   if (input.acknowledgeCreateOneParent !== true) {
     fail("Confirm that exactly one parent product will be created.", 400, "confirmation_required");
@@ -974,6 +975,15 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
   if (preview.expiresAt.getTime() <= Date.now()) fail("This preview has expired. Generate a new preview.", 409, "expired_preview");
   if (preview.status !== "ready_for_confirmation") fail("This preview is not ready for confirmation.", 409, "preview_not_ready");
 
+  const lockOwner = String(options.lockOwner || giniSyncOneLockOwner(preview.brownstoreProductId));
+  const writeLock = await acquireGiniProductWriteLock({
+    merchantId: preview.merchantId,
+    brownstoreProductId: preview.brownstoreProductId,
+    sku: preview.sku,
+    owner: lockOwner,
+    jobId: options.jobId || "",
+  });
+  try {
   const rebuilt = await previewCreateVariantsFromSource(
     preview.brownstoreProductId,
     administrator,
@@ -1146,6 +1156,15 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
   } finally {
     await GiniSyncOneCreateLock.deleteOne({ merchantId: preview.merchantId, sku: preview.sku });
   }
+  } finally {
+    if (writeLock?.created !== false) {
+      await releaseGiniProductWriteLock({
+        merchantId: preview.merchantId,
+        brownstoreProductId: preview.brownstoreProductId,
+        owner: lockOwner,
+      });
+    }
+  }
 }
 
 async function completeVariantCreation({ credentials, preview, attempt, remoteId, payload, images }) {
@@ -1252,7 +1271,7 @@ async function completeVariantCreation({ credentials, preview, attempt, remoteId
   });
 }
 
-export async function resumeGiniSyncOneCreateVariants(input = {}, administrator = {}) {
+export async function resumeGiniSyncOneCreateVariants(input = {}, administrator = {}, options = {}) {
   if (input.confirm !== true) fail("Explicit administrator confirmation is required to resume.", 400, "confirmation_required");
   if (input.acknowledgeResumeSameParent !== true) {
     fail("Confirm that only variants of the newly created Hidden parent will be resumed.", 400, "confirmation_required");
@@ -1294,8 +1313,16 @@ export async function resumeGiniSyncOneCreateVariants(input = {}, administrator 
   }
   if (String(parent.id) !== remoteId) fail("Resume is blocked because the remote parent ID does not match.", 409, "identity_mismatch");
 
-  await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey);
+  const lockOwner = String(options.lockOwner || giniSyncOneLockOwner(preview.brownstoreProductId));
+  const writeLock = await acquireGiniProductWriteLock({
+    merchantId: preview.merchantId,
+    brownstoreProductId: preview.brownstoreProductId,
+    sku: preview.sku,
+    owner: lockOwner,
+    jobId: options.jobId || "",
+  });
   try {
+  await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey);
     const existingVariants = await readVariants(credentials, remoteId);
     const expected = (preview.createPayload || preview.payload).variants.variants;
     const unexpected = existingVariants.filter((row) => !expected.some((item) => item.sku === String(row.sku || "")));
@@ -1344,6 +1371,13 @@ export async function resumeGiniSyncOneCreateVariants(input = {}, administrator 
     });
   } finally {
     await GiniSyncOneCreateLock.deleteOne({ merchantId: preview.merchantId, sku: preview.sku });
+    if (writeLock?.created !== false) {
+      await releaseGiniProductWriteLock({
+        merchantId: preview.merchantId,
+        brownstoreProductId: preview.brownstoreProductId,
+        owner: lockOwner,
+      });
+    }
   }
 }
 

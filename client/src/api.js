@@ -771,6 +771,91 @@ export const api = {
     const suffix = query.toString() ? `?${query.toString()}` : "";
     return downloadFile(`/api/admin/platforms/gini/full-sync-preview/export${suffix}`, "gini-full-sync-preview.csv");
   },
+  giniFullSync: () => request("/api/admin/platforms/gini/full-sync"),
+  giniFullSyncPreflight: () => request("/api/admin/platforms/gini/full-sync/preflight"),
+  giniFullSyncProducts: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/full-sync/products${suffix}`);
+  },
+  prepareGiniFullSync: (body) =>
+    request("/api/admin/platforms/gini/full-sync/prepare", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  confirmGiniFullSync: (body) =>
+    request("/api/admin/platforms/gini/full-sync/confirm", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  pauseGiniFullSync: () =>
+    request("/api/admin/platforms/gini/full-sync/pause", {
+      method: "POST",
+    }),
+  resumeGiniFullSync: () =>
+    request("/api/admin/platforms/gini/full-sync/resume", {
+      method: "POST",
+    }),
+  cancelGiniFullSync: () =>
+    request("/api/admin/platforms/gini/full-sync/cancel", {
+      method: "POST",
+    }),
+  retryFailedGiniFullSync: (body) =>
+    request("/api/admin/platforms/gini/full-sync/retry-failed", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  reconcileGiniFullSync: (body) =>
+    request("/api/admin/platforms/gini/full-sync/reconcile", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  recoverGiniFullSync: (body) =>
+    request("/api/admin/platforms/gini/full-sync/recover", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  recoverGiniFullSyncVariants: (body) =>
+    request("/api/admin/platforms/gini/full-sync/recover-variants", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  giniFullSyncItems: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/full-sync/items${suffix}`);
+  },
+  giniFullSyncHistory: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/full-sync/history${suffix}`);
+  },
+  downloadGiniFullSyncCsv: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return downloadFile(`/api/admin/platforms/gini/full-sync/export${suffix}`, "gini-full-sync.csv");
+  },
+  recordGiniFullSyncBackup: (body) =>
+    request("/api/admin/platforms/gini/full-sync/backup", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
   giniCommissionPreview: (params = {}) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {

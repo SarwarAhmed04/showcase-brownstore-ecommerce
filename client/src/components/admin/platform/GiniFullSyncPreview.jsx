@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../../api";
 import { imgUrl } from "../../../lib/img";
+import { codeLabel, visibilityTransition } from "../../../lib/giniFullSyncDisplay";
 
 const BUTTON =
   "rounded-full bg-brown px-4 py-2.5 text-sm font-semibold text-cream disabled:opacity-50";
@@ -60,17 +61,8 @@ function remoteLabel(t, state) {
 }
 
 function blockerLabel(t, code) {
-  if (code === "existing_remote_variant_update") return t.giniExistingVariantUpdateBlocked;
-  if (code === "stale_collection_mapping") return t.giniStaleCollectionMapping;
-  if (code === "collection_mapping_unverified") return t.giniCollectionMappingUnverified;
-  if (code === "brown_collection_unavailable") return t.giniBrownCollectionUnavailable;
-  return code || "—";
-}
-
-function visibilityLabel(t, value) {
-  if (value === 1 || value === "1" || value === true) return t.giniVisible;
-  if (value === 0 || value === "0" || value === false) return t.giniHidden;
-  return "—";
+  if (!code) return "—";
+  return codeLabel(t, code);
 }
 
 function SearchMultiSelect({
@@ -698,7 +690,7 @@ export default function GiniFullSyncPreview({ t }) {
           <p className="mt-4 text-sm font-semibold text-brown">{actionLabel(t, detail.proposedAction)}</p>
           <p className="mt-1 text-sm text-brown/55">{(detail.blockers || []).map((code) => blockerLabel(t, code)).join(", ") || "—"}</p>
           <p className="mt-2 text-sm text-brown/55">
-            {t.giniVisibilityPolicy}: {visibilityLabel(t, detail.remoteVisibility)} → {visibilityLabel(t, detail.proposedVisibility)} · {t.giniVisibilityUnchanged}
+            {t.giniVisibilityPolicy}: {visibilityTransition(t, detail)} · {t.giniVisibilityUnchanged}
           </p>
           {detail.remoteGiniId ? (
             <p className="mt-1 text-sm text-brown/55">

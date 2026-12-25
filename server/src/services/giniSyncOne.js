@@ -28,6 +28,7 @@ import {
 import { normalizeGiniSku, productDisplayName, vendorFromProduct } from "../utils/giniSkuMatch.js";
 import { productHasGenuineVariants } from "../utils/giniVariantPlan.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
+import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
 const SEARCH_LIMIT_MAX = 24;
@@ -39,6 +40,10 @@ const updateLocks = new Set();
 
 export function resetGiniSyncOneLocks() {
   updateLocks.clear();
+}
+
+export function giniSyncOneLockOwner(productId) {
+  return `sync_one:${String(productId || "")}`;
 }
 
 function fail(message, status = 400, code = "") {
@@ -733,7 +738,7 @@ async function verifyApplied(credentials, remoteProductId, payload, visibility) 
   };
 }
 
-export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}) {
+export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, options = {}) {
   if (input.confirm !== true) fail("Explicit administrator confirmation is required.", 400, "confirmation_required");
   if (input.acknowledgeNoCreate !== true) {
     fail("Confirm that no new Gini product will be created.", 400, "confirmation_required");
@@ -755,6 +760,14 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}) {
   }).lean();
   if (sending) fail("An update for this product is already in progress.", 409, "concurrent_update");
 
+  const lockOwner = String(options.lockOwner || giniSyncOneLockOwner(preview.brownstoreProductId));
+  const writeLock = await acquireGiniProductWriteLock({
+    merchantId: preview.merchantId,
+    brownstoreProductId: preview.brownstoreProductId,
+    sku: preview.sku,
+    owner: lockOwner,
+    jobId: options.jobId || "",
+  });
   updateLocks.add(lockKey);
   let attempt;
   try {
@@ -916,6 +929,13 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}) {
     throw err;
   } finally {
     updateLocks.delete(lockKey);
+    if (writeLock?.created !== false) {
+      await releaseGiniProductWriteLock({
+        merchantId: preview.merchantId,
+        brownstoreProductId: preview.brownstoreProductId,
+        owner: lockOwner,
+      });
+    }
   }
 }
 

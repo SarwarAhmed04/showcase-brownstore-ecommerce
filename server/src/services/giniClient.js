@@ -56,6 +56,14 @@ export function validateGiniBaseUrl(raw) {
   return { ok: true, baseUrl: GINI_OFFICIAL_HOST };
 }
 
+/**
+ * HTML multipart form submission normalizes CR, LF, and CRLF to CRLF.
+ * Signature Version 2 must sign the same field values that are transmitted.
+ */
+export function normalizeMultipartText(value) {
+  return String(value ?? "").replace(/\r\n|\r|\n/g, "\r\n");
+}
+
 /** PHP rawurlencode / RFC 3986 percent-encoding used by the official Gini examples. */
 export function rfc3986Encode(value) {
   return encodeURIComponent(String(value ?? ""))
@@ -135,7 +143,7 @@ export function canonicalMultipartBody(fields = [], files = []) {
   const pairs = [];
   for (const [key, value] of fields) {
     if (value == null) continue;
-    pairs.push([String(key), String(value)]);
+    pairs.push([String(key), normalizeMultipartText(value)]);
   }
   files.forEach((file, index) => {
     const key = file.field || `images[${index}]`;
@@ -225,6 +233,13 @@ function classifyGiniFailure({ httpStatus, errorText, contentType, timedOut, net
   if (/request expired/i.test(text)) {
     return { code: "expired_timestamp", classification: "expired_timestamp", message: "The Gini request timestamp expired." };
   }
+  if (/request already used/i.test(text)) {
+    return {
+      code: "request_already_used",
+      classification: "request_already_used",
+      message: "This Gini write signature was already used.",
+    };
+  }
   if (/invalid signature/i.test(text) || /signature version 1 is retired/i.test(text)) {
     return {
       code: "invalid_signature",
@@ -276,6 +291,22 @@ function headerValue(response, name) {
   } catch {
     return "";
   }
+}
+
+function safeSignatureDiagnostics(json) {
+  const diagnostics = json?.diagnostics;
+  if (!diagnostics || typeof diagnostics !== "object") return undefined;
+  const hints = Array.isArray(diagnostics.hints)
+    ? diagnostics.hints.map((hint) => sanitizeGiniText(hint)).filter(Boolean).slice(0, 8)
+    : [];
+  return {
+    signatureVersion: diagnostics.signature_version ?? null,
+    signedMethod: sanitizeGiniText(diagnostics.signed_method || ""),
+    signedPath: sanitizeGiniText(diagnostics.signed_path || ""),
+    signedQuery: sanitizeGiniText(diagnostics.signed_query || ""),
+    bodySigned: Boolean(diagnostics.body_signed),
+    hints,
+  };
 }
 
 export async function giniRequest({
@@ -385,11 +416,13 @@ export async function giniRequest({
     errorText: sanitizeGiniText(upstreamError, [clientId, clientSecret]),
     contentType: parsedBody.contentType,
   });
+  const diagnostics = safeSignatureDiagnostics(parsedBody.json);
   const error = new GiniClientError(classified.message, {
     status: response.status === 429 ? 429 : 502,
     code: classified.code,
     classification: classified.classification,
     httpStatus: response.status,
+    details: diagnostics ? { diagnostics } : undefined,
   });
   error.responseMs = responseMs;
   error.endpoint = parsed.pathname;
@@ -562,7 +595,7 @@ export async function giniMultipartRequest({
   const form = new FormData();
   for (const [key, value] of fields) {
     if (value == null) continue;
-    form.append(String(key), String(value));
+    form.append(String(key), normalizeMultipartText(value));
   }
   files.forEach((file, index) => {
     const key = file.field || `images[${index}]`;
@@ -640,12 +673,16 @@ export async function giniMultipartRequest({
     errorText: sanitizeGiniText(upstreamError, [clientId, clientSecret]),
     contentType: parsedBody.contentType,
   });
+  const diagnostics = safeSignatureDiagnostics(parsedBody.json);
   const error = new GiniClientError(classified.message, {
     status: response.status === 429 ? 429 : response.status === 422 ? 422 : 502,
     code: classified.code,
     classification: classified.classification,
     httpStatus: response.status,
-    details: { upstream: sanitizeGiniText(upstreamError, [clientId, clientSecret]) },
+    details: {
+      upstream: sanitizeGiniText(upstreamError, [clientId, clientSecret]),
+      ...(diagnostics ? { diagnostics } : {}),
+    },
   });
   error.responseMs = responseMs;
   error.endpoint = parsed.pathname;

@@ -16,7 +16,7 @@ import { GiniSyncOneAttempt } from "./models/GiniSyncOneAttempt.js";
 import { GiniSyncOneCreateLock } from "./models/GiniSyncOneCreateLock.js";
 import { GiniProductIdentity } from "./models/GiniProductIdentity.js";
 import { saveGiniConnection, testGiniConnection } from "./services/giniConnection.js";
-import { canonicalMultipartBody, setGiniFetch, sha256Hex } from "./services/giniClient.js";
+import { canonicalMultipartBody, normalizeMultipartText, setGiniFetch, sha256Hex } from "./services/giniClient.js";
 import { refreshGiniCategories, saveGiniCollectionMapping } from "./services/giniCollectionMapping.js";
 import { resetGiniSyncOneLocks } from "./services/giniSyncOne.js";
 import { setGiniImageFetch } from "./utils/giniImageDownload.js";
@@ -277,6 +277,15 @@ describe("Gini create one simple product", { concurrency: 1, timeout: 120000 }, 
       body,
       `images%5B0%5D=${hash}&name=My%20Product&price=15000&quantity=10`
     );
+  });
+
+  it("normalizes multipart line endings to the transmitted CRLF form before signing", () => {
+    assert.equal(normalizeMultipartText("Line one\nLine two"), "Line one\r\nLine two");
+    assert.equal(normalizeMultipartText("Line one\r\nLine two"), "Line one\r\nLine two");
+    const lf = canonicalMultipartBody([["description", "Line one\nLine two"]], []);
+    const crlf = canonicalMultipartBody([["description", "Line one\r\nLine two"]], []);
+    assert.equal(lf, crlf);
+    assert.match(lf, /Line%20one%0D%0ALine%20two/);
   });
 
   it("requires administrator authorization", async () => {

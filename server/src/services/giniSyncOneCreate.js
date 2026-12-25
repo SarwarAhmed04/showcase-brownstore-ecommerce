@@ -10,7 +10,8 @@ import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { GiniClientError, giniCreateProduct, giniGetProduct, giniListProductBrands, giniListProducts } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
-import { verifyGiniSyncOneRemote } from "./giniSyncOne.js";
+import { giniSyncOneLockOwner, verifyGiniSyncOneRemote } from "./giniSyncOne.js";
+import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
@@ -415,7 +416,7 @@ async function acquireCreateLock(merchantId, sku, previewId, idempotencyKey) {
   }
 }
 
-export async function confirmGiniSyncOneCreate(input = {}, administrator = {}) {
+export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, options = {}) {
   if (input.confirm !== true) fail("Explicit administrator confirmation is required.", 400, "confirmation_required");
   if (input.acknowledgeCreateOne !== true) fail("Confirm that exactly one new Gini product will be created.", 400, "confirmation_required");
   if (input.acknowledgeSkuPriceStockImages !== true) {
@@ -433,6 +434,15 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}) {
   if (preview.expiresAt.getTime() <= Date.now()) fail("This preview has expired. Generate a new preview.", 409, "expired_preview");
   if (preview.status !== "ready_for_confirmation") fail("This preview is not ready for confirmation.", 409, "preview_not_ready");
 
+  const lockOwner = String(options.lockOwner || giniSyncOneLockOwner(preview.brownstoreProductId));
+  const writeLock = await acquireGiniProductWriteLock({
+    merchantId: preview.merchantId,
+    brownstoreProductId: preview.brownstoreProductId,
+    sku: preview.sku,
+    owner: lockOwner,
+    jobId: options.jobId || "",
+  });
+  try {
   const verified = await verifyGiniSyncOneRemote(preview.brownstoreProductId);
   if (verified.remoteIdentity?.lookupFailed) fail("Remote SKU lookup failed. Creation is blocked.", 409, "lookup_failed");
   if (!verified.remoteIdentity?.confirmedAbsent) fail("The SKU is not confirmed absent from Gini.", 409, "sku_not_absent");
@@ -581,6 +591,8 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}) {
       await attempt.save();
       preview.status = "failed";
       await preview.save();
+      err.syncOneAttemptId = String(attempt._id);
+      err.syncOnePreviewId = String(preview._id);
       throw err;
     }
 
@@ -628,6 +640,15 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}) {
     };
   } finally {
     await GiniSyncOneCreateLock.deleteOne({ merchantId: preview.merchantId, sku: preview.sku });
+  }
+  } finally {
+    if (writeLock?.created !== false) {
+      await releaseGiniProductWriteLock({
+        merchantId: preview.merchantId,
+        brownstoreProductId: preview.brownstoreProductId,
+        owner: lockOwner,
+      });
+    }
   }
 }
 
