@@ -795,6 +795,83 @@ export const api = {
     const suffix = query.toString() ? `?${query.toString()}` : "";
     return downloadFile(`/api/admin/platforms/gini/full-sync-preview/export${suffix}`, "gini-full-sync-preview.csv");
   },
+  giniChangedSync: () => request("/api/admin/platforms/gini/changed-sync"),
+  startGiniChangedPreview: () =>
+    request("/api/admin/platforms/gini/changed-sync/preview", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  pauseGiniChangedPreview: () =>
+    request("/api/admin/platforms/gini/changed-sync/preview/pause", {
+      method: "POST",
+    }),
+  resumeGiniChangedPreview: () =>
+    request("/api/admin/platforms/gini/changed-sync/preview/resume", {
+      method: "POST",
+    }),
+  cancelGiniChangedPreview: () =>
+    request("/api/admin/platforms/gini/changed-sync/preview/cancel", {
+      method: "POST",
+    }),
+  giniChangedPreviewProducts: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/changed-sync/products${suffix}`);
+  },
+  downloadGiniChangedPreviewCsv: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return downloadFile(`/api/admin/platforms/gini/changed-sync/export${suffix}`, "gini-changed-preview.csv");
+  },
+  prepareGiniChangedSync: () =>
+    request("/api/admin/platforms/gini/changed-sync/prepare", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  prepareNextGiniChangedSync: () =>
+    request("/api/admin/platforms/gini/changed-sync/prepare-next", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  restoreGiniChangedSync: () =>
+    request("/api/admin/platforms/gini/changed-sync/restore", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  giniChangedSyncItems: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/changed-sync/items${suffix}`);
+  },
+  confirmGiniChangedSync: (body) =>
+    request("/api/admin/platforms/gini/changed-sync/confirm", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  pauseGiniChangedSync: () =>
+    request("/api/admin/platforms/gini/changed-sync/pause", {
+      method: "POST",
+    }),
+  resumeGiniChangedSync: () =>
+    request("/api/admin/platforms/gini/changed-sync/resume", {
+      method: "POST",
+    }),
+  cancelGiniChangedSync: () =>
+    request("/api/admin/platforms/gini/changed-sync/cancel", {
+      method: "POST",
+    }),
   giniFullSync: () => request("/api/admin/platforms/gini/full-sync"),
   giniFullSyncPreflight: () => request("/api/admin/platforms/gini/full-sync/preflight"),
   giniFullSyncProducts: (params = {}) => {

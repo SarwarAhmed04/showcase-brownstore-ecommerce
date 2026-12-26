@@ -24,6 +24,7 @@ import GiniCommissionPreview from "../../components/admin/platform/GiniCommissio
 import GiniSyncOneProduct from "../../components/admin/platform/GiniSyncOneProduct";
 import GiniFullSyncPreview from "../../components/admin/platform/GiniFullSyncPreview";
 import GiniFullSync from "../../components/admin/platform/GiniFullSync";
+import GiniChangedSync from "../../components/admin/platform/GiniChangedSync";
 import { ElryanModuleLoadNotice } from "../../components/admin/platform/ElryanPanelErrorBoundary";
 
 /** Lazy Elryan panels. Keep this specifier static so Vite bundles the production chunk. */
@@ -2171,6 +2172,7 @@ function PartnerCommission({ partnerSlug, t, lang }) {
       {tab === "syncOne" && partnerSlug === "gini" ? <GiniSyncOneProduct t={t} /> : null}
       {tab === "fullSyncPreview" && partnerSlug === "gini" ? <GiniFullSyncPreview t={t} /> : null}
       {tab === "fullSync" && partnerSlug === "gini" ? <GiniFullSync t={t} /> : null}
+      {tab === "changedSync" && partnerSlug === "gini" ? <GiniChangedSync t={t} /> : null}
 
       {tab === "connection" && partnerSlug === "gini" ? <GiniApiConnection t={t} /> : null}
 

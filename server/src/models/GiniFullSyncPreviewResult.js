@@ -52,6 +52,11 @@ const giniFullSyncPreviewResultSchema = new mongoose.Schema(
     stale: { type: Boolean, default: false },
     freshness: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
     sourceFingerprint: { type: String, default: "" },
+    changeType: { type: String, default: "", index: true },
+    outboundFingerprint: { type: String, default: "" },
+    snapshotFingerprint: { type: String, default: "" },
+    baselineState: { type: String, default: "" },
+    snapshotVerifiedAt: { type: Date, default: null },
   },
   { timestamps: true }
 );
@@ -68,6 +73,7 @@ giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, blockers: 1 });
 giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, skuNormalized: 1 });
 giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, localComplete: 1, localEligible: 1 });
 giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, remoteComplete: 1 });
+giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, changeType: 1 });
 
 export const GiniFullSyncPreviewResult = mongoose.model(
   "GiniFullSyncPreviewResult",

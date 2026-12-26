@@ -91,6 +91,7 @@ export function platformSectionsFor(partnerSlug, elryanSections = null) {
       ["syncOne", "giniSyncOneProduct"],
       ["fullSyncPreview", "giniFullSyncPreview"],
       ["fullSync", "giniFullSync"],
+      ["changedSync", "giniChangedSync"],
       ["connection", "giniApiConnection"],
     ]);
   }

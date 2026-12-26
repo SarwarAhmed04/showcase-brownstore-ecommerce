@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 const giniFullSyncPreviewJobSchema = new mongoose.Schema(
   {
     merchantId: { type: String, required: true, index: true },
+    strategy: { type: String, enum: ["full", "changed"], default: "full", index: true },
     status: {
       type: String,
       enum: ["preparing", "running", "paused", "cancelled", "interrupted", "failed", "local_completed", "completed"],
@@ -48,6 +49,12 @@ const giniFullSyncPreviewJobSchema = new mongoose.Schema(
     commissionRevisionStamp: { type: String, default: "" },
     localComplete: { type: Boolean, default: false },
     remoteApproved: { type: Boolean, default: false },
+    changedCount: { type: Number, default: 0 },
+    newCount: { type: Number, default: 0 },
+    locallyUnchangedCount: { type: Number, default: 0 },
+    upToDateCount: { type: Number, default: 0 },
+    zeroStockCount: { type: Number, default: 0 },
+    missingSourceCount: { type: Number, default: 0 },
     administratorId: { type: String, default: "" },
     administratorEmail: { type: String, default: "" },
   },
@@ -56,5 +63,6 @@ const giniFullSyncPreviewJobSchema = new mongoose.Schema(
 
 giniFullSyncPreviewJobSchema.index({ merchantId: 1, createdAt: -1 });
 giniFullSyncPreviewJobSchema.index({ merchantId: 1, status: 1, createdAt: -1 });
+giniFullSyncPreviewJobSchema.index({ merchantId: 1, strategy: 1, createdAt: -1 });
 
 export const GiniFullSyncPreviewJob = mongoose.model("GiniFullSyncPreviewJob", giniFullSyncPreviewJobSchema);

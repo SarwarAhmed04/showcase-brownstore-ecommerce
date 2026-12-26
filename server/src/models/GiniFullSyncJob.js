@@ -18,6 +18,7 @@ const giniFullSyncJobSchema = new mongoose.Schema(
     merchantId: { type: String, required: true, index: true },
     merchantName: { type: String, default: "" },
     previewJobId: { type: String, required: true, index: true },
+    source: { type: String, enum: ["full", "changed"], default: "full", index: true },
     status: {
       type: String,
       enum: GINI_FULL_SYNC_JOB_STATUSES,

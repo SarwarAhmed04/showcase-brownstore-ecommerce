@@ -173,6 +173,7 @@ function publicJob(job, extras = {}) {
   return {
     id: String(job._id),
     merchantId: job.merchantId,
+    strategy: job.strategy || "full",
     status: job.status,
     stage: job.stage,
     scope: job.scope,
@@ -205,8 +206,12 @@ function publicJob(job, extras = {}) {
   };
 }
 
+function fullPreviewJobFilter(merchantId, extra = {}) {
+  return { merchantId, strategy: { $ne: "changed" }, ...extra };
+}
+
 async function latestJob(merchantId) {
-  return GiniFullSyncPreviewJob.findOne({ merchantId }).sort({ createdAt: -1 }).lean();
+  return GiniFullSyncPreviewJob.findOne(fullPreviewJobFilter(merchantId)).sort({ createdAt: -1 }).lean();
 }
 
 async function touchJob(jobId, patch = {}) {
@@ -629,6 +634,7 @@ export async function startGiniFullSyncPreview(scopeInput = {}, administrator = 
   const scope = normalizeScope(scopeInput);
   const job = await GiniFullSyncPreviewJob.create({
     merchantId: merchant.merchantId,
+    strategy: "full",
     status: "preparing",
     stage: "preparing",
     scope,
@@ -682,10 +688,9 @@ export async function startGiniRemoteVerification(input = {}) {
 
 export async function pauseGiniFullSyncPreview() {
   const merchant = await currentMerchant();
-  const job = await GiniFullSyncPreviewJob.findOne({
-    merchantId: merchant.merchantId,
-    status: { $in: ["preparing", "running"] },
-  });
+  const job = await GiniFullSyncPreviewJob.findOne(
+    fullPreviewJobFilter(merchant.merchantId, { status: { $in: ["preparing", "running"] } })
+  );
   if (!job) return getGiniFullSyncPreviewStatus();
   job.pauseRequested = true;
   await job.save();
@@ -694,10 +699,9 @@ export async function pauseGiniFullSyncPreview() {
 
 export async function cancelGiniFullSyncPreview() {
   const merchant = await currentMerchant();
-  const job = await GiniFullSyncPreviewJob.findOne({
-    merchantId: merchant.merchantId,
-    status: { $in: ["preparing", "running", "paused", "interrupted"] },
-  }).sort({ createdAt: -1 });
+  const job = await GiniFullSyncPreviewJob.findOne(
+    fullPreviewJobFilter(merchant.merchantId, { status: { $in: ["preparing", "running", "paused", "interrupted"] } })
+  ).sort({ createdAt: -1 });
   if (!job) return getGiniFullSyncPreviewStatus();
   job.cancelRequested = true;
   if (["paused", "interrupted"].includes(job.status)) {
@@ -715,11 +719,12 @@ export async function resumeGiniFullSyncPreview() {
   const merchant = await currentMerchant();
   await markStaleJobs(merchant.merchantId);
   await assertNoConcurrentWorker(merchant.merchantId);
-  const job = await GiniFullSyncPreviewJob.findOne({
-    merchantId: merchant.merchantId,
-    status: { $in: ["paused", "interrupted", "failed"] },
-    complete: false,
-  }).sort({ createdAt: -1 });
+  const job = await GiniFullSyncPreviewJob.findOne(
+    fullPreviewJobFilter(merchant.merchantId, {
+      status: { $in: ["paused", "interrupted", "failed"] },
+      complete: false,
+    })
+  ).sort({ createdAt: -1 });
   if (!job) fail("There is no paused or interrupted Full Sync Preview to resume.", 409, "nothing_to_resume");
   const continueRemote = Boolean(job.remoteApproved) && job.localComplete;
   job.status = "running";

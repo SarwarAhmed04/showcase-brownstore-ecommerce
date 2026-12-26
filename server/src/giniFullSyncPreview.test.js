@@ -49,6 +49,16 @@ let remoteProducts = [];
 let lookupMode = "ok";
 let holdRemote = false;
 let releaseRemote = null;
+const heldRemoteWaiters = [];
+
+function releaseHeldRemote() {
+  holdRemote = false;
+  while (heldRemoteWaiters.length) heldRemoteWaiters.shift()();
+  if (releaseRemote) {
+    releaseRemote();
+    releaseRemote = null;
+  }
+}
 
 function app() {
   const instance = express();
@@ -128,6 +138,7 @@ function installFetch() {
     if (method === "GET" && parsed.pathname === "/api/v2.0/third-party/products") {
       if (holdRemote) {
         await new Promise((resolve) => {
+          heldRemoteWaiters.push(resolve);
           releaseRemote = resolve;
         });
       }
@@ -333,6 +344,7 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
     lookupMode = "ok";
     holdRemote = false;
     releaseRemote = null;
+    heldRemoteWaiters.length = 0;
     setGiniFullSyncPreviewSleep(async () => {});
     setGiniFetch(null);
     await waitForGiniFullSyncPreviewWorker();
@@ -691,8 +703,7 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
     assert.equal(remote.status, 202);
     const paused = await call("POST", "/api/admin/platforms/gini/full-sync-preview/pause");
     assert.equal(paused.status, 200);
-    holdRemote = false;
-    if (releaseRemote) releaseRemote();
+    releaseHeldRemote();
     await waitForGiniFullSyncPreviewWorker();
     const afterPause = await call("GET", "/api/admin/platforms/gini/full-sync-preview");
     assert.equal(["paused", "completed"].includes(afterPause.json.status), true);
@@ -710,8 +721,7 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
     holdRemote = true;
     await call("POST", "/api/admin/platforms/gini/full-sync-preview/verify-remote", { body: { confirm: true } });
     await call("POST", "/api/admin/platforms/gini/full-sync-preview/cancel");
-    holdRemote = false;
-    if (releaseRemote) releaseRemote();
+    releaseHeldRemote();
     await waitForGiniFullSyncPreviewWorker();
     const cancelled = await call("GET", "/api/admin/platforms/gini/full-sync-preview");
     assert.equal(["cancelled", "completed"].includes(cancelled.json.status), true);

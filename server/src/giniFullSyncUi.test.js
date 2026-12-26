@@ -106,4 +106,40 @@ describe("Gini Full Sync confirmation and visibility display", () => {
     assert.match(source, /t\.giniTotalStock\}: \{detail\.variantPreview\.totalStock\}/);
     assert.doesNotMatch(source, /parentSku\} · \{detail\.variantPreview\.variantCount\} · \{detail\.variantPreview\.totalStock\}/);
   });
+
+  it("keeps Full Sync pages and adds the Changed Sync two-button workflow", () => {
+    const sidebar = fs.readFileSync(
+      new URL("../../client/src/components/admin/platform/PlatformSidebar.jsx", import.meta.url),
+      "utf8"
+    );
+    const changed = fs.readFileSync(
+      new URL("../../client/src/components/admin/platform/GiniChangedSync.jsx", import.meta.url),
+      "utf8"
+    );
+    assert.match(sidebar, /\["fullSyncPreview", "giniFullSyncPreview"\]/);
+    assert.match(sidebar, /\["fullSync", "giniFullSync"\]/);
+    assert.match(sidebar, /\["changedSync", "giniChangedSync"\]/);
+    assert.match(changed, /t\.giniRunChangedPreview/);
+    assert.match(changed, /t\.giniStartChangedSync/);
+    assert.match(changed, /t\.giniStartNextBatch/);
+    assert.match(changed, /api\.prepareNextGiniChangedSync/);
+    assert.match(changed, /t\.giniRemainingEligible/);
+    assert.match(changed, /prepared\?\.job\?\.status === "awaiting_confirmation" \? prepared\.job : job/);
+    assert.match(changed, /confirmationJob\?\.confirmationConsumed \|\| prepared\?\.confirmationConsumed/);
+    assert.match(changed, /api\.restoreGiniChangedSync/);
+    assert.match(changed, /t\.giniCreatedSuccessfully/);
+    assert.match(changed, /t\.giniUpdatedSuccessfully/);
+    assert.match(changed, /t\.giniPendingProducts/);
+    assert.match(changed, /t\.giniSkippedProducts/);
+    assert.match(changed, /t\.giniCurrentlyFailedProducts/);
+    assert.match(changed, /t\.giniElapsedTime/);
+    assert.match(changed, /completedResultLabel/);
+    assert.match(changed, /job\.manifest/);
+    assert.match(changed, /t\.giniReadyCreateSimple/);
+    assert.match(changed, /t\.giniReadyCreateColor/);
+    assert.match(changed, /t\.giniReadyCreateSize/);
+    assert.match(changed, /t\.giniReadyCreateColorSize/);
+    assert.match(changed, /t\.giniReadyUpdateColorSize/);
+    assert.doesNotMatch(changed, /giniSelectProduct/);
+  });
 });
