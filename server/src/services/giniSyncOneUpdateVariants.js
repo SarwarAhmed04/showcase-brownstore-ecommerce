@@ -22,7 +22,7 @@ import { plannedSourceRows } from "../utils/giniVariantRows.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { GiniClientError, giniGetProduct, giniListProducts, giniPatchProductStock } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
-import { evaluateGiniCollectionEligibility } from "./giniCollectionMapping.js";
+import { compareRemoteCategoryMapping, evaluateGiniCollectionEligibility } from "./giniCollectionMapping.js";
 import { evaluateGiniVendorEligibility } from "./giniVendorMapping.js";
 import { loadEligibilityContext } from "./giniVariantMapping.js";
 import { giniSyncOneLockOwner } from "./giniSyncOne.js";
@@ -255,6 +255,7 @@ export async function validateGiniSyncOneVariantUpdate(productId) {
     derived,
     checks,
     blocked,
+    collection,
     noRuleApplies: Boolean(pricing.noRuleApplies),
     requiresNoRuleAcknowledgment: Boolean(pricing.noRuleApplies),
     shape,
@@ -413,6 +414,13 @@ function comparisonFrom(verified) {
   const remote = verified.remoteDetail;
   const derived = verified.derived;
   const remoteDerived = remoteParentDerivedFromVariants(verified.resolution.rows);
+  const categoryCheck = compareRemoteCategoryMapping({
+    remoteAvailable: Boolean(remote),
+    remoteCategoryId: remote?.category_id ?? remote?.category?.id,
+    remoteSubcategoryId: remote?.subcategory_id ?? remote?.subcategory?.id,
+    mappedCategoryId: verified.collection?.giniCategoryId,
+    mappedSubcategoryId: verified.collection?.giniSubcategoryId,
+  });
   return [
     { field: "parentName", current: remote?.name ?? null, proposed: verified.product.name, writable: false, preserved: true },
     { field: "sku", current: remote?.sku ?? null, proposed: verified.sku, writable: false, preserved: true },
@@ -422,9 +430,32 @@ function comparisonFrom(verified) {
     { field: "parentQuantity", current: remote?.quantity ?? remoteDerived.quantity, proposed: derived.quantity, writable: false },
     { field: "securityStock", current: remote?.security_stock ?? null, proposed: remote?.security_stock ?? null, writable: false, preserved: true },
     { field: "visibility", current: remote?.is_visible ?? null, proposed: remote?.is_visible ?? null, writable: false, preserved: true },
-    { field: "category", current: remote?.category_id ?? null, proposed: remote?.category_id ?? null, writable: false, preserved: true },
-    { field: "subcategory", current: remote?.subcategory_id ?? null, proposed: remote?.subcategory_id ?? null, writable: false, preserved: true },
+    {
+      field: "category",
+      current: remote?.category_id ?? null,
+      proposed: remote?.category_id ?? null,
+      mapped: verified.collection?.giniCategoryId || null,
+      writable: false,
+      preserved: true,
+      changed: categoryCheck.state === "mismatch" && categoryCheck.categoryMatch === false,
+      verification: categoryCheck.state,
+    },
+    {
+      field: "subcategory",
+      current: remote?.subcategory_id ?? null,
+      proposed: remote?.subcategory_id ?? null,
+      mapped: verified.collection?.giniSubcategoryId || null,
+      writable: false,
+      preserved: true,
+      changed: categoryCheck.state === "mismatch" && categoryCheck.subcategoryMatch === false,
+      verification: categoryCheck.state,
+    },
   ];
+}
+
+function preservedIdCheck(beforeValue, afterValue) {
+  if (beforeValue == null || beforeValue === "" || afterValue == null || afterValue === "") return "unavailable";
+  return String(beforeValue) === String(afterValue) ? "verified" : "changed";
 }
 
 function previewFingerprint(verified) {
@@ -433,6 +464,9 @@ function previewFingerprint(verified) {
     productId: verified.product.productId,
     sku: verified.sku,
     parentId: verified.remoteIdentity.remoteProductId,
+    collectionRevision: verified.collection?.revision || 0,
+    collectionCategoryId: verified.collection?.giniCategoryId || "",
+    collectionSubcategoryId: verified.collection?.giniSubcategoryId || "",
     visibility: verified.remoteDetail?.is_visible ?? null,
     securityStock: verified.remoteDetail?.security_stock ?? null,
     variants: verified.resolution.rows.map((row) => ({
@@ -544,6 +578,13 @@ export async function previewGiniSyncOneUpdateVariants(productId, administrator 
     requiresNoRuleAcknowledgment: verified.requiresNoRuleAcknowledgment,
     remoteIdentity: verified.remoteIdentity,
     comparison: comparisonFrom(verified),
+    remoteCategoryCheck: compareRemoteCategoryMapping({
+      remoteAvailable: Boolean(verified.remoteDetail),
+      remoteCategoryId: verified.remoteDetail?.category_id ?? verified.remoteDetail?.category?.id,
+      remoteSubcategoryId: verified.remoteDetail?.subcategory_id ?? verified.remoteDetail?.subcategory?.id,
+      mappedCategoryId: verified.collection?.giniCategoryId,
+      mappedSubcategoryId: verified.collection?.giniSubcategoryId,
+    }),
     payload,
     variants: verified.resolution.rows,
     approvedFields: APPROVED_FIELDS,
@@ -597,8 +638,10 @@ function verifyUpdatedState(before, expectedRows, parent, variants, visibility) 
     variantCount: variants.length === expectedRows.length,
     visibility: parent.is_visible === visibility || String(parent.is_visible) === String(visibility),
     securityStock: Number(parent.security_stock) === Number(before.securityStock),
-    category: Number(parent.category_id) === Number(before.categoryId),
-    subcategory: Number(parent.subcategory_id) === Number(before.subcategoryId),
+    category: preservedIdCheck(before.categoryId, parent.category_id ?? parent.category?.id) !== "changed",
+    subcategory: preservedIdCheck(before.subcategoryId, parent.subcategory_id ?? parent.subcategory?.id) !== "changed",
+    categoryVerification: preservedIdCheck(before.categoryId, parent.category_id ?? parent.category?.id),
+    subcategoryVerification: preservedIdCheck(before.subcategoryId, parent.subcategory_id ?? parent.subcategory?.id),
     parentPrice: Number(parent.price) === Math.min(...expectedRows.map((row) => Number(row.proposedPrice))),
     parentQuantity: Number(parent.quantity) === expectedRows.reduce((sum, row) => sum + Number(row.proposedQuantity), 0),
     variants: expectedRows.map((row) => {

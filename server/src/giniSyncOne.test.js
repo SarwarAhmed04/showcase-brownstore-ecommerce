@@ -473,6 +473,25 @@ describe("Gini sync one product", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(["mismatch", "missing"].includes(mismatch.json.remoteIdentity.status), true);
   });
 
+  it("reports remote category mismatches by ID without blocking price and stock updates", async () => {
+    await connectMerchant();
+    const product = await readyProduct();
+    remoteProducts = [remoteProduct({ sku: "SYNC-1", category_id: 3, subcategory_id: 13, subcategory: { id: 13, name: "Phones" } })];
+    const preview = await call("POST", "/api/admin/platforms/gini/sync-one/preview", {
+      body: { productId: String(product._id) },
+    });
+    assert.equal(preview.status, 200, preview.raw);
+    assert.equal(preview.json.blocked, false);
+    assert.equal(preview.json.status, "ready_for_confirmation");
+    assert.equal(preview.json.remoteCategoryCheck.state, "mismatch");
+    const subcategory = preview.json.comparison.find((row) => row.field === "subcategory");
+    assert.equal(subcategory.changed, true);
+    assert.equal(subcategory.preserved, true);
+    assert.equal(subcategory.writable, false);
+    const mapping = await GiniCollectionMapping.findOne({ brownCollectionId: "col-1" }).lean();
+    assert.equal(mapping.giniSubcategoryId, "12");
+  });
+
   it("blocks remote products with genuine variants and preserves visibility", async () => {
     await connectMerchant();
     const product = await readyProduct();

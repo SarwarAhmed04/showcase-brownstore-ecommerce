@@ -33,7 +33,11 @@ import {
   parentDerivedFromVariants,
   resolveExistingVariantIdentities,
 } from "./giniVariantIdentity.js";
-import { loadBrownstoreCollections } from "./giniCollectionMapping.js";
+import {
+  compareRemoteCategoryMapping,
+  inspectCollectionMapping,
+  loadBrownstoreCollections,
+} from "./giniCollectionMapping.js";
 import {
   collectionEligibility,
   loadEligibilityContext,
@@ -192,22 +196,41 @@ function previewCollectionValidity(product, context) {
   if (!stored.eligible) return stored;
   const collectionId = String(product?.collectionName?._id || "").trim();
   const source = context.brownCollections?.get(collectionId);
-  if (!source) return { eligible: false, reason: "brown_collection_unavailable" };
   const mapping = context.eligibility.collectionById.get(collectionId);
-  if (source.categoryId && mapping?.brownCategoryId && source.categoryId !== mapping.brownCategoryId) {
-    return { eligible: false, reason: "stale_collection_mapping" };
+  const inspected = inspectCollectionMapping(mapping, source, context.categorySnapshot);
+  if (!inspected.eligible) {
+    return {
+      eligible: false,
+      reason: inspected.reasons.includes("mixed_hierarchy_review_required")
+        ? "mixed_hierarchy_review_required"
+        : inspected.reasons.includes("collection_mapping_unverified")
+          ? "collection_mapping_unverified"
+          : inspected.reasons.includes("brown_collection_unavailable")
+            ? "brown_collection_unavailable"
+            : "stale_collection_mapping",
+      staleReasons: inspected.reasons,
+      giniCategoryId: mapping?.giniCategoryId || "",
+      giniSubcategoryId: mapping?.giniSubcategoryId || "",
+    };
   }
-  if (source.subcategoryId && mapping?.brownSubcategoryId && source.subcategoryId !== mapping.brownSubcategoryId) {
-    return { eligible: false, reason: "stale_collection_mapping" };
-  }
-  if (!context.categorySnapshot?.refreshedAt && !(context.categorySnapshot?.categories || []).length) {
-    return { eligible: false, reason: "collection_mapping_unverified" };
-  }
-  const category = context.categoryIndex?.get(String(mapping?.giniCategoryId || ""));
-  if (!category || !category.children.has(String(mapping?.giniSubcategoryId || ""))) {
-    return { eligible: false, reason: "stale_collection_mapping" };
-  }
-  return stored;
+  return {
+    ...stored,
+    giniCategoryId: mapping?.giniCategoryId || "",
+    giniSubcategoryId: mapping?.giniSubcategoryId || "",
+    revision: mapping?.revision || 1,
+  };
+}
+
+function remoteCategoryReport(result, detail, context) {
+  const mappedCategoryId = result?.mappingStatus?.collection?.giniCategoryId || "";
+  const mappedSubcategoryId = result?.mappingStatus?.collection?.giniSubcategoryId || "";
+  return compareRemoteCategoryMapping({
+    remoteAvailable: Boolean(detail),
+    remoteCategoryId: detail?.category_id ?? detail?.category?.id,
+    remoteSubcategoryId: detail?.subcategory_id ?? detail?.subcategory?.id,
+    mappedCategoryId,
+    mappedSubcategoryId,
+  });
 }
 
 
@@ -666,6 +689,11 @@ export function evaluateLocalReadiness(product, context) {
       colorRequired: productType === "color_only" || productType === "color_size",
       sizeRequired: genuineSize,
     },
+    remoteCategoryCheck: compareRemoteCategoryMapping({
+      remoteAvailable: false,
+      mappedCategoryId: collectionResult.giniCategoryId,
+      mappedSubcategoryId: collectionResult.giniSubcategoryId,
+    }),
     variantPreview:
       productType === "simple"
         ? null
@@ -1016,6 +1044,11 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
       variantSkuChecks,
       nestedCoverage:
         isSupportedVariantShape(result.productType) ? "parent_and_approved_variant_skus_checked" : "parent_sku_absence_only",
+      remoteCategoryCheck: compareRemoteCategoryMapping({
+        remoteAvailable: false,
+        mappedCategoryId: result?.mappingStatus?.collection?.giniCategoryId,
+        mappedSubcategoryId: result?.mappingStatus?.collection?.giniSubcategoryId,
+      }),
     };
   }
 
@@ -1088,6 +1121,9 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
     primaryBlocker: proposedAction === "BLOCKED" || proposedAction === "UNSUPPORTED_OPERATION" ? blockers[0] || result.primaryBlocker : "",
     remoteComplete: true,
     remoteVerifiedAt: verifiedAt,
+    remoteCategoryId: detail.category_id ?? detail.category?.id ?? "",
+    remoteSubcategoryId: detail.subcategory_id ?? detail.subcategory?.id ?? "",
+    remoteCategoryCheck: remoteCategoryReport(result, detail, context),
   };
 }
 
@@ -1111,7 +1147,7 @@ export function currentFreshness(product, context, previous = {}) {
     previous.effectiveSku !== next.effectiveSku ||
     !mappingFresh ||
     previous.commissionRuleState !== next.commissionRuleState ||
-    (previous.vendorMappingRevision === context.legacyMappingRevisionStamp && !collectionStillValid);
+    !collectionStillValid;
   return { freshness: next, stale };
 }
 

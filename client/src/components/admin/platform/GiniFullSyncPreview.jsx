@@ -613,7 +613,7 @@ export default function GiniFullSyncPreview({ t }) {
             </thead>
             <tbody>
               {products.map((row) => (
-                <tr key={row.id} className="border-t border-brown/10">
+                <tr key={row.id} className={`border-t border-brown/10 ${row.remoteCategoryCheck?.mismatch ? "bg-amber-50" : ""}`}>
                   <td className="px-3 py-2">
                     <input
                       type="checkbox"
@@ -645,6 +645,9 @@ export default function GiniFullSyncPreview({ t }) {
                     <button type="button" className="font-semibold text-tan" onClick={() => openDetail(row.id)}>
                       {blockerLabel(t, row.primaryBlocker) || t.giniOpenPreview}
                     </button>
+                    {row.remoteCategoryCheck?.state === "mismatch" ? (
+                      <span className="mt-1 block text-xs font-semibold text-amber-800">{t.giniRemoteCategoryMismatch}</span>
+                    ) : null}
                   </td>
                 </tr>
               ))}
@@ -708,6 +711,17 @@ export default function GiniFullSyncPreview({ t }) {
           <p className="mt-1 text-sm text-brown/55">{(detail.blockers || []).map((code) => blockerLabel(t, code)).join(", ") || "—"}</p>
           <p className="mt-2 text-sm text-brown/55">
             {t.giniVisibilityPolicy}: {visibilityTransition(t, detail)} · {t.giniVisibilityUnchanged}
+          </p>
+          <p className={`mt-2 text-sm ${detail.remoteCategoryCheck?.mismatch ? "font-semibold text-amber-800" : "text-brown/55"}`}>
+            {t.giniRemoteCategoryCheck}:{" "}
+            {detail.remoteCategoryCheck?.state === "mismatch"
+              ? t.giniRemoteCategoryMismatch
+              : detail.remoteCategoryCheck?.state === "match"
+                ? t.giniRemoteCategoryMatch
+                : t.giniRemoteCategoryUnavailable}
+            {detail.remoteCategoryCheck?.remoteCategoryId
+              ? ` · ${detail.remoteCategoryCheck.remoteCategoryId}/${detail.remoteCategoryCheck.remoteSubcategoryId} → ${detail.remoteCategoryCheck.mappedCategoryId}/${detail.remoteCategoryCheck.mappedSubcategoryId}`
+              : ""}
           </p>
           {detail.remoteGiniId ? (
             <p className="mt-1 text-sm text-brown/55">

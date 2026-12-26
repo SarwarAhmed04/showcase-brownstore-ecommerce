@@ -110,7 +110,7 @@ function emptyBlockerCounts() {
 }
 
 function blockerBucket(code) {
-  if (["unmapped_collection", "stale_collection_mapping", "missing_collection", "brown_collection_unavailable", "collection_mapping_unverified"].includes(code)) {
+  if (["unmapped_collection", "stale_collection_mapping", "missing_collection", "brown_collection_unavailable", "collection_mapping_unverified", "mixed_hierarchy_review_required"].includes(code)) {
     return "missing_collection_mapping";
   }
   if (["unresolved_duplicate", "stale_mapping", "blocked_for_gini", "local_identity_sku"].includes(code)) return "unresolved_duplicate_sku";
@@ -808,6 +808,9 @@ function publicResult(row) {
     blockers: row.stale ? [...new Set([...(row.blockers || []), "stale_preview"])] : row.blockers || [],
     checks: row.checks || [],
     mappingStatus: row.mappingStatus || {},
+    remoteCategoryId: row.remoteCategoryId || "",
+    remoteSubcategoryId: row.remoteSubcategoryId || "",
+    remoteCategoryCheck: row.remoteCategoryCheck || { state: "unavailable", mismatch: false },
     variantPreview: row.variantPreview,
     stale: Boolean(row.stale),
     evaluationFailed: Boolean(row.evaluationFailed),

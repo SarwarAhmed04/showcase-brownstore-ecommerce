@@ -9,6 +9,12 @@ const giniCollectionMappingSchema = new mongoose.Schema(
     brownCollectionId: { type: String, required: true },
     giniCategoryId: { type: String, default: "" },
     giniSubcategoryId: { type: String, default: "" },
+    giniCategoryName: { type: String, default: "" },
+    giniSubcategoryName: { type: String, default: "" },
+    giniCategorySlug: { type: String, default: "" },
+    giniSubcategorySlug: { type: String, default: "" },
+    mixedHierarchyReviewed: { type: Boolean, default: false },
+    reviewedHierarchyKeys: { type: [String], default: [] },
     status: {
       type: String,
       enum: ["active", "stale", "cleared"],

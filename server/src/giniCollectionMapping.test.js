@@ -17,6 +17,7 @@ import { saveGiniConnection, testGiniConnection } from "./services/giniConnectio
 import { setGiniFetch } from "./services/giniClient.js";
 import {
   evaluateGiniCollectionEligibility,
+  invalidateBrownstoreCollectionCache,
   loadBrownstoreCollections,
   refreshGiniCategories,
   saveGiniCollectionMapping,
@@ -181,6 +182,7 @@ describe("Gini collection mapping", { concurrency: 1 }, () => {
     categoryPayload = defaultCategories();
     categoryStatus = 200;
     setGiniFetch(null);
+    invalidateBrownstoreCollectionCache();
     await Promise.all([
       GiniConnection.deleteMany({}),
       GiniCatalogAuditJob.deleteMany({}),
@@ -542,6 +544,167 @@ describe("Gini collection mapping", { concurrency: 1 }, () => {
     assert.equal(job.uniqueCount, 21190);
     assert.equal(job.reviewState, "provisional");
     assert.equal(await GiniCatalogAuditProduct.countDocuments({ giniProductId: "600149" }), 1);
+  });
+
+  it("keeps GET mapping endpoints read-only and reports live stale destinations", async () => {
+    await connectMerchant();
+    await createProduct({
+      ibsherId: "p1",
+      categoryId: "cat-1",
+      subcategoryId: "sub-1",
+      collectionId: "col-1",
+    });
+    await refreshGiniCategories();
+    await saveGiniCollectionMapping({
+      collectionId: "col-1",
+      giniCategoryId: "3",
+      giniSubcategoryId: "12",
+    });
+    const before = await GiniCollectionMapping.findOne({ brownCollectionId: "col-1" }).lean();
+    await GiniCategorySnapshot.updateOne(
+      { merchantId: "6249" },
+      { $set: { "categories.0.subcategories.0.id": "99" } }
+    );
+    const listed = await call("GET", "/api/admin/platforms/gini/collection-mapping/collections?status=stale");
+    assert.equal(listed.status, 200);
+    assert.equal(listed.json.summary.staleMappings, 1);
+    assert.equal(listed.json.collections[0].mappingStatus, "stale");
+    const after = await GiniCollectionMapping.findOne({ brownCollectionId: "col-1" }).lean();
+    assert.equal(after.status, "active");
+    assert.equal(after.revision, before.revision);
+    assert.equal(String(after.updatedAt), String(before.updatedAt));
+    assert.equal(after.giniCategoryId, "3");
+    assert.equal(after.giniSubcategoryId, "12");
+  });
+
+  it("rejects inactive destinations and invalid parent combinations", async () => {
+    await connectMerchant();
+    await createProduct({
+      ibsherId: "p1",
+      categoryId: "cat-1",
+      subcategoryId: "sub-1",
+      collectionId: "col-1",
+    });
+    categoryPayload = {
+      data: [
+        {
+          id: 3,
+          name: "Electronics",
+          slug: "electronics",
+          is_active: 1,
+          subcategories: [
+            { id: 12, name: "Audio", slug: "audio", is_active: 0 },
+            { id: 13, name: "Phones", slug: "phones", is_active: 1 },
+          ],
+        },
+        {
+          id: 8,
+          name: "Home",
+          slug: "home",
+          is_active: 0,
+          subcategories: [{ id: 21, name: "Kitchen", slug: "kitchen", is_active: 1 }],
+        },
+      ],
+    };
+    await refreshGiniCategories();
+    const inactiveSub = await call("PUT", "/api/admin/platforms/gini/collection-mapping/collections/col-1", {
+      body: { giniCategoryId: "3", giniSubcategoryId: "12" },
+    });
+    assert.equal(inactiveSub.status, 400);
+    const inactiveCat = await call("PUT", "/api/admin/platforms/gini/collection-mapping/collections/col-1", {
+      body: { giniCategoryId: "8", giniSubcategoryId: "21" },
+    });
+    assert.equal(inactiveCat.status, 400);
+    const wrongParent = await call("PUT", "/api/admin/platforms/gini/collection-mapping/collections/col-1", {
+      body: { giniCategoryId: "3", giniSubcategoryId: "21" },
+    });
+    assert.equal(wrongParent.status, 400);
+    assert.equal(await GiniCollectionMapping.countDocuments(), 0);
+  });
+
+  it("requires manual review for mixed hierarchies and does not auto-select a dominant path", async () => {
+    await connectMerchant();
+    await createProduct({
+      ibsherId: "p1",
+      categoryId: "cat-1",
+      subcategoryId: "sub-1",
+      collectionId: "col-mix",
+      collectionName: "Mixed",
+    });
+    await createProduct({
+      ibsherId: "p2",
+      categoryId: "cat-2",
+      subcategoryId: "sub-2",
+      collectionId: "col-mix",
+      collectionName: "Mixed",
+    });
+    await refreshGiniCategories();
+    const taxonomy = await loadBrownstoreCollections({ bypassCache: true });
+    const mixed = taxonomy.collections.find((row) => row.collectionId === "col-mix");
+    assert.equal(mixed.mixedHierarchy, true);
+    assert.equal(mixed.hierarchyPaths.length, 2);
+    assert.equal(mixed.categoryId, "");
+    const denied = await call("PUT", "/api/admin/platforms/gini/collection-mapping/collections/col-mix", {
+      body: { giniCategoryId: "3", giniSubcategoryId: "12" },
+    });
+    assert.equal(denied.status, 409);
+    const saved = await call("PUT", "/api/admin/platforms/gini/collection-mapping/collections/col-mix", {
+      body: { giniCategoryId: "3", giniSubcategoryId: "12", acknowledgeMixedHierarchy: true },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.json.mixedHierarchyReviewed, true);
+    const listed = await call("GET", "/api/admin/platforms/gini/collection-mapping/collections");
+    assert.equal(listed.json.collections[0].hierarchyPaths.length, 2);
+  });
+
+  it("detects renamed destinations after a stored baseline and searches Gini names", async () => {
+    await connectMerchant();
+    await createProduct({
+      ibsherId: "p1",
+      categoryId: "cat-1",
+      subcategoryId: "sub-1",
+      collectionId: "col-1",
+      collectionName: "Headphones",
+    });
+    await refreshGiniCategories();
+    await saveGiniCollectionMapping({
+      collectionId: "col-1",
+      giniCategoryId: "3",
+      giniSubcategoryId: "12",
+    });
+    const search = await call("GET", "/api/admin/platforms/gini/collection-mapping/collections?q=audio");
+    assert.equal(search.json.collections.length, 1);
+    await GiniCategorySnapshot.updateOne(
+      { merchantId: "6249" },
+      { $set: { "categories.0.subcategories.0.name": "Sound", "categories.0.subcategories.0.slug": "sound" } }
+    );
+    const listed = await call("GET", "/api/admin/platforms/gini/collection-mapping/collections?status=stale");
+    assert.equal(listed.json.collections[0].reviewReasons.includes("gini_subcategory_renamed"), true);
+    const mapping = await GiniCollectionMapping.findOne({ brownCollectionId: "col-1" }).lean();
+    assert.equal(mapping.status, "active");
+    assert.equal(mapping.giniSubcategoryId, "12");
+  });
+
+  it("reuses cached collection aggregation until products change", async () => {
+    await connectMerchant();
+    await createProduct({
+      ibsherId: "p1",
+      categoryId: "cat-1",
+      subcategoryId: "sub-1",
+      collectionId: "col-1",
+    });
+    const first = await loadBrownstoreCollections();
+    const second = await loadBrownstoreCollections();
+    assert.equal(first.collectionCount, 1);
+    assert.equal(second.collectionCount, 1);
+    await createProduct({
+      ibsherId: "p2",
+      categoryId: "cat-2",
+      subcategoryId: "sub-2",
+      collectionId: "col-2",
+    });
+    const third = await loadBrownstoreCollections();
+    assert.equal(third.collectionCount, 2);
   });
 
   it("does not issue remote Gini product write requests", async () => {

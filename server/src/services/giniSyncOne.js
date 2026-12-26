@@ -20,7 +20,7 @@ import {
   loadLiveVendorMappingContext,
   productSharesDuplicateSku,
 } from "./giniVendorMapping.js";
-import { evaluateGiniCollectionEligibility } from "./giniCollectionMapping.js";
+import { compareRemoteCategoryMapping, evaluateGiniCollectionEligibility } from "./giniCollectionMapping.js";
 import { loadGiniCommissionRules, previewGiniProductPrice } from "../utils/giniPricing.js";
 import {
   effectiveParentSku,
@@ -230,6 +230,8 @@ async function mappingRevisions(merchantId, product) {
   return {
     collectionRevision: Number(collection?.revision || 0),
     collectionStatus: collection?.status || "",
+    collectionCategoryId: collection?.giniCategoryId || "",
+    collectionSubcategoryId: collection?.giniSubcategoryId || "",
     vendorRevisions: vendors.map((row) => `${row.groupKey}:${row.revision}:${row.status}:${row.selectedProductId}`).sort(),
   };
 }
@@ -597,6 +599,13 @@ function comparisonRows(local, remote) {
   const remoteSubcategory =
     remote?.subcategory?.name || (remote?.subcategory_id != null ? String(remote.subcategory_id) : "");
   const remoteBrand = remote?.product_brand?.name || (remote?.product_brand_id != null ? String(remote.product_brand_id) : "");
+  const categoryCheck = compareRemoteCategoryMapping({
+    remoteAvailable: Boolean(remote),
+    remoteCategoryId: remote?.category_id ?? remote?.category?.id,
+    remoteSubcategoryId: remote?.subcategory_id ?? remote?.subcategory?.id,
+    mappedCategoryId: local.taxonomy.giniCategoryId,
+    mappedSubcategoryId: local.taxonomy.giniSubcategoryId,
+  });
   return [
     { field: "title", current: remote?.name ?? null, proposed: local.product.title || null, writable: false },
     { field: "description", current: remote?.description ?? null, proposed: local.product.description || null, writable: false },
@@ -605,16 +614,22 @@ function comparisonRows(local, remote) {
     {
       field: "category",
       current: remoteCategory || null,
-      proposed: mappedCategory || null,
+      proposed: remoteCategory || null,
+      mapped: mappedCategory || null,
       writable: false,
-      changed: Boolean(mappedCategory && remoteCategory && mappedCategory !== remoteCategory),
+      preserved: true,
+      changed: categoryCheck.state === "mismatch" && categoryCheck.categoryMatch === false,
+      verification: categoryCheck.state,
     },
     {
       field: "subcategory",
       current: remoteSubcategory || null,
-      proposed: mappedSubcategory || null,
+      proposed: remoteSubcategory || null,
+      mapped: mappedSubcategory || null,
       writable: false,
-      changed: Boolean(mappedSubcategory && remoteSubcategory && mappedSubcategory !== remoteSubcategory),
+      preserved: true,
+      changed: categoryCheck.state === "mismatch" && categoryCheck.subcategoryMatch === false,
+      verification: categoryCheck.state,
     },
     { field: "brand", current: remoteBrand || null, proposed: remoteBrand || null, writable: false, preserved: true },
     { field: "price", current: remote?.price ?? null, proposed: proposedPrice, writable: true },
@@ -743,6 +758,13 @@ export async function previewGiniSyncOneProduct(productId, administrator = {}, o
     requiresNoRuleAcknowledgment: verified.requiresNoRuleAcknowledgment,
     remoteIdentity: verified.remoteIdentity,
     comparison,
+    remoteCategoryCheck: compareRemoteCategoryMapping({
+      remoteAvailable: Boolean(remote),
+      remoteCategoryId: remote?.category_id ?? remote?.category?.id,
+      remoteSubcategoryId: remote?.subcategory_id ?? remote?.subcategory?.id,
+      mappedCategoryId: verified.taxonomy?.giniCategoryId,
+      mappedSubcategoryId: verified.taxonomy?.giniSubcategoryId,
+    }),
     payload,
     approvedFields: APPROVED_FIELDS,
     visibilityUnchanged: true,
@@ -776,7 +798,12 @@ async function loadFreshPreview(previewId) {
   return preview;
 }
 
-async function verifyApplied(credentials, remoteProductId, payload, visibility) {
+function preservedFieldCheck(beforeValue, afterValue) {
+  if (beforeValue == null || beforeValue === "" || afterValue == null || afterValue === "") return "unavailable";
+  return String(beforeValue) === String(afterValue) ? "verified" : "changed";
+}
+
+async function verifyApplied(credentials, remoteProductId, payload, visibility, before = {}) {
   const detail = await readRemoteById(credentials, remoteProductId);
   if (!detail) {
     return { ok: false, uncertain: true, detail: null, reason: "readback_missing" };
@@ -784,11 +811,26 @@ async function verifyApplied(credentials, remoteProductId, payload, visibility) 
   const priceOk = asMoney(detail.price) === asMoney(payload.price);
   const qtyOk = asInt(detail.quantity) === asInt(payload.quantity);
   const visibilityOk = detail.is_visible === visibility || String(detail.is_visible) === String(visibility);
+  const preserved = {
+    productId: preservedFieldCheck(before.remoteProductId || remoteProductId, detail.id),
+    sku: preservedFieldCheck(before.sku, detail.sku),
+    category: preservedFieldCheck(before.categoryId, detail.category_id ?? detail.category?.id),
+    subcategory: preservedFieldCheck(before.subcategoryId, detail.subcategory_id ?? detail.subcategory?.id),
+    visibility: preservedFieldCheck(visibility, detail.is_visible),
+    image: preservedFieldCheck(before.image, detail.image || detail.images?.[0] || ""),
+    variants: Array.isArray(before.variants)
+      ? before.variants.length === (Array.isArray(detail.variants) ? detail.variants.length : 0)
+        ? "verified"
+        : "changed"
+      : "unavailable",
+  };
+  const preservedChanged = Object.values(preserved).includes("changed");
   return {
-    ok: priceOk && qtyOk && visibilityOk,
+    ok: priceOk && qtyOk && visibilityOk && !preservedChanged,
     uncertain: false,
     detail,
-    reason: priceOk && qtyOk ? (visibilityOk ? "verified" : "visibility_changed") : "readback_mismatch",
+    preserved,
+    reason: !priceOk || !qtyOk ? "readback_mismatch" : preservedChanged ? "preserved_field_changed" : visibilityOk ? "verified" : "visibility_changed",
   };
 }
 
@@ -909,7 +951,14 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
     } catch (err) {
       const timedOut = isUncertainGiniWrite(err);
       if (timedOut) {
-        const readback = await verifyApplied(credentials, preview.remoteProductId, payload, visibility).catch(() => ({
+        const readback = await verifyApplied(credentials, preview.remoteProductId, payload, visibility, {
+          remoteProductId: preview.remoteProductId,
+          sku: preview.sku,
+          categoryId: verified.remoteDetail?.category_id ?? verified.remoteDetail?.category?.id,
+          subcategoryId: verified.remoteDetail?.subcategory_id ?? verified.remoteDetail?.subcategory?.id,
+          image: verified.remoteDetail?.image || verified.remoteDetail?.images?.[0] || "",
+          variants: verified.remoteDetail?.variants,
+        }).catch(() => ({
           ok: false,
           uncertain: true,
           detail: null,
@@ -924,6 +973,7 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
             price: readback.detail.price,
             quantity: readback.detail.quantity,
             visibility: readback.detail.is_visible,
+            preserved: readback.preserved || null,
           };
         }
         await attempt.save();
@@ -955,7 +1005,14 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
 
     const acceptedPrice = writeResult?.json?.data?.price;
     const acceptedQty = writeResult?.json?.data?.quantity;
-    const readback = await verifyApplied(credentials, preview.remoteProductId, payload, visibility);
+    const readback = await verifyApplied(credentials, preview.remoteProductId, payload, visibility, {
+      remoteProductId: preview.remoteProductId,
+      sku: preview.sku,
+      categoryId: verified.remoteDetail?.category_id ?? verified.remoteDetail?.category?.id,
+      subcategoryId: verified.remoteDetail?.subcategory_id ?? verified.remoteDetail?.subcategory?.id,
+      image: verified.remoteDetail?.image || verified.remoteDetail?.images?.[0] || "",
+      variants: verified.remoteDetail?.variants,
+    });
     if (readback.ok) {
       attempt.requestStatus = "verified_success";
       attempt.verificationResult = "verified";
@@ -963,6 +1020,7 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
         price: readback.detail.price,
         quantity: readback.detail.quantity,
         visibility: readback.detail.is_visible,
+        preserved: readback.preserved || null,
       };
     } else if (writeResult?.httpStatus === 202) {
       attempt.requestStatus = "accepted_or_queued";

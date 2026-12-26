@@ -104,6 +104,7 @@ const CODE_KEYS = {
   visibility_never_changed: "giniLimitVisibility",
   existing_remote_variant_update: "giniExistingVariantUpdateBlocked",
   stale_collection_mapping: "giniStaleCollectionMapping",
+  mixed_hierarchy_review_required: "giniMixedHierarchyReviewRequired",
   collection_mapping_unverified: "giniCollectionMappingUnverified",
   brown_collection_unavailable: "giniBrownCollectionUnavailable",
   invalid_signature: "giniReasonInvalidSignature",

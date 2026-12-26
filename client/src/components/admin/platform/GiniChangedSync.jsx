@@ -474,7 +474,10 @@ export default function GiniChangedSync({ t }) {
             <tbody>
               {products.length ? (
                 products.map((row) => (
-                  <tr key={row.id} className="border-t border-brown/5">
+                  <tr
+                    key={row.id}
+                    className={`border-t border-brown/5 ${row.remoteCategoryCheck?.mismatch ? "bg-amber-50" : ""}`}
+                  >
                     <td className="px-3 py-2">{row.sku || "—"}</td>
                     <td className="px-3 py-2">{row.productType}</td>
                     <td className="px-3 py-2">{actionLabel(t, row.proposedAction)}</td>
@@ -484,7 +487,14 @@ export default function GiniChangedSync({ t }) {
                     <td className="px-3 py-2">
                       {row.remoteStock ?? "—"} → {row.proposedStock ?? "—"}
                     </td>
-                    <td className="px-3 py-2">{row.primaryBlocker || "—"}</td>
+                    <td className="px-3 py-2">
+                      {row.primaryBlocker || "—"}
+                      {row.remoteCategoryCheck?.state === "mismatch" ? (
+                        <span className="mt-1 block font-semibold text-amber-800">{t.giniRemoteCategoryMismatch}</span>
+                      ) : row.remoteCategoryCheck?.state === "unavailable" && row.remoteGiniId ? (
+                        <span className="mt-1 block text-brown/45">{t.giniRemoteCategoryUnavailable}</span>
+                      ) : null}
+                    </td>
                   </tr>
                 ))
               ) : (

@@ -1090,4 +1090,76 @@ describe("Gini changed preview and changed sync", { concurrency: 1, timeout: 180
     );
     assert.equal(writes.every((row) => row.method === "POST" || row.method === "PATCH"), true);
   });
+
+  it("blocks changed preview and next batch when collection mapping is missing or stale", async () => {
+    await connectMerchant();
+    await createProduct({ ibsherId: "CHG-MAP", extras: { stock: 2 } });
+    let listed = await runChangedPreview();
+    assert.equal(productBySku(listed, "CHG-MAP").proposedAction, "BLOCKED");
+    assert.equal(productBySku(listed, "CHG-MAP").blockers.includes("unmapped_collection"), true);
+
+    await mapCollection();
+    listed = await runChangedPreview();
+    assert.notEqual(productBySku(listed, "CHG-MAP").blockers.includes("unmapped_collection"), true);
+
+    await GiniCollectionMapping.updateOne({ brownCollectionId: "col-1" }, { $set: { status: "stale" } });
+    listed = await runChangedPreview();
+    assert.equal(productBySku(listed, "CHG-MAP").proposedAction, "BLOCKED");
+    assert.equal(productBySku(listed, "CHG-MAP").blockers.includes("stale_collection_mapping"), true);
+
+    const prepared = await call("POST", "/api/admin/platforms/gini/changed-sync/prepare", { body: {} });
+    assert.equal(prepared.status >= 400, true);
+  });
+
+  it("reports changed-preview remote category mismatches without blocking updates", async () => {
+    await connectMerchant();
+    await createProduct({ ibsherId: "CHG-REMOTE", extras: { stock: 2 } });
+    await mapCollection();
+    remoteProducts = [
+      {
+        id: 901,
+        sku: "CHG-REMOTE",
+        name: "CHG-REMOTE",
+        description: "Local description",
+        price: 1,
+        quantity: 1,
+        is_visible: 0,
+        category_id: 3,
+        subcategory_id: 99,
+        variants: [],
+      },
+    ];
+    const listed = await runChangedPreview();
+    const row = productBySku(listed, "CHG-REMOTE");
+    assert.equal(row.remoteCategoryCheck?.state, "mismatch");
+    assert.equal(row.proposedAction, "READY_TO_UPDATE_SIMPLE");
+  });
+
+  it("blocks start next batch when the remaining collection mapping becomes stale", async () => {
+    await connectMerchant();
+    await recordBackup();
+    for (let index = 1; index <= 6; index += 1) {
+      await createProduct({ ibsherId: `NEXT-STALE-${index}`, extras: { stock: index } });
+    }
+    await mapCollection();
+    await runChangedPreview();
+    const first = await call("POST", "/api/admin/platforms/gini/changed-sync/prepare", { body: {} });
+    assert.equal(first.status, 200);
+    const confirmed = await call("POST", "/api/admin/platforms/gini/changed-sync/confirm", {
+      body: {
+        jobId: first.json.job.id,
+        confirmationToken: first.json.confirmationToken,
+        confirm: true,
+        acknowledgeVisibility: true,
+        acknowledgeNoUnsupported: true,
+      },
+    });
+    assert.equal(confirmed.status, 202);
+    await waitForGiniFullSyncWorker();
+    await GiniCollectionMapping.updateOne({ brownCollectionId: "col-1" }, { $set: { status: "stale" } });
+    const writesBeforeNext = writes.length;
+    const next = await call("POST", "/api/admin/platforms/gini/changed-sync/prepare-next", { body: {} });
+    assert.equal(next.status >= 400, true);
+    assert.equal(writes.length, writesBeforeNext);
+  });
 });

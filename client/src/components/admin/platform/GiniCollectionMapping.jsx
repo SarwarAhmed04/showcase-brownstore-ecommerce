@@ -67,6 +67,7 @@ export default function GiniCollectionMapping({ t, lang }) {
   const [notice, setNotice] = useState("");
   const [drafts, setDrafts] = useState({});
   const [editing, setEditing] = useState({});
+  const [mixedReview, setMixedReview] = useState({});
 
   async function load(nextPage = page) {
     const listed = await api.giniCollectionMappingCollections({
@@ -90,6 +91,7 @@ export default function GiniCollectionMapping({ t, lang }) {
     }
     setDrafts(nextDrafts);
     setEditing({});
+    setMixedReview({});
   }
 
   useEffect(() => {
@@ -123,11 +125,13 @@ export default function GiniCollectionMapping({ t, lang }) {
   const brownSubcategories = (summary?.filters?.subcategories || []).filter(
     (item) => !categoryId || item.categoryId === categoryId
   );
-  const giniCategories = (taxonomy.categories || []).map((category) => ({
-    id: String(category.id),
-    name: category.name || category.id,
-    subcategories: category.subcategories || [],
-  }));
+  const giniCategories = (taxonomy.categories || [])
+    .filter((category) => category.isActive !== false)
+    .map((category) => ({
+      id: String(category.id),
+      name: category.name || category.id,
+      subcategories: (category.subcategories || []).filter((item) => item.isActive !== false),
+    }));
 
   function draftFor(row) {
     return drafts[row.collectionId] || { giniCategoryId: "", giniSubcategoryId: "" };
@@ -158,6 +162,10 @@ export default function GiniCollectionMapping({ t, lang }) {
       setError(t.giniSelectCategoryAndSubcategory);
       return;
     }
+    if (row.mixedHierarchy && !mixedReview[row.collectionId]) {
+      setError(t.giniMixedHierarchyReviewRequired);
+      return;
+    }
     setBusy(true);
     setError("");
     setNotice("");
@@ -166,6 +174,7 @@ export default function GiniCollectionMapping({ t, lang }) {
         giniCategoryId: draft.giniCategoryId,
         giniSubcategoryId: draft.giniSubcategoryId,
         revision: row.mapping?.revision,
+        acknowledgeMixedHierarchy: Boolean(row.mixedHierarchy && mixedReview[row.collectionId]),
       });
       await load(page);
       setNotice(t.giniMappingSaved);
@@ -302,14 +311,34 @@ export default function GiniCollectionMapping({ t, lang }) {
                   {statusLabel(t, row.mappingStatus)}
                 </span>
               </div>
+              {row.mixedHierarchy ? (
+                <div className="mt-4 rounded-2xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                  <p className="font-semibold">{t.giniMixedHierarchyTitle}</p>
+                  <ul className="mt-2 list-disc space-y-1 pl-5">
+                    {(row.hierarchyPaths || []).map((path) => (
+                      <li key={`${path.categoryId}:${path.subcategoryId}`}>
+                        {labelOf(path.categoryName, lang) || path.categoryId} / {labelOf(path.subcategoryName, lang) || path.subcategoryId} · {path.productCount}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {(row.reviewReasons || []).length ? (
+                <p className="mt-3 text-sm text-amber-800">
+                  {t.giniMappingReviewRequired}: {(row.reviewReasons || []).join(", ")}
+                </p>
+              ) : null}
+              {row.mappingStatus === "mapped" && row.destinationNameCheck === "unavailable" ? (
+                <p className="mt-2 text-sm text-brown/55">{t.giniDestinationNameCheckUnavailable}</p>
+              ) : null}
               <dl className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                 <div>
                   <dt className="text-xs font-semibold text-brown/50">{t.category}</dt>
-                  <dd className="mt-1 text-sm font-semibold">{labelOf(row.categoryName, lang) || "—"}</dd>
+                  <dd className="mt-1 text-sm font-semibold">{row.mixedHierarchy ? t.giniMixedHierarchyTitle : labelOf(row.categoryName, lang) || "—"}</dd>
                 </div>
                 <div>
                   <dt className="text-xs font-semibold text-brown/50">{t.subCategory}</dt>
-                  <dd className="mt-1 text-sm font-semibold">{labelOf(row.subcategoryName, lang) || "—"}</dd>
+                  <dd className="mt-1 text-sm font-semibold">{row.mixedHierarchy ? t.giniMixedHierarchyTitle : labelOf(row.subcategoryName, lang) || "—"}</dd>
                 </div>
                 <div>
                   <dt className="text-xs font-semibold text-brown/50">{t.collection}</dt>
@@ -353,6 +382,19 @@ export default function GiniCollectionMapping({ t, lang }) {
                   />
                 </div>
               </div>
+              {row.mixedHierarchy && !locked ? (
+                <label className="mt-4 flex items-start gap-2 text-sm text-brown">
+                  <input
+                    type="checkbox"
+                    className="mt-1"
+                    checked={Boolean(mixedReview[row.collectionId])}
+                    onChange={(event) =>
+                      setMixedReview((current) => ({ ...current, [row.collectionId]: event.target.checked }))
+                    }
+                  />
+                  <span>{t.giniMixedHierarchyAcknowledge}</span>
+                </label>
+              ) : null}
               <div className="mt-5 flex flex-wrap gap-2">
                 <button type="button" className={BUTTON} disabled={busy || locked} onClick={() => onSave(row)}>
                   {t.giniSaveMapping}

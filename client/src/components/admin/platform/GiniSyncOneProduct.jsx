@@ -477,10 +477,15 @@ export default function GiniSyncOneProduct({ t }) {
               </thead>
               <tbody>
                 {(preview.comparison || []).map((row) => (
-                  <tr key={row.field} className="border-t border-brown/10">
+                  <tr key={row.field} className={`border-t border-brown/10 ${row.changed ? "bg-amber-50" : ""}`}>
                     <td className="py-2 pr-4 font-semibold">{row.field}</td>
                     <td className="py-2 pr-4">{display(row.current)}</td>
-                    <td className="py-2">{display(row.proposed)}</td>
+                    <td className="py-2">
+                      {display(row.proposed)}
+                      {row.mapped ? ` · ${t.giniMappedDestination}: ${display(row.mapped)}` : ""}
+                      {row.verification === "unavailable" ? ` · ${t.giniRemoteCategoryUnavailable}` : ""}
+                      {row.changed ? ` · ${t.giniRemoteCategoryMismatch}` : ""}
+                    </td>
                   </tr>
                 ))}
               </tbody>

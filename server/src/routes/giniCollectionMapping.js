@@ -65,6 +65,7 @@ giniCollectionMappingRouter.put("/platforms/gini/collection-mapping/collections/
       giniCategoryId: req.body?.giniCategoryId,
       giniSubcategoryId: req.body?.giniSubcategoryId,
       revision: req.body?.revision,
+      acknowledgeMixedHierarchy: req.body?.acknowledgeMixedHierarchy === true,
     });
     res.json(assertNoGiniSecretLeak(saved, ""));
   } catch (err) {

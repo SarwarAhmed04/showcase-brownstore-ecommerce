@@ -503,6 +503,58 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
     assert.equal(listed.json.products[0].blockers.includes("size_attribute_missing"), true);
   });
 
+  it("blocks mixed hierarchy collections until manual review and reports remote category mismatches", async () => {
+    await connectMerchant();
+    await createProduct({ ibsherId: "SYNC-1" });
+    await createProduct({
+      ibsherId: "SYNC-2",
+      extras: { categoryId: "cat-2", subCategoryId: "sub-2" },
+    });
+    await refreshGiniCategories();
+    const denied = await saveGiniCollectionMapping({
+      collectionId: "col-1",
+      giniCategoryId: "3",
+      giniSubcategoryId: "12",
+    }).catch((err) => err);
+    assert.equal(denied.code, "mixed_hierarchy_review_required");
+    let result = await generateAndWait();
+    assert.equal(result.listed.json.products[0].blockers.includes("unmapped_collection"), true);
+
+    await saveGiniCollectionMapping({
+      collectionId: "col-1",
+      giniCategoryId: "3",
+      giniSubcategoryId: "12",
+      acknowledgeMixedHierarchy: true,
+    });
+    result = await generateAndWait();
+    const ready = result.listed.json.products.find((row) => row.sku === "SYNC-1" || row.name === "SYNC-1") || result.listed.json.products[0];
+    assert.equal(ready.blockers.includes("mixed_hierarchy_review_required"), false);
+  });
+
+  it("reports remote category mismatches without blocking otherwise valid updates", async () => {
+    await connectMerchant();
+    await createProduct({ ibsherId: "SYNC-1" });
+    await mapCollection();
+    remoteProducts = [
+      {
+        id: 501,
+        sku: "SYNC-1",
+        name: "SYNC-1",
+        price: 100000,
+        quantity: 4,
+        is_visible: 0,
+        category_id: 3,
+        subcategory_id: 99,
+        variants: [],
+      },
+    ];
+    const { listed } = await generateAndWait();
+    const row = listed.json.products[0];
+    assert.equal(row.remoteCategoryCheck?.state, "mismatch");
+    assert.notEqual(row.proposedAction, "BLOCKED");
+    assert.equal((row.blockers || []).includes("stale_collection_mapping"), false);
+  });
+
   it("blocks missing and stale collection mappings", async () => {
     await connectMerchant();
     await createProduct({ ibsherId: "SYNC-1" });

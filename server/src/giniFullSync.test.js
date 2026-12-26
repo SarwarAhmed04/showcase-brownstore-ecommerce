@@ -1120,6 +1120,22 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
     assert.equal(listed.json.products[0].proposedAction, "BLOCKED");
   });
 
+  it("blocks execution when a previously approved collection mapping becomes stale", async () => {
+    await connectMerchant();
+    await recordBackup();
+    const product = await createProduct({ ibsherId: "SYNC-1" });
+    await mapCollection();
+    await generatePreview();
+    const prepared = await prepareSelected([String(product._id)]);
+    await GiniCollectionMapping.updateOne({ brownCollectionId: "col-1" }, { $set: { status: "stale", staleReasons: ["gini_category_unavailable"] } });
+    const confirmed = await confirmPrepared(prepared);
+    assert.equal(confirmed.status, 202);
+    await waitForGiniFullSyncWorker();
+    const items = await call("GET", "/api/admin/platforms/gini/full-sync/items");
+    assert.equal(["blocked", "requires_revalidation"].includes(items.json.items[0].status), true);
+    assert.equal(writes.length, 0);
+  });
+
   it("isolates one blocked product and continues with eligible products", async () => {
     await connectMerchant();
     await recordBackup();

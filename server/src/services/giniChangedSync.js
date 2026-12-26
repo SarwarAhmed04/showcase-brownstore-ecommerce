@@ -125,7 +125,7 @@ function emptyBlockerCounts() {
 }
 
 function blockerBucket(code) {
-  if (["unmapped_collection", "stale_collection_mapping", "missing_collection", "brown_collection_unavailable", "collection_mapping_unverified"].includes(code)) {
+  if (["unmapped_collection", "stale_collection_mapping", "missing_collection", "brown_collection_unavailable", "collection_mapping_unverified", "mixed_hierarchy_review_required"].includes(code)) {
     return "missing_collection_mapping";
   }
   if (["unresolved_duplicate", "stale_mapping", "blocked_for_gini", "local_identity_sku"].includes(code)) return "unresolved_duplicate_sku";
@@ -828,6 +828,9 @@ function publicResult(row) {
     variantPreview: row.variantPreview,
     commissionPercentage: row.commissionPercentage,
     commissionRule: row.commissionRule,
+    remoteCategoryId: row.remoteCategoryId || "",
+    remoteSubcategoryId: row.remoteSubcategoryId || "",
+    remoteCategoryCheck: row.remoteCategoryCheck || { state: "unavailable", mismatch: false },
   };
 }
 
