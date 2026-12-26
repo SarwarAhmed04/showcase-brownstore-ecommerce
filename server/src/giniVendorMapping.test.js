@@ -13,6 +13,7 @@ import { GiniCatalogAuditProduct } from "./models/GiniCatalogAuditProduct.js";
 import { GiniVendorMapping } from "./models/GiniVendorMapping.js";
 import { GiniDuplicateSkuGroup } from "./models/GiniDuplicateSkuGroup.js";
 import { GiniSkuGroupIndex } from "./models/GiniSkuGroupIndex.js";
+import { GiniProductIdentity } from "./models/GiniProductIdentity.js";
 import { saveGiniConnection, testGiniConnection } from "./services/giniConnection.js";
 import { setGiniFetch } from "./services/giniClient.js";
 import {
@@ -229,6 +230,7 @@ describe("Gini vendor mapping", { concurrency: 1 }, () => {
       GiniVendorMapping.deleteMany({}),
       GiniDuplicateSkuGroup.deleteMany({}),
       GiniSkuGroupIndex.deleteMany({}),
+      GiniProductIdentity.deleteMany({}),
       Product.deleteMany({}),
     ]);
   });
@@ -283,6 +285,50 @@ describe("Gini vendor mapping", { concurrency: 1 }, () => {
     assert.equal(uniqueEligible.eligible, true);
     assert.equal(uniqueEligible.reason, "unique_sku");
     assert.equal(String(second._id).length > 0, true);
+  });
+
+  it("returns each candidate image through the Products media resolver", async () => {
+    await connectMerchant();
+    const first = await createProduct({
+      ibsherId: "img-a",
+      itemCode: "IMG-DUP",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+      extras: {
+        variants: [
+          {
+            _id: "img-a-var",
+            images: [{ url: "/uploads/products/vendor-a.webp", isMain: true }],
+            sizes: [{ _id: "img-a-size", size: "M", stockQuantity: 2 }],
+          },
+        ],
+      },
+    });
+    const second = await createProduct({
+      ibsherId: "img-b",
+      itemCode: "IMG-DUP",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+      extras: {
+        variants: [
+          {
+            _id: "img-b-var",
+            images: [{ url: "https://cdn.ibsher.com/uploads/products/vendor-b.webp", isMain: true }],
+            sizes: [{ _id: "img-b-size", size: "M", stockQuantity: 3 }],
+          },
+        ],
+      },
+    });
+    const listed = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?q=img-dup");
+    assert.equal(listed.status, 200);
+    const group = listed.json.groups.find((row) => row.groupKey === "img-dup");
+    const firstRow = group.candidates.find((row) => row.productId === String(first._id));
+    const secondRow = group.candidates.find((row) => row.productId === String(second._id));
+    assert.equal(firstRow.image, "/api/media/uploads/products/vendor-a.webp");
+    assert.equal(secondRow.image, "/api/media/uploads/products/vendor-b.webp");
+    assert.notEqual(firstRow.image, secondRow.image);
+    const stored = await Product.findById(first._id).lean();
+    assert.equal(stored.variants[0].images[0].url, "/uploads/products/vendor-a.webp");
   });
 
   it("saves exactly one candidate and blocks the others for Gini only", async () => {
@@ -457,5 +503,163 @@ describe("Gini vendor mapping", { concurrency: 1 }, () => {
     assert.equal(remainingAudit, 1);
     const originalMapping = await GiniVendorMapping.findOne({ merchantId: "6249", groupKey: "dup-6" }).lean();
     assert.equal(originalMapping.selectedProductId, String(first._id));
+  });
+
+  it("blocks every candidate in 2, 3 and 4 product groups until one product is selected", async () => {
+    await connectMerchant();
+    for (const size of [2, 3, 4]) {
+      await Product.deleteMany({});
+      await GiniVendorMapping.deleteMany({});
+      const created = [];
+      for (let index = 1; index <= size; index += 1) {
+        created.push(
+          await createProduct({
+            ibsherId: `size-${size}-${index}`,
+            itemCode: `GROUP-${size}`,
+            vendorId: `vendor-${index}`,
+            vendorName: `Vendor ${index}`,
+          })
+        );
+      }
+      const listed = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups");
+      const group = listed.json.groups.find((row) => row.groupKey === `group-${size}`);
+      assert.equal(group.candidateCount, size);
+      for (const product of created) {
+        const eligibility = await evaluateGiniVendorEligibility(product._id);
+        assert.equal(eligibility.eligible, false);
+        assert.equal(eligibility.reason, "unresolved_duplicate");
+      }
+      await saveGiniVendorMapping({ groupKey: `group-${size}`, productId: String(created[0]._id) });
+      const selected = await evaluateGiniVendorEligibility(created[0]._id);
+      assert.equal(selected.eligible, true);
+      for (const product of created.slice(1)) {
+        const blocked = await evaluateGiniVendorEligibility(product._id);
+        assert.equal(blocked.eligible, false);
+        assert.equal(blocked.reason, "blocked_for_gini");
+      }
+    }
+  });
+
+  it("clears a mapping and blocks the group again without auto-selecting a replacement", async () => {
+    await connectMerchant();
+    const first = await createProduct({
+      ibsherId: "clr-a",
+      itemCode: "CLR-1",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    const second = await createProduct({
+      ibsherId: "clr-b",
+      itemCode: "CLR-1",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    await saveGiniVendorMapping({ groupKey: "clr-1", productId: String(first._id) });
+    const cleared = await call("DELETE", "/api/admin/platforms/gini/vendor-mapping/groups/clr-1");
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.json.mapping.status, "cleared");
+    assert.equal((await evaluateGiniVendorEligibility(first._id)).reason, "unresolved_duplicate");
+    assert.equal((await evaluateGiniVendorEligibility(second._id)).reason, "unresolved_duplicate");
+  });
+
+  it("detects a newly introduced duplicate without a stored group refresh", async () => {
+    await connectMerchant();
+    const unique = await createProduct({
+      ibsherId: "new-a",
+      itemCode: "NEW-DUP",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups");
+    assert.equal((await evaluateGiniVendorEligibility(unique._id)).reason, "unique_sku");
+    const added = await createProduct({
+      ibsherId: "new-b",
+      itemCode: "NEW-DUP",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    assert.equal((await evaluateGiniVendorEligibility(unique._id)).reason, "unresolved_duplicate");
+    assert.equal((await evaluateGiniVendorEligibility(added._id)).reason, "unresolved_duplicate");
+    const listed = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups");
+    assert.equal(listed.json.groups.some((row) => row.groupKey === "new-dup" && row.candidateCount === 2), true);
+  });
+
+  it("blocks a previously selected group after a new candidate appears", async () => {
+    await connectMerchant();
+    const first = await createProduct({
+      ibsherId: "stale-a",
+      itemCode: "STALE-NEW",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    await createProduct({
+      ibsherId: "stale-b",
+      itemCode: "STALE-NEW",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    await saveGiniVendorMapping({ groupKey: "stale-new", productId: String(first._id) });
+    assert.equal((await evaluateGiniVendorEligibility(first._id)).eligible, true);
+    await createProduct({
+      ibsherId: "stale-c",
+      itemCode: "STALE-NEW",
+      vendorId: "vendor-c",
+      vendorName: "Vendor C",
+    });
+    const selected = await evaluateGiniVendorEligibility(first._id);
+    assert.equal(selected.eligible, false);
+    assert.equal(selected.reason, "stale_mapping");
+  });
+
+  it("treats normalization collisions as one duplicate group", async () => {
+    await connectMerchant();
+    const first = await createProduct({
+      ibsherId: "norm-a",
+      itemCode: "16 PRO",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    const second = await createProduct({
+      ibsherId: "norm-b",
+      itemCode: "16-pro",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    const listed = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups");
+    const group = listed.json.groups.find((row) => row.groupKey === "16-pro");
+    assert.equal(group.kinds.includes("normalization_collision"), true);
+    assert.equal((await evaluateGiniVendorEligibility(first._id)).reason, "unresolved_duplicate");
+    assert.equal((await evaluateGiniVendorEligibility(second._id)).reason, "unresolved_duplicate");
+  });
+
+  it("blocks a selected product when another source already owns the Gini identity", async () => {
+    await connectMerchant();
+    const owner = await createProduct({
+      ibsherId: "id-a",
+      itemCode: "ID-SKU",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    const other = await createProduct({
+      ibsherId: "id-b",
+      itemCode: "ID-SKU",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    await GiniProductIdentity.create({
+      merchantId: "6249",
+      brownstoreProductId: String(owner._id),
+      giniProductId: "88001",
+      sku: "ID-SKU",
+    });
+    await saveGiniVendorMapping({ groupKey: "id-sku", productId: String(other._id) });
+    const blocked = await evaluateGiniVendorEligibility(other._id);
+    assert.equal(blocked.eligible, false);
+    assert.equal(blocked.reason, "local_identity_sku");
+    const ownerCheck = await evaluateGiniVendorEligibility(owner._id);
+    assert.equal(ownerCheck.reason, "blocked_for_gini");
+    const identity = await GiniProductIdentity.findOne({ merchantId: "6249", sku: "ID-SKU" }).lean();
+    assert.equal(identity.brownstoreProductId, String(owner._id));
+    assert.equal(identity.giniProductId, "88001");
   });
 });

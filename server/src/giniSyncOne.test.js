@@ -395,6 +395,29 @@ describe("Gini sync one product", { concurrency: 1, timeout: 120000 }, () => {
     assert.equal(check.json.checks.find((row) => row.id === "vendor_mapping").reason, "blocked_for_gini");
   });
 
+  it("warns about shared outbound SKUs across search pages and blocks live duplicates without a stored refresh", async () => {
+    await connectMerchant();
+    await createProduct({ ibsherId: "PAGE-A", extras: { sku: "PAGE-SKU", name: "Paged Duplicate A" } });
+    await createProduct({ ibsherId: "PAGE-B", extras: { sku: "PAGE-SKU", name: "Paged Duplicate B", vendorId: "vendor-b" } });
+    const pageOne = await call("GET", "/api/admin/platforms/gini/sync-one/products?q=PAGE-SKU&limit=1&page=1");
+    const pageTwo = await call("GET", "/api/admin/platforms/gini/sync-one/products?q=PAGE-SKU&limit=1&page=2");
+    assert.equal(pageOne.json.products.length, 1);
+    assert.equal(pageTwo.json.products.length, 1);
+    assert.equal(pageOne.json.products[0].sharedOutboundSku, true);
+    assert.equal(pageTwo.json.products[0].sharedOutboundSku, true);
+    const unique = await createProduct({ ibsherId: "LIVE-U", extras: { sku: "LIVE-UNIQUE" } });
+    const first = await createProduct({ ibsherId: "LIVE-A", extras: { sku: "LIVE-DUP" } });
+    const uniqueCheck = await call("POST", "/api/admin/platforms/gini/sync-one/validate", {
+      body: { productId: String(unique._id) },
+    });
+    assert.equal(uniqueCheck.json.checks.find((row) => row.id === "vendor_mapping").ok, true);
+    await createProduct({ ibsherId: "LIVE-B", extras: { sku: "LIVE-DUP", vendorId: "vendor-b" } });
+    const duplicateCheck = await call("POST", "/api/admin/platforms/gini/sync-one/validate", {
+      body: { productId: String(first._id) },
+    });
+    assert.equal(duplicateCheck.json.checks.find((row) => row.id === "vendor_mapping").reason, "unresolved_duplicate");
+  });
+
   it("keeps preview read-only, rejects missing or mismatched remote products, and never creates a product", async () => {
     await connectMerchant();
     const product = await readyProduct();

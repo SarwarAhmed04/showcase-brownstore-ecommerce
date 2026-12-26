@@ -6,7 +6,6 @@ import { GiniCatalogAuditJob } from "../models/GiniCatalogAuditJob.js";
 import { GiniCatalogAuditProduct } from "../models/GiniCatalogAuditProduct.js";
 import { GiniCategorySnapshot } from "../models/GiniCategorySnapshot.js";
 import { GiniCollectionMapping } from "../models/GiniCollectionMapping.js";
-import { GiniVendorMapping } from "../models/GiniVendorMapping.js";
 import { GiniSyncOnePreview } from "../models/GiniSyncOnePreview.js";
 import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
 import {
@@ -16,7 +15,11 @@ import {
   giniPatchProductStock,
 } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
-import { evaluateGiniVendorEligibility } from "./giniVendorMapping.js";
+import {
+  evaluateGiniVendorEligibility,
+  loadLiveVendorMappingContext,
+  productSharesDuplicateSku,
+} from "./giniVendorMapping.js";
 import { evaluateGiniCollectionEligibility } from "./giniCollectionMapping.js";
 import { loadGiniCommissionRules, previewGiniProductPrice } from "../utils/giniPricing.js";
 import {
@@ -202,16 +205,12 @@ export async function searchGiniSyncOneProducts(query = {}) {
       .lean(),
   ]);
   const products = rows.map(productCard);
-  const skuCounts = new Map();
-  for (const row of products) {
-    const key = normalizeGiniSku(row.sku);
-    if (!key) continue;
-    skuCounts.set(key, (skuCounts.get(key) || 0) + 1);
-  }
+  const merchantId = String((await GiniConnection.findOne({ singletonKey: "default" }).lean())?.merchantId || "");
+  const live = await loadLiveVendorMappingContext(merchantId);
   return {
-    products: products.map((row) => ({
+    products: products.map((row, index) => ({
       ...row,
-      sharedOutboundSku: (skuCounts.get(normalizeGiniSku(row.sku)) || 0) > 1,
+      sharedOutboundSku: productSharesDuplicateSku(rows[index], live.groupsByKey),
     })),
     pagination: { page, limit, total, pages: Math.ceil(total / limit) || 0 },
     requiresSelection: true,
@@ -221,12 +220,13 @@ export async function searchGiniSyncOneProducts(query = {}) {
 
 async function mappingRevisions(merchantId, product) {
   const collectionId = String(product?.collectionName?._id || product?.collectionId || "").trim();
-  const [collection, vendors] = await Promise.all([
+  const [collection, live] = await Promise.all([
     collectionId
       ? GiniCollectionMapping.findOne({ merchantId, platform: "gini", brownCollectionId: collectionId }).lean()
       : null,
-    GiniVendorMapping.find({ merchantId, platform: "gini" }).select("groupKey revision status selectedProductId").lean(),
+    loadLiveVendorMappingContext(merchantId),
   ]);
+  const vendors = [...live.vendorByKey.values()];
   return {
     collectionRevision: Number(collection?.revision || 0),
     collectionStatus: collection?.status || "",

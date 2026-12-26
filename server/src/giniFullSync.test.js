@@ -47,6 +47,7 @@ import {
   waitForGiniFullSyncWorker,
 } from "./services/giniFullSync.js";
 import { waitForGiniFullSyncPreviewWorker } from "./services/giniFullSyncPreview.js";
+import { saveGiniVendorMapping } from "./services/giniVendorMapping.js";
 import { acquireGiniProductWriteLock, resetGiniProductWriteLocks } from "./services/giniProductWriteLock.js";
 import { resetGiniSyncOneLocks } from "./services/giniSyncOne.js";
 import { setGiniImageFetch } from "./utils/giniImageDownload.js";
@@ -1289,6 +1290,20 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
     assert.equal(duplicateRows.every((row) => row.proposedAction === "BLOCKED"), true);
     const blocked = await prepareSelected([String(first._id), String(second._id)]);
     assert.equal(blocked.status, 409);
+    await saveGiniVendorMapping({ groupKey: "dup-sku", productId: String(first._id) });
+    const remapped = await generatePreview();
+    const selectedRow = remapped.json.products.find((row) => row.brownstoreProductId === String(first._id));
+    const otherRow = remapped.json.products.find((row) => row.brownstoreProductId === String(second._id));
+    assert.equal(selectedRow.proposedAction, "READY_TO_CREATE_SIMPLE");
+    assert.equal(otherRow.proposedAction, "BLOCKED");
+    const blockedOther = await prepareSelected([String(second._id)]);
+    assert.equal(blockedOther.status, 409);
+    await createProduct({ ibsherId: "DUP-C", extras: { itemCode: "DUP-SKU" } });
+    const stalePreview = await generatePreview();
+    assert.equal(
+      stalePreview.json.products.filter((row) => row.sku === "DUP-SKU").every((row) => row.proposedAction === "BLOCKED"),
+      true
+    );
 
     await Product.deleteMany({});
     const product = await createProduct({ ibsherId: "MATCH-1", extras: { stock: 4 } });

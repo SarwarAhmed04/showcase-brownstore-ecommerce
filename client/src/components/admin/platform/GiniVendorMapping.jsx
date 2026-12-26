@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../../api";
 import { imgUrl } from "../../../lib/img";
+import AdminModal from "../AdminModal";
 
 const BUTTON =
   "rounded-full bg-brown px-4 py-2.5 text-sm font-semibold text-cream disabled:opacity-50";
@@ -24,6 +25,74 @@ function candidateLabel(t, status) {
   return t.giniCandidateUnresolved;
 }
 
+function candidateStatusClass(status) {
+  if (status === "selected") return "bg-tan text-brown";
+  if (status === "blocked") return "bg-red-50 text-red-800";
+  if (status === "unavailable") return "bg-brown/10 text-brown/55";
+  if (status === "stale") return "bg-amber-50 text-amber-900";
+  return "bg-amber-50 text-amber-900";
+}
+
+function formatCandidatePrice(value, t) {
+  if (value == null || Number.isNaN(Number(value))) return "—";
+  return `${Number(value).toLocaleString("en-US")} ${t.iq || "IQD"}`;
+}
+
+function productImg(url) {
+  if (!url) return "";
+  const raw = String(url);
+  if (raw.startsWith("/uploads/")) return imgUrl(`/api/media${raw}`);
+  if (raw.startsWith("/media/")) return imgUrl(`/api${raw}`);
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.hostname === "cdn.ibsher.com") {
+        return imgUrl(`/api/media${parsed.pathname}${parsed.search}`);
+      }
+    } catch {
+      return imgUrl(raw);
+    }
+  }
+  return imgUrl(raw);
+}
+
+function CandidateImage({ image, name, onEnlarge }) {
+  const [failed, setFailed] = useState(false);
+  const src = productImg(image);
+  const showImage = Boolean(src) && !failed;
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  if (!showImage) {
+    return (
+      <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-white text-brown/35">
+        —
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-white"
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onEnlarge({ src, name });
+      }}
+    >
+      <img
+        src={src}
+        alt={name || ""}
+        className="h-14 w-14 object-cover"
+        onError={() => setFailed(true)}
+      />
+    </button>
+  );
+}
+
 export default function GiniVendorMapping({ t }) {
   const [summary, setSummary] = useState(null);
   const [groups, setGroups] = useState([]);
@@ -36,6 +105,7 @@ export default function GiniVendorMapping({ t }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [drafts, setDrafts] = useState({});
+  const [enlarged, setEnlarged] = useState(null);
 
   async function load(nextPage = page) {
     const listed = await api.giniVendorMappingGroups({
@@ -236,51 +306,78 @@ export default function GiniVendorMapping({ t }) {
             </div>
 
             <div className="mt-5 grid gap-3">
-              {group.candidates.map((candidate) => (
-                <label
-                  key={candidate.productId}
-                  className="flex cursor-pointer flex-wrap items-start gap-3 rounded-2xl bg-cream px-4 py-3"
-                >
-                  <input
-                    type="radio"
-                    className="mt-2"
-                    name={`group-${group.groupKey}`}
-                    checked={selected === candidate.productId}
-                    disabled={!candidate.available}
-                    onChange={() =>
-                      setDrafts((current) => ({ ...current, [group.groupKey]: candidate.productId }))
-                    }
-                  />
-                  {candidate.image ? (
-                    <img
-                      src={imgUrl(candidate.image)}
-                      alt=""
-                      className="h-14 w-14 rounded-xl object-cover"
-                    />
-                  ) : (
-                    <span className="flex h-14 w-14 items-center justify-center rounded-xl bg-white text-brown/35">
-                      —
-                    </span>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <p className="font-semibold text-brown">{candidate.name || "—"}</p>
-                    <p className="mt-1 text-xs text-brown/55">
-                      {candidate.vendorName || "—"} · <span dir="ltr">{candidate.productId}</span>
-                    </p>
-                    <p className="mt-1 text-xs text-brown/55" dir="ltr">
-                      {t.giniOriginalSku}: {candidate.originalSku || "—"} · {t.giniEffectiveSku}:{" "}
-                      {candidate.effectiveSku || "—"}
-                    </p>
-                    <p className="mt-1 text-xs text-brown/55">
-                      {t.giniColPrice}: {candidate.price} · {t.giniColStock}: {candidate.stock} ·{" "}
-                      {candidate.available ? t.giniVisible : t.giniCandidateUnavailable}
-                    </p>
-                  </div>
-                  <span className="rounded-full bg-white px-3 py-1 text-[11px] font-semibold text-brown">
-                    {candidateLabel(t, candidate.status)}
-                  </span>
-                </label>
-              ))}
+              {group.candidates.map((candidate) => {
+                const chosen = selected === candidate.productId;
+                return (
+                  <label
+                    key={candidate.productId}
+                    className={`flex cursor-pointer flex-col gap-3 rounded-2xl border-2 bg-cream p-4 ${
+                      chosen ? "border-tan bg-tan/10" : "border-transparent"
+                    }`}
+                  >
+                    <div className="flex items-start gap-3">
+                      <input
+                        type="radio"
+                        className="mt-2"
+                        name={`group-${group.groupKey}`}
+                        checked={chosen}
+                        disabled={!candidate.available}
+                        onChange={() =>
+                          setDrafts((current) => ({ ...current, [group.groupKey]: candidate.productId }))
+                        }
+                      />
+                      <CandidateImage
+                        image={candidate.image}
+                        name={candidate.name}
+                        onEnlarge={setEnlarged}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="font-semibold text-brown">{candidate.name || "—"}</p>
+                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                          <span className="inline-flex max-w-full rounded-2xl bg-brown px-3 py-1.5 text-lg font-bold leading-tight text-cream">
+                            {candidate.vendorName || "—"}
+                          </span>
+                          <span
+                            className={`rounded-full px-3 py-1 text-[11px] font-semibold ${candidateStatusClass(
+                              candidate.status
+                            )}`}
+                          >
+                            {candidateLabel(t, candidate.status)}
+                          </span>
+                        </div>
+                        <p className="mt-2 text-[11px] text-brown/40" dir="ltr">
+                          {candidate.productId}
+                        </p>
+                        <p className="mt-1 text-xs text-brown/55" dir="ltr">
+                          {t.giniOriginalSku}: {candidate.originalSku || "—"} · {t.giniEffectiveSku}:{" "}
+                          {candidate.effectiveSku || "—"}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 sm:ms-10">
+                      <div className="rounded-2xl bg-white px-3 py-2 ring-1 ring-brown/5">
+                        <p className="text-[11px] font-semibold tracking-wide text-brown/45 uppercase">
+                          {t.giniColPrice}
+                        </p>
+                        <p className="mt-1 text-lg font-bold tabular-nums text-brown">
+                          {formatCandidatePrice(candidate.price, t)}
+                        </p>
+                      </div>
+                      <div className="rounded-2xl bg-white px-3 py-2 ring-1 ring-brown/5">
+                        <p className="text-[11px] font-semibold tracking-wide text-brown/45 uppercase">
+                          {t.giniColStock}
+                        </p>
+                        <p className="mt-1 text-lg font-bold tabular-nums text-brown">
+                          {candidate.stock ?? 0}
+                          <span className="ms-2 text-xs font-semibold text-brown/45">
+                            {candidate.available ? t.giniVisible : t.giniCandidateUnavailable}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+                  </label>
+                );
+              })}
             </div>
           </section>
         );
@@ -313,6 +410,24 @@ export default function GiniVendorMapping({ t }) {
           </button>
         </div>
       </div>
+
+      {enlarged ? (
+        <AdminModal onClose={() => setEnlarged(null)}>
+          <div className="w-full max-w-3xl rounded-3xl bg-white p-4 shadow-sm ring-1 ring-brown/10">
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <p className="truncate text-sm font-semibold text-brown">{enlarged.name || "—"}</p>
+              <button type="button" className={GHOST} onClick={() => setEnlarged(null)}>
+                {t.close || "Close"}
+              </button>
+            </div>
+            <img
+              src={enlarged.src}
+              alt={enlarged.name || ""}
+              className="mx-auto max-h-[75vh] w-auto max-w-full rounded-2xl object-contain"
+            />
+          </div>
+        </AdminModal>
+      ) : null}
     </div>
   );
 }

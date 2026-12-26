@@ -128,7 +128,7 @@ function blockerBucket(code) {
   if (["unmapped_collection", "stale_collection_mapping", "missing_collection", "brown_collection_unavailable", "collection_mapping_unverified"].includes(code)) {
     return "missing_collection_mapping";
   }
-  if (["unresolved_duplicate", "stale_mapping", "blocked_for_gini"].includes(code)) return "unresolved_duplicate_sku";
+  if (["unresolved_duplicate", "stale_mapping", "blocked_for_gini", "local_identity_sku"].includes(code)) return "unresolved_duplicate_sku";
   if (["unmapped_color", "stale_color_mapping", "mapped_color_not_on_gini"].includes(code)) return "missing_color_mapping";
   if (["unmapped_size", "stale_size_mapping", "mapped_size_not_on_gini", "size_attribute_missing"].includes(code)) {
     return "missing_size_mapping";

@@ -541,6 +541,43 @@ describe("Gini full sync preview", { concurrency: 1, timeout: 180000 }, () => {
     assert.equal(selectedRow.proposedAction, "READY_TO_CREATE_SIMPLE");
     assert.equal(otherRow.proposedAction, "BLOCKED");
     assert.equal(otherRow.blockers.includes("blocked_for_gini"), true);
+
+    await createProduct({
+      ibsherId: "DUP-C",
+      extras: { sku: "SHARED-1", vendorId: "vendor-c", vendorName: "Vendor C" },
+    });
+    result = await generateAndWait();
+    assert.equal(result.listed.json.products.every((row) => row.proposedAction === "BLOCKED"), true);
+    assert.equal(
+      result.listed.json.products.some((row) => row.blockers.includes("stale_mapping")),
+      true
+    );
+  });
+
+  it("blocks a selected duplicate when another product owns the Gini identity", async () => {
+    await connectMerchant();
+    const owner = await createProduct({
+      ibsherId: "ID-A",
+      extras: { sku: "ID-SHARED", vendorId: "vendor-a", vendorName: "Vendor A" },
+    });
+    const selected = await createProduct({
+      ibsherId: "ID-B",
+      extras: { sku: "ID-SHARED", vendorId: "vendor-b", vendorName: "Vendor B" },
+    });
+    await mapCollection();
+    await GiniProductIdentity.create({
+      merchantId: "6249",
+      brownstoreProductId: String(owner._id),
+      giniProductId: "77001",
+      sku: "ID-SHARED",
+    });
+    await saveGiniVendorMapping({ groupKey: "id-shared", productId: String(selected._id) });
+    const result = await generateAndWait();
+    const selectedRow = result.listed.json.products.find((row) => row.brownstoreProductId === String(selected._id));
+    assert.equal(selectedRow.proposedAction, "BLOCKED");
+    assert.equal(selectedRow.blockers.includes("local_identity_sku"), true);
+    const identity = await GiniProductIdentity.findOne({ giniProductId: "77001" }).lean();
+    assert.equal(identity.brownstoreProductId, String(owner._id));
   });
 
   it("blocks missing color mappings and unapproved variant SKUs", async () => {

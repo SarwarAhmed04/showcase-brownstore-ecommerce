@@ -9,7 +9,6 @@ import { GiniVariantSku } from "../models/GiniVariantSku.js";
 import { Product } from "../models/Product.js";
 import { loadGiniCommissionRules, previewGiniProductPrice, previewGiniVariantPrices } from "../utils/giniPricing.js";
 import {
-  buildDuplicateSkuGroups,
   effectiveParentSku,
   productAvailability,
   productImage,
@@ -211,15 +210,6 @@ function previewCollectionValidity(product, context) {
   return stored;
 }
 
-async function loadLiveDuplicateGroups() {
-  const products = [];
-  const cursor = Product.find()
-    .select("_id ibsherId itemCode sku name price isActive variants overrides createdBy")
-    .lean()
-    .cursor();
-  for await (const doc of cursor) products.push(doc);
-  return buildDuplicateSkuGroups(products);
-}
 
 function commissionRevisionStamp(rules) {
   return fingerprintOf(
@@ -255,9 +245,10 @@ async function latestAuditId(merchantId) {
 }
 
 export async function loadPreviewContext(merchantId, { liveDuplicateGroups = true } = {}) {
+  void liveDuplicateGroups;
   const stored = await GiniConnection.findOne({ singletonKey: "default" }).lean();
   const connected = stored?.lastStatus === "connected" && stored?.lastAuthOk === true;
-  const [eligibility, rules, identities, variantSkus, snapshot, categorySnapshot, taxonomy, auditId, liveGroups] =
+  const [eligibility, rules, identities, variantSkus, snapshot, categorySnapshot, taxonomy, auditId] =
     await Promise.all([
       loadEligibilityContext(merchantId),
       loadGiniCommissionRules({ activeOnly: true }),
@@ -267,11 +258,7 @@ export async function loadPreviewContext(merchantId, { liveDuplicateGroups = tru
       GiniCategorySnapshot.findOne({ merchantId }).lean(),
       loadBrownstoreCollections(),
       latestAuditId(merchantId),
-      liveDuplicateGroups ? loadLiveDuplicateGroups() : Promise.resolve(null),
     ]);
-  if (liveGroups) {
-    eligibility.groupsByKey = new Map(liveGroups.map((row) => [row.groupKey, row]));
-  }
   const auditRows = auditId
     ? await GiniCatalogAuditProduct.find({ merchantId, auditId })
         .select(
@@ -291,7 +278,7 @@ export async function loadPreviewContext(merchantId, { liveDuplicateGroups = tru
     if (row.brownstoreProductId) auditByProduct.set(String(row.brownstoreProductId), row);
   }
   const identityByProduct = new Map(identities.map((row) => [String(row.brownstoreProductId), row]));
-  const identityBySku = new Map(identities.map((row) => [normalizeGiniSku(row.sku), row]));
+  const identityBySku = eligibility.identityBySku || new Map(identities.map((row) => [normalizeGiniSku(row.sku), row]));
   const identityByRemoteId = new Map(identities.map((row) => [String(row.giniProductId), row]));
   const colorAttribute =
     (snapshot?.attributes || []).find((row) => row.type === "color") ||

@@ -5,8 +5,7 @@ import { GiniColorMapping } from "../models/GiniColorMapping.js";
 import { GiniSizeMapping } from "../models/GiniSizeMapping.js";
 import { GiniVariantSku } from "../models/GiniVariantSku.js";
 import { GiniCollectionMapping } from "../models/GiniCollectionMapping.js";
-import { GiniVendorMapping } from "../models/GiniVendorMapping.js";
-import { GiniDuplicateSkuGroup } from "../models/GiniDuplicateSkuGroup.js";
+import { loadLiveVendorMappingContext } from "./giniVendorMapping.js";
 import { GiniCatalogAuditProduct } from "../models/GiniCatalogAuditProduct.js";
 import { GiniClientError, giniGetAttribute, giniListAttributes } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
@@ -636,10 +635,9 @@ export async function clearGiniSizeMapping(sizeKey) {
 }
 
 export async function loadEligibilityContext(merchantId) {
-  const [groups, vendorMappings, collectionMappings, colorMappings, sizeMappings, skuRows, auditProducts] =
+  const [live, collectionMappings, colorMappings, sizeMappings, skuRows, auditProducts] =
     await Promise.all([
-      GiniDuplicateSkuGroup.find({ merchantId }).lean(),
-      GiniVendorMapping.find({ merchantId, platform: "gini" }).lean(),
+      loadLiveVendorMappingContext(merchantId),
       GiniCollectionMapping.find({ merchantId, platform: "gini" }).lean(),
       GiniColorMapping.find({ merchantId, platform: "gini" }).lean(),
       GiniSizeMapping.find({ merchantId, platform: "gini" }).lean(),
@@ -660,8 +658,10 @@ export async function loadEligibilityContext(merchantId) {
     }
   }
   return {
-    groupsByKey: new Map(groups.map((row) => [row.groupKey, row])),
-    vendorByKey: new Map(vendorMappings.map((row) => [row.groupKey, row])),
+    groupsByKey: live.groupsByKey,
+    vendorByKey: live.vendorByKey,
+    identityBySku: live.identityBySku,
+    productsById: live.productsById,
     collectionById: new Map(collectionMappings.map((row) => [row.brownCollectionId, row])),
     colorByKey: (() => {
       const colorByKey = new Map();
@@ -684,6 +684,13 @@ export async function loadEligibilityContext(merchantId) {
 
 export function vendorEligibility(product, context) {
   const keys = [...new Set(collectProductSkuEntries(product).map((entry) => entry.key))];
+  const productId = String(product._id);
+  for (const key of keys) {
+    const identity = context.identityBySku?.get(key);
+    if (identity && String(identity.brownstoreProductId) !== productId) {
+      return { eligible: false, reason: "local_identity_sku" };
+    }
+  }
   for (const key of keys) {
     const group = context.groupsByKey.get(key);
     if (!group) continue;
@@ -691,7 +698,7 @@ export function vendorEligibility(product, context) {
     if (!mapping || mapping.status !== "active") {
       return { eligible: false, reason: mapping?.status === "stale" ? "stale_mapping" : "unresolved_duplicate" };
     }
-    if (mapping.selectedProductId !== String(product._id)) {
+    if (mapping.selectedProductId !== productId) {
       return { eligible: false, reason: "blocked_for_gini" };
     }
   }

@@ -201,6 +201,7 @@ async function mappingContextOrEmpty() {
       merchantId: "",
       groupsByKey: new Map(),
       vendorByKey: new Map(),
+      identityBySku: new Map(),
       collectionById: new Map(),
       colorByKey: new Map(),
       sizeByKey: new Map(),

@@ -46,6 +46,7 @@ import { refreshGiniCategories, saveGiniCollectionMapping } from "./services/gin
 import { setGiniFullSyncSleep, waitForGiniFullSyncWorker } from "./services/giniFullSync.js";
 import { waitForGiniFullSyncPreviewWorker } from "./services/giniFullSyncPreview.js";
 import { setGiniChangedPreviewSleep, waitForGiniChangedPreviewWorker } from "./services/giniChangedSync.js";
+import { saveGiniVendorMapping } from "./services/giniVendorMapping.js";
 import { resetGiniProductWriteLocks } from "./services/giniProductWriteLock.js";
 import { resetGiniSyncOneLocks } from "./services/giniSyncOne.js";
 import { setGiniImageFetch } from "./utils/giniImageDownload.js";
@@ -1037,5 +1038,56 @@ describe("Gini changed preview and changed sync", { concurrency: 1, timeout: 180
     const second = await call("POST", "/api/admin/platforms/gini/changed-sync/prepare", { body: {} });
     assert.equal(second.status, 409);
     assert.equal(writes.length, 0);
+  });
+
+  it("blocks duplicate SKUs in Changed Preview, Changed Sync and Next Batch", async () => {
+    await connectMerchant();
+    await recordBackup();
+    for (let index = 1; index <= 6; index += 1) {
+      await createProduct({ ibsherId: `UNIQ-${index}`, extras: { stock: index } });
+    }
+    const dupA = await createProduct({ ibsherId: "CHG-DUP-A", extras: { itemCode: "CHG-DUP" } });
+    const dupB = await createProduct({ ibsherId: "CHG-DUP-B", extras: { itemCode: "CHG-DUP" } });
+    await mapCollection();
+    let listed = await runChangedPreview();
+    assert.equal(productBySku(listed, "CHG-DUP").proposedAction, "BLOCKED");
+    assert.equal(
+      (listed.json.products || []).filter((row) => row.sku === "CHG-DUP").every((row) => row.proposedAction === "BLOCKED"),
+      true
+    );
+    const prepared = await call("POST", "/api/admin/platforms/gini/changed-sync/prepare", { body: {} });
+    assert.equal(prepared.status, 200);
+    assert.equal(prepared.json.summary.selectedCount, 5);
+    const firstItems = await call("GET", "/api/admin/platforms/gini/changed-sync/items");
+    assert.equal((firstItems.json.items || []).some((row) => row.sku === "CHG-DUP"), false);
+    const confirmed = await call("POST", "/api/admin/platforms/gini/changed-sync/confirm", {
+      body: {
+        jobId: prepared.json.job.id,
+        confirmationToken: prepared.json.confirmationToken,
+        confirm: true,
+        acknowledgeVisibility: true,
+        acknowledgeNoUnsupported: true,
+      },
+    });
+    assert.equal(confirmed.status, 202);
+    await waitForGiniFullSyncWorker();
+    const next = await call("POST", "/api/admin/platforms/gini/changed-sync/prepare-next", { body: {} });
+    assert.equal(next.status, 200);
+    const nextItems = await call("GET", "/api/admin/platforms/gini/changed-sync/items");
+    assert.equal((nextItems.json.items || []).some((row) => row.sku === "CHG-DUP"), false);
+
+    await saveGiniVendorMapping({ groupKey: "chg-dup", productId: String(dupA._id) });
+    listed = await runChangedPreview();
+    const selected = (listed.json.products || []).find((row) => row.brownstoreProductId === String(dupA._id));
+    const blocked = (listed.json.products || []).find((row) => row.brownstoreProductId === String(dupB._id));
+    assert.equal(selected.proposedAction, "READY_TO_CREATE_SIMPLE");
+    assert.equal(blocked.proposedAction, "BLOCKED");
+    await createProduct({ ibsherId: "CHG-DUP-C", extras: { itemCode: "CHG-DUP" } });
+    listed = await runChangedPreview();
+    assert.equal(
+      (listed.json.products || []).filter((row) => row.sku === "CHG-DUP").every((row) => row.proposedAction === "BLOCKED"),
+      true
+    );
+    assert.equal(writes.every((row) => row.method === "POST" || row.method === "PATCH"), true);
   });
 });
