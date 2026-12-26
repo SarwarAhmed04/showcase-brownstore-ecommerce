@@ -13,6 +13,7 @@ import {
   toAdminCommission,
 } from "../utils/commission.js";
 import { GINI_PARTNER, loadGiniCommissionRules, previewGiniProductPrice, previewGiniVariantPrices } from "../utils/giniPricing.js";
+import { invalidateGiniPreviewContext } from "./giniPreviewFreshness.js";
 import { effectiveParentSku, productAvailability, productPrice } from "../utils/giniSkuGroups.js";
 import { productDisplayName, vendorFromProduct } from "../utils/giniSkuMatch.js";
 import { planProductVariants } from "../utils/giniVariantPlan.js";
@@ -109,6 +110,7 @@ export async function saveGiniCommission(body = {}) {
         percentage,
         isActive: body.isActive !== false,
       });
+      await invalidateGiniPreviewContext("commission_changed");
       return { commission: toAdminCommission(item) };
     } catch (err) {
       if (err instanceof CommissionInputError) {
@@ -145,6 +147,7 @@ export async function saveGiniCommission(body = {}) {
     },
     { upsert: true, new: true, setDefaultsOnInsert: true }
   );
+  await invalidateGiniPreviewContext("commission_changed");
   return { commission: toAdminCommission(item) };
 }
 
@@ -159,12 +162,14 @@ export async function patchGiniCommission(id, body = {}) {
   }
   if ("isActive" in body) item.isActive = Boolean(body.isActive);
   await item.save();
+  await invalidateGiniPreviewContext("commission_changed");
   return { commission: toAdminCommission(item) };
 }
 
 export async function deleteGiniCommission(id) {
   const item = await giniCommissionOr404(id);
   await item.deleteOne();
+  await invalidateGiniPreviewContext("commission_changed");
   return { ok: true };
 }
 

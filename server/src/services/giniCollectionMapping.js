@@ -6,6 +6,7 @@ import { GiniClientError, giniListCategories } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { waitForGiniRetry } from "../utils/giniRetry.js";
+import { invalidateGiniPreviewContext } from "./giniPreviewFreshness.js";
 
 const MAX_RETRIES = 3;
 const CACHE_MS = process.env.NODE_TEST_CONTEXT ? 0 : 20000;
@@ -815,6 +816,7 @@ export async function saveGiniCollectionMapping({
     }
   }
   invalidateBrownstoreCollectionCache();
+  await invalidateGiniPreviewContext("collection_mapping_changed");
   return mappingPublic(saved);
 }
 
@@ -834,6 +836,7 @@ export async function clearGiniCollectionMapping(collectionId) {
   existing.revision = Number(existing.revision || 1) + 1;
   await existing.save();
   invalidateBrownstoreCollectionCache();
+  await invalidateGiniPreviewContext("collection_mapping_changed");
   return mappingPublic(existing);
 }
 

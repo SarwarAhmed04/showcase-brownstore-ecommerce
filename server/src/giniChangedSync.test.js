@@ -656,11 +656,14 @@ describe("Gini changed preview and changed sync", { concurrency: 1, timeout: 180
     await createProduct({ ibsherId: "LOOKUP-FAIL", extras: { stock: 2 } });
     await mapCollection();
     lookupMode = "failed";
-    const listed = await runChangedPreview();
+    await call("POST", "/api/admin/platforms/gini/changed-sync/preview", { body: {} });
+    await waitForGiniChangedPreviewWorker();
+    const status = await call("GET", "/api/admin/platforms/gini/changed-sync");
+    const listed = await call("GET", "/api/admin/platforms/gini/changed-sync/products?limit=50");
     const row = productBySku(listed, "LOOKUP-FAIL");
-    assert.equal(row.proposedAction, "REMOTE_VERIFICATION_REQUIRED");
-    assert.notEqual(row.proposedAction, "UP_TO_DATE");
-    assert.notEqual(row.proposedAction, "READY_TO_CREATE_SIMPLE");
+    assert.equal(status.json.preview.status, "paused");
+    assert.notEqual(row?.proposedAction, "UP_TO_DATE");
+    assert.notEqual(row?.proposedAction, "READY_TO_CREATE_SIMPLE");
     const prepared = await call("POST", "/api/admin/platforms/gini/changed-sync/prepare", { body: {} });
     assert.equal(prepared.status, 409);
   });

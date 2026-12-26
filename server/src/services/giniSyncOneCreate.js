@@ -2,7 +2,6 @@ import crypto from "node:crypto";
 import { GiniCatalogAuditProduct } from "../models/GiniCatalogAuditProduct.js";
 import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
 import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
-import { GiniSyncOneCreateLock } from "../models/GiniSyncOneCreateLock.js";
 import { GiniSyncOnePreview } from "../models/GiniSyncOnePreview.js";
 import { GiniVariantSku } from "../models/GiniVariantSku.js";
 import { downloadGiniSourceImage, productImageUrls } from "../utils/giniImageDownload.js";
@@ -12,6 +11,7 @@ import { GiniClientError, giniCreateProduct, giniGetProduct, giniListProductBran
 import { resolveGiniCredentials } from "./giniConnection.js";
 import { giniSyncOneLockOwner, verifyGiniSyncOneRemote } from "./giniSyncOne.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
+import { acquireGiniCreateLock, releaseGiniCreateLock } from "./giniCreateLock.js";
 import {
   claimReadyGiniPreview,
   expireGiniPreviewAfterLookupFailure,
@@ -22,7 +22,6 @@ import {
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
 const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
-const CREATE_LOCK_MS = 2 * 60 * 1000;
 const DEFAULT_SECURITY_STOCK = 1;
 
 function fail(message, status = 400, code = "") {
@@ -407,22 +406,8 @@ async function verifyCreated(credentials, productId, payload) {
   };
 }
 
-async function acquireCreateLock(merchantId, sku, previewId, idempotencyKey) {
-  const now = new Date();
-  await GiniSyncOneCreateLock.deleteMany({ merchantId, sku, expiresAt: { $lte: now } });
-  try {
-    await GiniSyncOneCreateLock.create({
-      merchantId,
-      sku,
-      previewId,
-      idempotencyKey,
-      status: "creating",
-      expiresAt: new Date(Date.now() + CREATE_LOCK_MS),
-    });
-  } catch (err) {
-    if (err?.code === 11000) fail("A create for this SKU is already in progress.", 409, "concurrent_create");
-    throw err;
-  }
+async function acquireCreateLock(merchantId, sku, previewId, idempotencyKey, owner = "") {
+  return acquireGiniCreateLock({ merchantId, sku, previewId, idempotencyKey, owner });
 }
 
 export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, options = {}) {
@@ -490,7 +475,7 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
   const existing = await lookupSku(credentials, preview.sku);
   if (existing.length) fail("The SKU already exists in Gini. Creation stopped.", 409, "duplicate_sku_conflict");
 
-  await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey);
+  await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey, lockOwner);
   claimedPreview.consumedAt = new Date();
   claimedPreview.status = "creating";
   await claimedPreview.save();
@@ -661,7 +646,7 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
       attempt: publicAttempt(attempt),
     };
   } finally {
-    await GiniSyncOneCreateLock.deleteOne({ merchantId: preview.merchantId, sku: preview.sku });
+    await releaseGiniCreateLock({ merchantId: preview.merchantId, sku: preview.sku, owner: lockOwner });
   }
   } finally {
     await releaseGiniPreviewClaim(claimedPreview);

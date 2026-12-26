@@ -8,6 +8,7 @@ import { GiniVendorMapping } from "../models/GiniVendorMapping.js";
 import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
 import { GiniClientError } from "./giniClient.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
+import { invalidateGiniPreviewContext } from "./giniPreviewFreshness.js";
 import { cdnUrl } from "../utils/productView.js";
 import {
   buildDuplicateSkuGroups,
@@ -589,6 +590,7 @@ export async function saveGiniVendorMapping({ groupKey, productId, revision } = 
     }
   }
   invalidateLiveVendorMappingContext();
+  await invalidateGiniPreviewContext("vendor_mapping_changed");
   return { mapping: mappingPublic(saved), groupKey: key };
 }
 
@@ -606,6 +608,7 @@ export async function clearGiniVendorMapping(groupKey) {
   existing.revision += 1;
   await existing.save();
   invalidateLiveVendorMappingContext();
+  await invalidateGiniPreviewContext("vendor_mapping_changed");
   return { mapping: mappingPublic(existing), groupKey: key };
 }
 

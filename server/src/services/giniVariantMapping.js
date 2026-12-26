@@ -7,6 +7,7 @@ import { GiniVariantSku } from "../models/GiniVariantSku.js";
 import { GiniCollectionMapping } from "../models/GiniCollectionMapping.js";
 import { loadLiveVendorMappingContext } from "./giniVendorMapping.js";
 import { GiniCatalogAuditProduct } from "../models/GiniCatalogAuditProduct.js";
+import { GiniCatalogAuditJob } from "../models/GiniCatalogAuditJob.js";
 import { GiniClientError, giniGetAttribute, giniListAttributes } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
@@ -25,6 +26,7 @@ import {
   validateGiniSku,
 } from "../utils/giniVariantPlan.js";
 import { loadGiniCommissionRules, previewGiniProductPrice, previewGiniVariantPrices } from "../utils/giniPricing.js";
+import { invalidateGiniPreviewContext } from "./giniPreviewFreshness.js";
 
 const MAX_RETRIES = 3;
 const ATTRIBUTE_PAGE_SIZE = 15;
@@ -457,11 +459,14 @@ async function saveMappedValue({
       });
     }
     invalidateCatalogCache();
+    await invalidateGiniPreviewContext("variant_mapping_changed");
     return mappingPublic(saved);
   }
   try {
     invalidateCatalogCache();
-    return mappingPublic(await Model.create({ ...payload, revision: 1 }));
+    const created = mappingPublic(await Model.create({ ...payload, revision: 1 }));
+    await invalidateGiniPreviewContext("variant_mapping_changed");
+    return created;
   } catch (err) {
     if (err?.code !== 11000) throw err;
     const raced = await Model.findOne({ merchantId, platform: "gini", [keyField]: key });
@@ -477,6 +482,7 @@ async function saveMappedValue({
       });
     }
     invalidateCatalogCache();
+    await invalidateGiniPreviewContext("variant_mapping_changed");
     return mappingPublic(saved);
   }
 }
@@ -524,6 +530,7 @@ export async function clearGiniColorMapping(colorKey) {
   existing.revision = Number(existing.revision || 1) + 1;
   await existing.save();
   invalidateCatalogCache();
+  await invalidateGiniPreviewContext("color_mapping_changed");
   return mappingPublic(existing);
 }
 
@@ -631,7 +638,16 @@ export async function clearGiniSizeMapping(sizeKey) {
   existing.revision = Number(existing.revision || 1) + 1;
   await existing.save();
   invalidateCatalogCache();
+  await invalidateGiniPreviewContext("size_mapping_changed");
   return mappingPublic(existing);
+}
+
+async function latestAuditIdForEligibility(merchantId) {
+  const current = await GiniCatalogAuditJob.findOne({ merchantId }).sort({ createdAt: -1 }).lean();
+  if (current?._id && (current.catalogReady || current.uniqueCount > 0 || current.page > 0)) {
+    return String(current._id);
+  }
+  return "";
 }
 
 export async function loadEligibilityContext(merchantId) {
@@ -642,9 +658,13 @@ export async function loadEligibilityContext(merchantId) {
       GiniColorMapping.find({ merchantId, platform: "gini" }).lean(),
       GiniSizeMapping.find({ merchantId, platform: "gini" }).lean(),
       GiniVariantSku.find({ merchantId, platform: "gini" }).lean(),
-      GiniCatalogAuditProduct.find({ merchantId })
-        .select("sku skuNormalized variantStatus variantSkus brownstoreProductId")
-        .lean(),
+      latestAuditIdForEligibility(merchantId).then((auditId) =>
+        auditId
+          ? GiniCatalogAuditProduct.find({ merchantId, auditId })
+              .select("sku skuNormalized variantStatus variantSkus brownstoreProductId")
+              .lean()
+          : []
+      ),
     ]);
   const auditSkus = new Map();
   for (const row of auditProducts) {

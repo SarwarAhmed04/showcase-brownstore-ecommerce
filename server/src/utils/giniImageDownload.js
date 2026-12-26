@@ -4,6 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import { UPLOAD_ROOT } from "./categoryView.js";
 import { GINI_IMAGE_MAX_BYTES } from "./giniVariantPlan.js";
+import { recordGiniImageDownload } from "./giniSyncTelemetry.js";
 
 const IMAGE_TIMEOUT_MS = 10000;
 const MAX_REDIRECTS = 3;
@@ -143,18 +144,23 @@ async function fetchRemote(url, redirects = 0) {
 }
 
 export async function downloadGiniSourceImage(url) {
-  const value = String(url || "").trim();
-  if (!value) throw fail("missing_image");
-  const local = await readLocal(localUploadPath(value));
-  if (local) return { ...local, sourceUrl: value, source: "local" };
-  const cdn = catalogCdnUrl(value);
-  if (cdn) {
-    const remote = await fetchRemote(cdn);
-    return { ...remote, sourceUrl: value, source: "cdn" };
+  const started = Date.now();
+  try {
+    const value = String(url || "").trim();
+    if (!value) throw fail("missing_image");
+    const local = await readLocal(localUploadPath(value));
+    if (local) return { ...local, sourceUrl: value, source: "local" };
+    const cdn = catalogCdnUrl(value);
+    if (cdn) {
+      const remote = await fetchRemote(cdn);
+      return { ...remote, sourceUrl: value, source: "cdn" };
+    }
+    if (value.startsWith("/")) throw fail("missing_image");
+    const remote = await fetchRemote(value);
+    return { ...remote, sourceUrl: value, source: "remote" };
+  } finally {
+    recordGiniImageDownload(Date.now() - started);
   }
-  if (value.startsWith("/")) throw fail("missing_image");
-  const remote = await fetchRemote(value);
-  return { ...remote, sourceUrl: value, source: "remote" };
 }
 
 export function productImageUrls(product) {

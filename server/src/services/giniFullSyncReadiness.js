@@ -3,9 +3,13 @@ import { GiniAttributeSnapshot } from "../models/GiniAttributeSnapshot.js";
 import { GiniCatalogAuditJob } from "../models/GiniCatalogAuditJob.js";
 import { GiniCatalogAuditProduct } from "../models/GiniCatalogAuditProduct.js";
 import { GiniCategorySnapshot } from "../models/GiniCategorySnapshot.js";
+import { GiniCollectionMapping } from "../models/GiniCollectionMapping.js";
+import { GiniColorMapping } from "../models/GiniColorMapping.js";
 import { GiniConnection } from "../models/GiniConnection.js";
 import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
+import { GiniSizeMapping } from "../models/GiniSizeMapping.js";
 import { GiniVariantSku } from "../models/GiniVariantSku.js";
+import { GiniVendorMapping } from "../models/GiniVendorMapping.js";
 import { Product } from "../models/Product.js";
 import { loadGiniCommissionRules, previewGiniProductPrice, previewGiniVariantPrices } from "../utils/giniPricing.js";
 import {
@@ -267,7 +271,81 @@ async function latestAuditId(merchantId) {
   return "";
 }
 
-export async function loadPreviewContext(merchantId, { liveDuplicateGroups = true } = {}) {
+let previewContextCache = null;
+let previewContextLoads = 0;
+let previewContextHits = 0;
+let previewContextCacheEnabled = true;
+
+export function previewContextCacheStats() {
+  return { loads: previewContextLoads, hits: previewContextHits };
+}
+
+export function resetPreviewContextCache() {
+  previewContextCache = null;
+  previewContextLoads = 0;
+  previewContextHits = 0;
+}
+
+export function setPreviewContextCacheEnabled(value) {
+  previewContextCacheEnabled = value !== false;
+  if (!previewContextCacheEnabled) previewContextCache = null;
+}
+
+async function previewContextStamp(merchantId) {
+  const [productCount, latestProduct, mappingCount, latestMapping, vendorCount, latestVendor, colorCount, latestColor, sizeCount, latestSize, skuCount, latestSku, identityCount, latestIdentity, commissionCount, latestCommission, audit, category, attributes] =
+    await Promise.all([
+      Product.countDocuments(),
+      Product.findOne().sort({ updatedAt: -1 }).select("updatedAt").lean(),
+      GiniCollectionMapping.find({ merchantId, platform: "gini" }).countDocuments(),
+      GiniCollectionMapping.findOne({ merchantId, platform: "gini" }).sort({ updatedAt: -1 }).select("updatedAt revision status").lean(),
+      GiniVendorMapping.find({ merchantId, platform: "gini" }).countDocuments(),
+      GiniVendorMapping.findOne({ merchantId, platform: "gini" }).sort({ updatedAt: -1 }).select("updatedAt revision status").lean(),
+      GiniColorMapping.find({ merchantId, platform: "gini" }).countDocuments(),
+      GiniColorMapping.findOne({ merchantId, platform: "gini" }).sort({ updatedAt: -1 }).select("updatedAt revision").lean(),
+      GiniSizeMapping.find({ merchantId, platform: "gini" }).countDocuments(),
+      GiniSizeMapping.findOne({ merchantId, platform: "gini" }).sort({ updatedAt: -1 }).select("updatedAt revision").lean(),
+      GiniVariantSku.find({ merchantId, platform: "gini" }).countDocuments(),
+      GiniVariantSku.findOne({ merchantId, platform: "gini" }).sort({ updatedAt: -1 }).select("updatedAt revision").lean(),
+      GiniProductIdentity.countDocuments({ merchantId }),
+      GiniProductIdentity.findOne({ merchantId }).sort({ updatedAt: -1 }).select("updatedAt").lean(),
+      loadGiniCommissionRules({ activeOnly: false }).then((rules) => rules.length),
+      loadGiniCommissionRules({ activeOnly: false }).then((rules) =>
+        rules.reduce((latest, row) => {
+          const stamp = row.updatedAt ? new Date(row.updatedAt).toISOString() : "";
+          return stamp > latest ? stamp : latest;
+        }, "")
+      ),
+      GiniCatalogAuditJob.findOne({ merchantId }).sort({ createdAt: -1 }).select("updatedAt status catalogComplete uniqueCount").lean(),
+      GiniCategorySnapshot.findOne({ merchantId }).select("updatedAt refreshedAt").lean(),
+      GiniAttributeSnapshot.findOne({ merchantId }).select("updatedAt refreshedAt").lean(),
+    ]);
+  return [
+    merchantId,
+    productCount,
+    latestProduct?.updatedAt ? new Date(latestProduct.updatedAt).toISOString() : "",
+    mappingCount,
+    latestMapping?.updatedAt ? new Date(latestMapping.updatedAt).toISOString() : "",
+    latestMapping?.revision || 0,
+    vendorCount,
+    latestVendor?.updatedAt ? new Date(latestVendor.updatedAt).toISOString() : "",
+    colorCount,
+    latestColor?.updatedAt ? new Date(latestColor.updatedAt).toISOString() : "",
+    sizeCount,
+    latestSize?.updatedAt ? new Date(latestSize.updatedAt).toISOString() : "",
+    skuCount,
+    latestSku?.updatedAt ? new Date(latestSku.updatedAt).toISOString() : "",
+    identityCount,
+    latestIdentity?.updatedAt ? new Date(latestIdentity.updatedAt).toISOString() : "",
+    commissionCount,
+    latestCommission,
+    audit?.updatedAt ? new Date(audit.updatedAt).toISOString() : "",
+    audit?.status || "",
+    category?.refreshedAt ? new Date(category.refreshedAt).toISOString() : "",
+    attributes?.refreshedAt ? new Date(attributes.refreshedAt).toISOString() : "",
+  ].join("|");
+}
+
+async function loadPreviewContextUncached(merchantId, { liveDuplicateGroups = true } = {}) {
   void liveDuplicateGroups;
   const stored = await GiniConnection.findOne({ singletonKey: "default" }).lean();
   const connected = stored?.lastStatus === "connected" && stored?.lastAuthOk === true;
@@ -282,6 +360,8 @@ export async function loadPreviewContext(merchantId, { liveDuplicateGroups = tru
       loadBrownstoreCollections(),
       latestAuditId(merchantId),
     ]);
+  const auditJob = auditId ? await GiniCatalogAuditJob.findById(auditId).lean() : null;
+  const auditComplete = Boolean(auditJob && (auditJob.catalogComplete === true || auditJob.status === "complete"));
   const auditRows = auditId
     ? await GiniCatalogAuditProduct.find({ merchantId, auditId })
         .select(
@@ -319,6 +399,7 @@ export async function loadPreviewContext(merchantId, { liveDuplicateGroups = tru
     identityByRemoteId,
     variantSkus,
     auditId,
+    auditComplete,
     auditBySku,
     auditByProduct,
     colorValues: colorAttribute?.values || [],
@@ -342,6 +423,25 @@ export async function loadPreviewContext(merchantId, { liveDuplicateGroups = tru
     legacyMappingRevisionStamp: mappingRevisionStamp(eligibility, { includeTaxonomy: false }),
     commissionRevisionStamp: commissionRevisionStamp(rules),
   };
+  return context;
+}
+
+export async function loadPreviewContext(merchantId, options = {}) {
+  const stamp = await previewContextStamp(merchantId);
+  if (
+    previewContextCacheEnabled &&
+    previewContextCache &&
+    previewContextCache.merchantId === String(merchantId) &&
+    previewContextCache.stamp === stamp
+  ) {
+    previewContextHits += 1;
+    return previewContextCache.context;
+  }
+  previewContextLoads += 1;
+  const context = await loadPreviewContextUncached(merchantId, options);
+  if (previewContextCacheEnabled) {
+    previewContextCache = { merchantId: String(merchantId), stamp, context };
+  }
   return context;
 }
 

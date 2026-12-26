@@ -18,6 +18,7 @@ import { GiniVariantSku } from "./models/GiniVariantSku.js";
 import { GiniSyncOnePreview } from "./models/GiniSyncOnePreview.js";
 import { GiniSyncOneAttempt } from "./models/GiniSyncOneAttempt.js";
 import { GiniProductIdentity } from "./models/GiniProductIdentity.js";
+import { GiniSyncSnapshot } from "./models/GiniSyncSnapshot.js";
 import { GiniFullSyncPreviewJob } from "./models/GiniFullSyncPreviewJob.js";
 import { GiniFullSyncPreviewResult } from "./models/GiniFullSyncPreviewResult.js";
 import { GiniCategorySnapshot } from "./models/GiniCategorySnapshot.js";
@@ -429,6 +430,7 @@ describe("Gini size-only and color-size variants", { concurrency: 1, timeout: 18
       GiniSyncOnePreview.deleteMany({}),
       GiniSyncOneAttempt.deleteMany({}),
       GiniProductIdentity.deleteMany({}),
+      GiniSyncSnapshot.deleteMany({}),
       GiniFullSyncPreviewJob.deleteMany({}),
       GiniFullSyncPreviewResult.deleteMany({}),
       GiniCategorySnapshot.deleteMany({}),

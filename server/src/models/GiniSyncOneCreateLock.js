@@ -6,6 +6,7 @@ const giniSyncOneCreateLockSchema = new mongoose.Schema(
     sku: { type: String, required: true },
     previewId: { type: String, default: "" },
     idempotencyKey: { type: String, default: "" },
+    owner: { type: String, default: "" },
     status: { type: String, default: "creating" },
     expiresAt: { type: Date, required: true },
   },

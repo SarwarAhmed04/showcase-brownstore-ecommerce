@@ -21,6 +21,7 @@ import { vendorFromProduct } from "../utils/giniSkuMatch.js";
 const LOCAL_BATCH = 40;
 const RESULT_BATCH = 20;
 const REMOTE_CONCURRENCY = 2;
+const REMOTE_PAGE = 20;
 const MAX_RETRIES = 4;
 const STALE_HEARTBEAT_MS = 120000;
 const PAGE_LIMIT_MAX = 50;
@@ -440,11 +441,16 @@ async function runRemoteVerification(job, context, credentials, productIds = [])
     evaluationFailed: { $ne: true },
   };
   if (productIds.length) remoteFilter.brownstoreProductId = { $in: productIds };
-  const pending = await GiniFullSyncPreviewResult.find(remoteFilter)
-    .sort({ brownstoreProductId: 1 })
-    .lean();
+  while (true) {
+    const gate = await controlState(jobId);
+    if (gate?.cancelRequested || gate?.pauseRequested) break;
+    const pending = await GiniFullSyncPreviewResult.find(remoteFilter)
+      .sort({ brownstoreProductId: 1 })
+      .limit(REMOTE_PAGE)
+      .lean();
+    if (!pending.length) break;
 
-  await mapPool(pending, REMOTE_CONCURRENCY, async (row) => {
+    await mapPool(pending, REMOTE_CONCURRENCY, async (row) => {
     const current = await controlState(jobId);
     if (current?.cancelRequested || current?.pauseRequested) return;
     try {
@@ -498,7 +504,8 @@ async function runRemoteVerification(job, context, credentials, productIds = [])
       blockerCounts: counts.blockerCounts,
       failedEvaluations: counts.failedEvaluations,
     });
-  });
+    });
+  }
 
   const current = await controlState(jobId);
   if (current?.cancelRequested) {

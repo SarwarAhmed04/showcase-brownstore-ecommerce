@@ -28,12 +28,22 @@ import { BACKUP_ADMIN_STEPS, evaluateGiniBackupPreflight, recordGiniBackupEviden
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { markGiniSnapshotAttemptPending, recordVerifiedGiniSnapshot } from "./giniSyncSnapshot.js";
+import { persistIdentityIfSafe } from "./giniVerifiedPersistence.js";
+import {
+  DEFAULT_BATCH_LIMIT,
+  HARD_MAX_BATCH_LIMIT,
+  isAllowedBatchSize,
+  normalizeBatchLimit,
+} from "../utils/giniBatchLimits.js";
+import { startGiniTelemetry, stopGiniTelemetry } from "../utils/giniSyncTelemetry.js";
+import { startGiniLockHeartbeat } from "./giniLockHeartbeat.js";
+import { assertPreviewStampsCurrent } from "./giniPreviewFreshness.js";
 
 const CONFIRMATION_TTL_MS = 10 * 60 * 1000;
 const WORKER_LOCK_MS = 2 * 60 * 1000;
 const STALE_HEARTBEAT_MS = 120000;
 const PAGE_LIMIT_MAX = 50;
-const DEFAULT_BATCH_LIMIT = 5;
+const ACTIVE_JOB_STATUSES = ["queued", "running", "paused", "cancel_requested", "interrupted", "awaiting_confirmation"];
 const SYSTEMIC_FAILURE_LIMIT = 3;
 const CREATE_VARIANT_ACTIONS = [
   "READY_TO_CREATE_COLOR_VARIANTS",
@@ -118,8 +128,39 @@ async function loadConfig(merchantId) {
     merchantId,
     maxParentProducts: DEFAULT_BATCH_LIMIT,
     concurrency: 1,
+    revision: 1,
   });
   return created.toObject();
+}
+
+async function loadConfigReadOnly(merchantId) {
+  const existing = await GiniFullSyncConfig.findOne({ merchantId }).lean();
+  if (existing) return existing;
+  return {
+    merchantId,
+    maxParentProducts: DEFAULT_BATCH_LIMIT,
+    concurrency: 1,
+    revision: 1,
+  };
+}
+
+function configuredBatchLimit(config) {
+  return normalizeBatchLimit(config?.maxParentProducts, DEFAULT_BATCH_LIMIT);
+}
+
+function configuredRevision(config) {
+  const revision = Number(config?.revision);
+  return Number.isInteger(revision) && revision >= 1 ? revision : 1;
+}
+
+function revisionMatchFilter(merchantId, expectedRevision) {
+  if (expectedRevision === 1) {
+    return {
+      merchantId,
+      $or: [{ revision: 1 }, { revision: { $exists: false } }, { revision: null }],
+    };
+  }
+  return { merchantId, revision: expectedRevision };
 }
 
 function elapsedMs(job) {
@@ -178,7 +219,12 @@ function estimatedRemainingMs(job) {
   const processed = Number(job?.selectedCount || 0) - Number(job?.pendingCount || 0);
   const total = Number(job?.selectedCount) || 0;
   const elapsed = elapsedMs(job);
-  if (!["running"].includes(job?.status) || processed < 2 || elapsed < 1000 || !total) return null;
+  if (!["running"].includes(job?.status) || processed < 1 || !total) return null;
+  const averageItem = Number(job?.telemetry?.averageItemDurationMs || 0);
+  if (processed >= 1 && averageItem > 0) {
+    return Math.round((total - processed) * averageItem);
+  }
+  if (processed < 2 || elapsed < 1000) return null;
   const rate = processed / (elapsed / 1000);
   if (!rate) return null;
   return Math.round(((total - processed) / rate) * 1000);
@@ -338,6 +384,9 @@ function publicJob(job, extras = {}) {
     finishedAt: job.finishedAt,
     lastError: job.lastError || "",
     batchLimit: job.batchLimit || DEFAULT_BATCH_LIMIT,
+    frozenConcurrency: job.frozenConcurrency || 1,
+    telemetry: job.telemetry || {},
+    actionStats: job.actionStats || {},
     confirmationConsumed: Boolean(job.confirmationConsumedAt),
     confirmationActive: job.status === "awaiting_confirmation" && !job.confirmationConsumedAt,
     administratorEmail: job.administratorEmail || "",
@@ -392,6 +441,7 @@ function publicItem(row) {
     updatedVariantIds: row.updatedVariantIds || [],
     unchangedVariantIds: row.unchangedVariantIds || [],
     errorMessage: row.errorMessage || "",
+    telemetry: row.telemetry || {},
     startedAt: row.startedAt,
     finishedAt: row.finishedAt,
   };
@@ -430,7 +480,7 @@ function variantMutationIds(item, evidence = {}, verifiedIds = []) {
   return { updatedVariantIds, unchangedVariantIds };
 }
 
-async function recountJob(jobId) {
+async function computeJobCounts(jobId) {
   const match = { jobId: String(jobId) };
   const job = await GiniFullSyncJob.findById(jobId).lean();
   const rows = await GiniFullSyncItem.aggregate([{ $match: match }, { $group: { _id: "$status", count: { $sum: 1 } } }]);
@@ -485,6 +535,11 @@ async function recountJob(jobId) {
     requiresRevalidationCount: counts.requires_revalidation || 0,
     verifiedSuccessCount: counts.verified_success || 0,
   };
+  return patch;
+}
+
+async function recountJob(jobId) {
+  const patch = await computeJobCounts(jobId);
   await GiniFullSyncJob.updateOne({ _id: jobId }, { $set: patch });
   return patch;
 }
@@ -518,6 +573,16 @@ async function assertPreviewAvailableForExecution(previewJob) {
   }
 }
 
+function eligiblePreviewFilter(previewJob, extra = {}) {
+  return {
+    ...resultFilter(previewJob, extra.filters || {}),
+    proposedAction: extra.proposedAction || { $in: ELIGIBLE_ACTIONS },
+    stale: { $ne: true },
+    evaluationFailed: { $ne: true },
+    remoteComplete: true,
+  };
+}
+
 async function resolveSelection(merchant, input = {}) {
   const previewJob = await latestPreviewJob(merchant.merchantId, input.previewJobId);
   if (!previewIsUsable(previewJob) && input.selectionMode !== "selected") {
@@ -525,37 +590,56 @@ async function resolveSelection(merchant, input = {}) {
   }
   const mode = String(input.selectionMode || "selected");
   const filters = input.filters || {};
+  const config = await loadConfig(merchant.merchantId);
+  const batchLimit = configuredBatchLimit(config);
   let rows = [];
   if (mode === "selected") {
     const ids = [...new Set((input.productIds || []).map((id) => String(id || "").trim()).filter(Boolean))];
     if (!ids.length) fail("Select at least one eligible product.", 400, "empty_selection");
+    if (ids.length > batchLimit) {
+      fail(
+        `The current live-test limit is ${batchLimit} parent products. Select a smaller batch. Increasing the limit requires a separate administrator-approved configuration change.`,
+        409,
+        "batch_limit"
+      );
+    }
     rows = await GiniFullSyncPreviewResult.find({
       merchantId: merchant.merchantId,
       jobId: String(previewJob._id),
       brownstoreProductId: { $in: ids },
-    }).lean();
+    })
+      .select(
+        "brownstoreProductId sku name productType proposedAction proposedPrice proposedStock remotePrice remoteStock remoteGiniId remoteVisibility proposedVisibility commissionPercentage variantPreview sourceFingerprint stale evaluationFailed remoteComplete"
+      )
+      .lean();
   } else if (mode === "page") {
     const page = Math.max(1, Number(input.page) || 1);
-    const limit = Math.min(PAGE_LIMIT_MAX, Math.max(1, Number(input.limit) || 25));
+    const limit = Math.min(PAGE_LIMIT_MAX, Math.max(1, Number(input.limit) || 25), batchLimit);
     rows = await GiniFullSyncPreviewResult.find(resultFilter(previewJob, filters))
       .sort({ skuNormalized: 1, brownstoreProductId: 1 })
       .skip((page - 1) * limit)
       .limit(limit)
       .lean();
-  } else if (mode === "ready_to_create") {
-    rows = await GiniFullSyncPreviewResult.find({
-      ...resultFilter(previewJob, filters),
-      proposedAction: "READY_TO_CREATE_SIMPLE",
-    }).lean();
-  } else if (mode === "ready_to_update") {
-    rows = await GiniFullSyncPreviewResult.find({
-      ...resultFilter(previewJob, filters),
-      proposedAction: { $in: ["READY_TO_UPDATE_SIMPLE", ...UPDATE_VARIANT_ACTIONS] },
-    }).lean();
-  } else if (mode === "filters") {
-    rows = await GiniFullSyncPreviewResult.find(resultFilter(previewJob, filters)).lean();
   } else {
-    rows = await GiniFullSyncPreviewResult.find(resultFilter(previewJob, filters)).lean();
+    const extra =
+      mode === "ready_to_create"
+        ? { filters, proposedAction: "READY_TO_CREATE_SIMPLE" }
+        : mode === "ready_to_update"
+          ? { filters, proposedAction: { $in: ["READY_TO_UPDATE_SIMPLE", ...UPDATE_VARIANT_ACTIONS] } }
+          : { filters };
+    const eligibleFilter = eligiblePreviewFilter(previewJob, extra);
+    const eligibleCount = await GiniFullSyncPreviewResult.countDocuments(eligibleFilter);
+    if (eligibleCount > batchLimit) {
+      fail(
+        `The current live-test limit is ${batchLimit} parent products. Select a smaller batch. Increasing the limit requires a separate administrator-approved configuration change.`,
+        409,
+        "batch_limit"
+      );
+    }
+    rows = await GiniFullSyncPreviewResult.find(eligibleFilter)
+      .sort({ skuNormalized: 1, brownstoreProductId: 1 })
+      .limit(batchLimit)
+      .lean();
   }
 
   const eligible = [];
@@ -570,9 +654,8 @@ async function resolveSelection(merchant, input = {}) {
   return { previewJob, mode, filters, rows, eligible, excluded };
 }
 
-async function assertBatchLimit(merchantId, count) {
-  const config = await loadConfig(merchantId);
-  const limit = Math.max(1, Number(config.maxParentProducts) || DEFAULT_BATCH_LIMIT);
+async function assertBatchLimit(merchantId, count, frozenLimit = null) {
+  const limit = frozenLimit != null ? normalizeBatchLimit(frozenLimit, DEFAULT_BATCH_LIMIT) : configuredBatchLimit(await loadConfig(merchantId));
   if (count > limit) {
     fail(
       `The current live-test limit is ${limit} parent products. Select a smaller batch. Increasing the limit requires a separate administrator-approved configuration change.`,
@@ -583,14 +666,37 @@ async function assertBatchLimit(merchantId, count) {
   return limit;
 }
 
+function assertUniqueOutboundSkus(rows) {
+  const seen = new Map();
+  for (const row of rows) {
+    const productId = String(row.brownstoreProductId || "");
+    const keys = [
+      normalizeGiniSku(row.sku),
+      ...((row.variantSkus || row.variantPreview?.rows || []).map((item) =>
+        normalizeGiniSku(typeof item === "string" ? item : item?.approvedSku || item?.sku)
+      ) || []),
+    ].filter(Boolean);
+    for (const key of keys) {
+      const owner = seen.get(key);
+      if (owner && owner !== productId) {
+        fail("This batch contains conflicting outbound SKUs. Conflicting candidates were blocked before execution.", 409, "duplicate_batch_sku");
+      }
+      seen.set(key, productId);
+    }
+  }
+}
+
 export async function getGiniFullSyncPreflight() {
   const merchant = await currentMerchant();
-  const config = await loadConfig(merchant.merchantId);
+  const config = await loadConfigReadOnly(merchant.merchantId);
   const backup = await evaluateGiniBackupPreflight(merchant.merchantId);
   return {
     merchant,
-    batchLimit: config.maxParentProducts || DEFAULT_BATCH_LIMIT,
+    batchLimit: configuredBatchLimit(config),
+    allowedBatchSizes: [5, 10],
+    hardMaxBatchLimit: HARD_MAX_BATCH_LIMIT,
     concurrency: 1,
+    revision: configuredRevision(config),
     backup,
     backupSteps: BACKUP_ADMIN_STEPS,
     liveWritesAllowed: false,
@@ -603,25 +709,66 @@ export async function recordGiniFullSyncBackup(input = {}, administrator = {}) {
 }
 
 export async function updateGiniFullSyncBatchLimit(input = {}, administrator = {}) {
+  if (!administrator?.id && !administrator?.email) {
+    fail("Administrator authorization is required to change the batch limit.", 403, "unauthorized");
+  }
   if (input.confirm !== true) fail("Explicit administrator confirmation is required to change the batch limit.", 400, "confirmation_required");
   const merchant = await currentMerchant();
   const next = Number(input.maxParentProducts);
-  if (!Number.isInteger(next) || next < 1) fail("Provide a positive parent-product batch limit.", 400, "invalid_batch_limit");
-  const config = await loadConfig(merchant.merchantId);
-  if (next > (config.maxParentProducts || DEFAULT_BATCH_LIMIT) && input.acknowledgeIncrease !== true) {
-    fail("Increasing the batch limit requires a separate administrator-approved configuration change.", 400, "limit_increase_required");
+  if (!Number.isInteger(next) || next < 1) fail("Provide a supported parent-product batch limit.", 400, "invalid_batch_limit");
+  if (next > HARD_MAX_BATCH_LIMIT) fail("The batch limit cannot exceed 10 parent products.", 400, "batch_limit_too_high");
+  if (!isAllowedBatchSize(next)) fail("Allowed batch sizes for this phase are 5 and 10.", 400, "invalid_batch_limit");
+  if (input.revision == null || input.revision === "") {
+    fail("The current batch configuration revision is required. Reload and try again.", 409, "revision_required");
   }
-  await GiniFullSyncConfig.updateOne(
-    { merchantId: merchant.merchantId },
+  const expectedRevision = Number(input.revision);
+  if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
+    fail("The batch configuration changed concurrently. Reload and try again.", 409, "config_conflict");
+  }
+  const active = await GiniFullSyncJob.findOne({
+    merchantId: merchant.merchantId,
+    status: { $in: ACTIVE_JOB_STATUSES },
+  }).lean();
+  if (active) fail("Batch settings cannot change while a Gini sync job is active.", 409, "sync_running");
+  const existing = await GiniFullSyncConfig.findOne({ merchantId: merchant.merchantId }).lean();
+  const config = existing || {
+    merchantId: merchant.merchantId,
+    maxParentProducts: DEFAULT_BATCH_LIMIT,
+    concurrency: 1,
+    revision: 1,
+  };
+  const current = configuredBatchLimit(config);
+  const currentRevision = configuredRevision(config);
+  if (expectedRevision !== currentRevision) {
+    fail("The batch configuration changed concurrently. Reload and try again.", 409, "config_conflict");
+  }
+  if (next > current) {
+    if (input.acknowledgeIncrease !== true) {
+      fail("Increasing the batch limit requires a separate administrator-approved configuration change.", 400, "limit_increase_required");
+    }
+    if (!String(input.reason || "").trim()) {
+      fail("Provide a reason before increasing the batch limit.", 400, "reason_required");
+    }
+  }
+  if (next === current && Number(config.concurrency || 1) === 1) {
+    return getGiniFullSyncPreflight();
+  }
+  if (!existing) await loadConfig(merchant.merchantId);
+  const updated = await GiniFullSyncConfig.findOneAndUpdate(
+    revisionMatchFilter(merchant.merchantId, expectedRevision),
     {
       $set: {
         maxParentProducts: next,
+        concurrency: 1,
+        revision: expectedRevision + 1,
         lastLimitChangeAt: new Date(),
         lastLimitChangedBy: String(administrator.email || administrator.id || ""),
         lastLimitChangeReason: String(input.reason || "administrator_configuration_change"),
       },
-    }
+    },
+    { new: true }
   );
+  if (!updated) fail("The batch configuration changed concurrently. Reload and try again.", 409, "config_conflict");
   return getGiniFullSyncPreflight();
 }
 
@@ -697,6 +844,8 @@ export async function prepareGiniFullSync(input = {}, administrator = {}) {
 
   const resolved = await resolveSelection(merchant, input);
   await assertPreviewAvailableForExecution(resolved.previewJob);
+  const previewContext = await loadPreviewContext(merchant.merchantId, { liveDuplicateGroups: true });
+  assertPreviewStampsCurrent(resolved.previewJob, previewContext);
   const identityIds = resolved.eligible.map((row) => String(row.brownstoreProductId));
   const identities = identityIds.length
     ? await GiniProductIdentity.find({ merchantId: merchant.merchantId, brownstoreProductId: { $in: identityIds } }).lean()
@@ -715,6 +864,7 @@ export async function prepareGiniFullSync(input = {}, administrator = {}) {
   if (!resolved.eligible.length) fail("No eligible products were selected for execution.", 409, "no_eligible_products");
   const batchLimit = await assertBatchLimit(merchant.merchantId, resolved.eligible.length);
   const manifest = resolved.eligible.map(manifestEntry);
+  assertUniqueOutboundSkus(manifest);
   const manifestFingerprint = fingerprintOf(manifest.map((row) => row.payloadFingerprint));
   const warnings = [];
   if (manifest.some((row) => row.noRuleApplies)) warnings.push("zero_commission_products");
@@ -743,6 +893,9 @@ export async function prepareGiniFullSync(input = {}, administrator = {}) {
     zeroCommissionCount: manifest.filter((row) => row.noRuleApplies).length,
     pendingCount: manifest.length,
     batchLimit,
+    frozenConcurrency: 1,
+    mappingRevisionStamp: previewContext.mappingRevisionStamp,
+    commissionRevisionStamp: previewContext.commissionRevisionStamp,
     administratorId: String(administrator.id || ""),
     administratorEmail: String(administrator.email || ""),
     warnings,
@@ -843,8 +996,7 @@ export async function restoreGiniFullSyncConfirmation(jobId, administrator = {})
   confirmation.administratorEmail = String(administrator.email || confirmation.administratorEmail || "");
   await confirmation.save();
   const backup = await evaluateGiniBackupPreflight(merchant.merchantId);
-  const config = await loadConfig(merchant.merchantId);
-  const batchLimit = Math.max(1, Number(config?.maxParentProducts) || DEFAULT_BATCH_LIMIT);
+  const batchLimit = job.batchLimit || DEFAULT_BATCH_LIMIT;
   return {
     job: publicJob(job),
     confirmationToken: token,
@@ -918,7 +1070,11 @@ export async function confirmGiniFullSync(input = {}, administrator = {}) {
   await assertApprovedValuesUnchanged(job, confirmation);
   const backup = await evaluateGiniBackupPreflight(merchant.merchantId);
   if (!backup.ok) fail(backup.message, 409, backup.blocker);
-  await assertBatchLimit(merchant.merchantId, job.selectedCount);
+  await assertBatchLimit(merchant.merchantId, job.selectedCount, job.batchLimit);
+  if (Number(job.frozenConcurrency || 1) !== 1) fail("Write concurrency must remain 1.", 409, "invalid_concurrency");
+  const previewJob = await GiniFullSyncPreviewJob.findById(job.previewJobId).lean();
+  const previewContext = await loadPreviewContext(merchant.merchantId, { liveDuplicateGroups: true });
+  assertPreviewStampsCurrent(previewJob, previewContext);
 
   const consumed = await GiniFullSyncConfirmation.findOneAndUpdate(
     { _id: confirmation._id, consumedAt: null },
@@ -975,7 +1131,7 @@ async function acquireWorkerLock(merchantId, jobId, workerId) {
 
 async function heartbeatWorker(merchantId, workerId) {
   const updated = await GiniFullSyncWorkerLock.findOneAndUpdate(
-    { merchantId, workerId },
+    { merchantId, workerId, expiresAt: { $gt: new Date() } },
     { $set: { heartbeatAt: new Date(), expiresAt: new Date(Date.now() + WORKER_LOCK_MS) } },
     { new: true }
   );
@@ -996,6 +1152,7 @@ function systemicError(err) {
       "merchant_mismatch",
       "not_connected",
       "lost_worker_ownership",
+      "lost_lock_ownership",
       "rate_limited",
       "invalid_signature",
       "invalid_client_id",
@@ -1009,29 +1166,11 @@ function systemicError(err) {
   );
 }
 
-async function persistIdentityIfSafe(merchantId, productId, remoteId, sku, attemptId) {
-  if (!remoteId || !productId) return;
-  const byProduct = await GiniProductIdentity.findOne({ merchantId, brownstoreProductId: productId }).lean();
-  const byRemote = await GiniProductIdentity.findOne({ merchantId, giniProductId: String(remoteId) }).lean();
-  if (byProduct && String(byProduct.giniProductId) !== String(remoteId)) return;
-  if (byRemote && String(byRemote.brownstoreProductId) !== String(productId)) return;
-  await GiniProductIdentity.findOneAndUpdate(
-    { merchantId, brownstoreProductId: productId },
-    {
-      merchantId,
-      brownstoreProductId: productId,
-      giniProductId: String(remoteId),
-      sku,
-      createdByAttemptId: attemptId || byProduct?.createdByAttemptId || "",
-    },
-    { upsert: true }
-  );
-}
-
 async function revalidateItem(item, merchant, credentials, context) {
   if (!merchant.connected) fail("Merchant connection is not valid.", 409, "not_connected");
   const product = await Product.findById(item.brownstoreProductId).select(PRODUCT_SELECT).lean();
   if (!product) return { ok: false, status: "blocked", reason: "missing_product" };
+  const localStarted = Date.now();
   const local = evaluateLocalReadiness(product, context);
   const freshness = currentFreshness(product, context, {
     sourceFingerprint: item.sourceFingerprint,
@@ -1040,34 +1179,109 @@ async function revalidateItem(item, merchant, credentials, context) {
     collectionMappingRevision: context.mappingRevisionStamp,
     commissionRuleState: context.commissionRevisionStamp,
   });
+  const localValidationMs = Date.now() - localStarted;
+  const remoteStarted = Date.now();
   const remote = await verifyRemoteIdentity({ result: local, credentials, context });
-  if (remote.lookupFailed) return { ok: false, status: "requires_revalidation", reason: "failed_remote_lookup" };
-  if (freshness.stale) return { ok: false, status: "requires_revalidation", reason: "stale_source_or_mapping" };
+  const remoteVerificationMs = Date.now() - remoteStarted;
+  if (remote.lookupFailed) {
+    return { ok: false, status: "requires_revalidation", reason: "failed_remote_lookup", localValidationMs, remoteVerificationMs };
+  }
+  if (freshness.stale) {
+    return { ok: false, status: "requires_revalidation", reason: "stale_source_or_mapping", localValidationMs, remoteVerificationMs };
+  }
   if (remote.proposedAction !== item.requestedAction) {
     if (item.requestedAction === "READY_TO_CREATE_SIMPLE" && remote.proposedAction === "READY_TO_UPDATE_SIMPLE") {
-      return { ok: false, status: "requires_revalidation", reason: "create_target_already_exists" };
+      return { ok: false, status: "requires_revalidation", reason: "create_target_already_exists", localValidationMs, remoteVerificationMs };
     }
     if (item.requestedAction === "READY_TO_UPDATE_SIMPLE" && String(remote.proposedAction).startsWith("READY_TO_CREATE")) {
-      return { ok: false, status: "requires_revalidation", reason: "update_target_missing" };
+      return { ok: false, status: "requires_revalidation", reason: "update_target_missing", localValidationMs, remoteVerificationMs };
     }
     if (
       remote.proposedAction === "UP_TO_DATE" &&
       (item.requestedAction === "READY_TO_UPDATE_SIMPLE" || isUpdateVariantAction(item.requestedAction))
     ) {
-      return { ok: true, alreadyMatches: true, local, remote, product };
+      return { ok: true, alreadyMatches: true, local, remote, product, localValidationMs, remoteVerificationMs };
     }
-    return { ok: false, status: "requires_revalidation", reason: `action_changed:${remote.proposedAction}` };
+    return {
+      ok: false,
+      status: "requires_revalidation",
+      reason: `action_changed:${remote.proposedAction}`,
+      localValidationMs,
+      remoteVerificationMs,
+    };
   }
   if (Number(local.proposedPrice) !== Number(item.approvedPrice) || Number(local.proposedStock) !== Number(item.approvedStock)) {
-    return { ok: false, status: "requires_revalidation", reason: "approved_price_or_stock_changed" };
+    return { ok: false, status: "requires_revalidation", reason: "approved_price_or_stock_changed", localValidationMs, remoteVerificationMs };
   }
   if (item.remoteGiniId && remote.remoteGiniId && String(item.remoteGiniId) !== String(remote.remoteGiniId)) {
-    return { ok: false, status: "requires_revalidation", reason: "remote_identity_changed" };
+    return { ok: false, status: "requires_revalidation", reason: "remote_identity_changed", localValidationMs, remoteVerificationMs };
   }
   if (!ELIGIBLE_ACTIONS.includes(remote.proposedAction)) {
-    return { ok: false, status: remote.proposedAction === "BLOCKED" ? "blocked" : "requires_revalidation", reason: remote.primaryBlocker || remote.proposedAction };
+    return {
+      ok: false,
+      status: remote.proposedAction === "BLOCKED" ? "blocked" : "requires_revalidation",
+      reason: remote.primaryBlocker || remote.proposedAction,
+      localValidationMs,
+      remoteVerificationMs,
+    };
   }
-  return { ok: true, alreadyMatches: false, local, remote, product };
+  return { ok: true, alreadyMatches: false, local, remote, product, localValidationMs, remoteVerificationMs };
+}
+
+function itemTelemetrySnapshot({ startedAt, contextLoadMs, localValidationMs, remoteVerificationMs, executeMs, api }) {
+  const telemetry = api || {};
+  return {
+    totalItemDurationMs: Date.now() - startedAt,
+    localValidationDurationMs: localValidationMs || 0,
+    databaseContextLoadingDurationMs: contextLoadMs || 0,
+    remoteVerificationDurationMs: remoteVerificationMs || 0,
+    imageDownloadAndPreparationDurationMs: telemetry.imageDownloadMs || 0,
+    apiRequestCount: telemetry.apiRequestCount || 0,
+    apiDurationMs: telemetry.apiDurationMs || 0,
+    readRequestCount: telemetry.readRequestCount || 0,
+    writeRequestCount: telemetry.writeRequestCount || 0,
+    retryCount: telemetry.retryCount || 0,
+    rateLimitCount: telemetry.rateLimitCount || 0,
+    retryAfterEvents: telemetry.retryAfterEvents || [],
+    readbackVerificationDurationMs: telemetry.readbackDurationMs || executeMs || 0,
+    lastRateLimitRemaining: telemetry.lastRateLimitRemaining || "",
+  };
+}
+
+async function persistItemTelemetry(job, item, telemetry, status) {
+  await GiniFullSyncItem.updateOne({ _id: item._id }, { $set: { telemetry } });
+  const live = await GiniFullSyncJob.findById(job._id).lean();
+  const previous = live?.telemetry || {};
+  const itemCount = Number(previous.itemCount || 0) + 1;
+  const totalItemDurationMs = Number(previous.totalItemDurationMs || 0) + Number(telemetry.totalItemDurationMs || 0);
+  const actionStats = { ...(live?.actionStats || {}) };
+  const action = String(item.requestedAction || "unknown");
+  const bucket = actionStats[action] || { success: 0, failure: 0 };
+  if (status === "verified_success" || status === "skipped") bucket.success += 1;
+  else bucket.failure += 1;
+  actionStats[action] = bucket;
+  await GiniFullSyncJob.updateOne(
+    { _id: job._id },
+    {
+      $set: {
+        actionStats,
+        telemetry: {
+          itemCount,
+          totalItemDurationMs,
+          averageItemDurationMs: Math.round(totalItemDurationMs / itemCount),
+          apiRequestCount: Number(previous.apiRequestCount || 0) + Number(telemetry.apiRequestCount || 0),
+          readRequestCount: Number(previous.readRequestCount || 0) + Number(telemetry.readRequestCount || 0),
+          writeRequestCount: Number(previous.writeRequestCount || 0) + Number(telemetry.writeRequestCount || 0),
+          retryCount: Number(previous.retryCount || 0) + Number(telemetry.retryCount || 0),
+          rateLimitCount: Number(previous.rateLimitCount || 0) + Number(telemetry.rateLimitCount || 0),
+          lastRateLimitRemaining: telemetry.lastRateLimitRemaining || previous.lastRateLimitRemaining || "",
+          imageDownloadAndPreparationDurationMs:
+            Number(previous.imageDownloadAndPreparationDurationMs || 0) +
+            Number(telemetry.imageDownloadAndPreparationDurationMs || 0),
+        },
+      },
+    }
+  );
 }
 
 function syncOneMode(action) {
@@ -1255,6 +1469,19 @@ function mapSyncOneResult(item, executed) {
 
 async function processItem(job, item, merchant, administrator) {
   const lockOwner = `full_sync:${job._id}`;
+  const startedAt = Date.now();
+  startGiniTelemetry();
+  let contextLoadMs = 0;
+  let localValidationMs = 0;
+  let remoteVerificationMs = 0;
+  let executeMs = 0;
+  const heartbeat = startGiniLockHeartbeat({
+    renewWorker: () => heartbeatWorker(merchant.merchantId, job.workerId),
+    merchantId: merchant.merchantId,
+    brownstoreProductId: item.brownstoreProductId,
+    owner: lockOwner,
+    sku: String(item.requestedAction || "").startsWith("READY_TO_CREATE") ? item.sku : "",
+  });
   try {
     await acquireGiniProductWriteLock({
       merchantId: merchant.merchantId,
@@ -1268,8 +1495,13 @@ async function processItem(job, item, merchant, administrator) {
       { $set: { status: "validating", startedAt: item.startedAt || new Date() }, $inc: { attempts: 1 } }
     );
     const credentials = await resolveGiniCredentials();
+    const contextStarted = Date.now();
     const context = await loadPreviewContext(merchant.merchantId, { liveDuplicateGroups: true });
+    contextLoadMs = Date.now() - contextStarted;
+    await heartbeat.assertOwned();
     const checked = await revalidateItem(item, merchant, credentials, context);
+    localValidationMs = checked.localValidationMs || 0;
+    remoteVerificationMs = checked.remoteVerificationMs || 0;
     if (!checked.ok) {
       await GiniFullSyncItem.updateOne(
         { _id: item._id },
@@ -1323,7 +1555,11 @@ async function processItem(job, item, merchant, administrator) {
       return { isolated: true };
     }
 
+    await heartbeat.assertOwned();
+    const executeStarted = Date.now();
     const executed = await executeApprovedAction(item, administrator, lockOwner, String(job._id));
+    executeMs = Date.now() - executeStarted;
+    await heartbeat.assertOwned();
     if (executed.status) {
       await GiniFullSyncItem.updateOne(
         { _id: item._id },
@@ -1383,6 +1619,20 @@ async function processItem(job, item, merchant, administrator) {
       err.code
     );
     const blocked = ["duplicate_sku_conflict", "concurrent_write", "concurrent_create", "concurrent_update"].includes(err.code);
+    if (heartbeat.lostOwnership() || err?.code === "lost_lock_ownership" || err?.code === "lost_worker_ownership") {
+      await GiniFullSyncItem.updateOne(
+        { _id: item._id },
+        {
+          $set: {
+            status: "reconciliation_required",
+            reason: "lost_lock_ownership",
+            errorMessage: "Lock ownership was lost. Further writes stopped until the in-flight result is reconciled.",
+            finishedAt: new Date(),
+          },
+        }
+      );
+      throw err?.code ? err : Object.assign(new Error("Gini lock ownership was lost."), { code: "lost_lock_ownership" });
+    }
     const liveItem = await GiniFullSyncItem.findById(item._id).lean();
     let attemptId = err.syncOneAttemptId || liveItem?.syncOneAttemptId || item.syncOneAttemptId || "";
     const previewId = err.syncOnePreviewId || liveItem?.syncOnePreviewId || item.syncOnePreviewId || "";
@@ -1414,6 +1664,18 @@ async function processItem(job, item, merchant, administrator) {
     if (systemic) throw err;
     return { isolated: true };
   } finally {
+    heartbeat.stop();
+    const api = stopGiniTelemetry();
+    const liveItem = await GiniFullSyncItem.findById(item._id).lean();
+    const telemetry = itemTelemetrySnapshot({
+      startedAt,
+      contextLoadMs,
+      localValidationMs,
+      remoteVerificationMs,
+      executeMs,
+      api,
+    });
+    await persistItemTelemetry(job, item, telemetry, liveItem?.status || "");
     await releaseGiniProductWriteLock({
       merchantId: merchant.merchantId,
       brownstoreProductId: item.brownstoreProductId,
@@ -1631,9 +1893,26 @@ async function runJob(jobId) {
       try {
         await processItem(live, next, merchant, administrator);
         consecutiveSystemic = 0;
+        const afterItem = await GiniFullSyncJob.findById(jobId).lean();
+        const remaining = Number(afterItem?.telemetry?.lastRateLimitRemaining);
+        if (afterItem?.telemetry?.lastRateLimitRemaining !== "" && Number.isFinite(remaining) && remaining <= 2) {
+          await touchJob(jobId, { status: "paused", lastError: "Paused because the remaining Gini rate limit is low." });
+          await recountJob(jobId);
+          return;
+        }
       } catch (err) {
         if (["concurrent_write", "concurrent_create", "concurrent_update"].includes(err?.code)) {
           consecutiveSystemic = 0;
+        } else if (err?.code === "rate_limited" || Number(err?.httpStatus) === 429) {
+          await touchJob(jobId, {
+            status: "paused",
+            lastError: sanitizeGiniText(err.message || "Paused after a Gini rate-limit response."),
+          });
+          await recountJob(jobId);
+          return;
+        } else if (err?.code === "lost_lock_ownership" || err?.code === "lost_worker_ownership") {
+          await finishJob(jobId, "interrupted", sanitizeGiniText(err.message || "Lock ownership was lost."));
+          return;
         } else {
           consecutiveSystemic += 1;
           if (systemicError(err) || consecutiveSystemic >= SYSTEMIC_FAILURE_LIMIT) {
@@ -1684,7 +1963,7 @@ export async function getGiniFullSyncStatus(jobId = "") {
     ? await GiniFullSyncJob.findOne({ _id: jobId, merchantId: merchant.merchantId }).lean()
     : await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, source: { $ne: "changed" } }).sort({ createdAt: -1 }).lean();
   if (!job) return publicJob(null, { merchantId: merchant.merchantId, merchantName: merchant.merchantName });
-  const counts = await recountJob(String(job._id));
+  const counts = await computeJobCounts(String(job._id));
   const preflight = await getGiniFullSyncPreflight();
   return publicJob(
     { ...job, ...counts },
@@ -1721,8 +2000,10 @@ export async function listGiniFullSyncItems(query = {}) {
   };
 }
 
-function syncSourceFilter(source) {
-  return source === "changed" ? { source: "changed" } : { source: { $ne: "changed" } };
+function syncSourceFilter(source, previewJobId = "") {
+  const filter = source === "changed" ? { source: "changed" } : { source: { $ne: "changed" } };
+  if (source === "changed" && previewJobId) filter.previewJobId = String(previewJobId);
+  return filter;
 }
 
 export async function pauseGiniFullSync(options = {}) {
@@ -1730,10 +2011,13 @@ export async function pauseGiniFullSync(options = {}) {
   const job = await GiniFullSyncJob.findOne({
     merchantId: merchant.merchantId,
     status: { $in: ["queued", "running"] },
-    ...syncSourceFilter(options.source),
+    ...syncSourceFilter(options.source, options.previewJobId),
   });
   if (!job) {
-    const latest = await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, ...syncSourceFilter(options.source) })
+    const latest = await GiniFullSyncJob.findOne({
+      merchantId: merchant.merchantId,
+      ...syncSourceFilter(options.source, options.previewJobId),
+    })
       .sort({ createdAt: -1 })
       .lean();
     if (latest && isTerminalJobStatus(latest.status)) {
@@ -1751,10 +2035,13 @@ export async function cancelGiniFullSync(options = {}) {
   const job = await GiniFullSyncJob.findOne({
     merchantId: merchant.merchantId,
     status: { $in: ["queued", "running", "paused", "interrupted", "awaiting_confirmation"] },
-    ...syncSourceFilter(options.source),
+    ...syncSourceFilter(options.source, options.previewJobId),
   });
   if (!job) {
-    const latest = await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, ...syncSourceFilter(options.source) })
+    const latest = await GiniFullSyncJob.findOne({
+      merchantId: merchant.merchantId,
+      ...syncSourceFilter(options.source, options.previewJobId),
+    })
       .sort({ createdAt: -1 })
       .lean();
     if (latest && isTerminalJobStatus(latest.status)) {
@@ -1787,7 +2074,7 @@ export async function resumeGiniFullSync(administrator = {}, options = {}) {
   const job = await GiniFullSyncJob.findOne({
     merchantId: merchant.merchantId,
     status: { $in: ["paused", "interrupted"] },
-    ...syncSourceFilter(options.source),
+    ...syncSourceFilter(options.source, options.previewJobId),
   });
   if (!job) fail("There is no paused or interrupted Full Sync to resume.", 409, "nothing_to_resume");
   if (isTerminalJobStatus(job.status)) {

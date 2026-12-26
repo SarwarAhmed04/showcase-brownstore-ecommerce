@@ -32,6 +32,7 @@ import { normalizeGiniSku, productDisplayName, vendorFromProduct } from "../util
 import { classifyProductShape, isSupportedVariantShape, productHasGenuineVariants } from "../utils/giniVariantPlan.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
+import { persistVerifiedSyncOneUpdate } from "./giniVerifiedPersistence.js";
 import {
   claimReadyGiniPreview,
   expireGiniPreviewAfterLookupFailure,
@@ -980,11 +981,14 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
         claimedPreview.status = attempt.requestStatus;
         await claimedPreview.save();
         preview.status = claimedPreview.status;
+        const persistence = await persistVerifiedUpdateBaseline(preview, attempt, "update_existing");
         return {
           status: attempt.requestStatus,
           verified: readback.ok,
           retried: false,
           remoteProductId: preview.remoteProductId,
+          persisted: persistence.persisted === true,
+          persistence,
           attempt: publicAttempt(attempt),
         };
       }
@@ -1042,11 +1046,14 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
     claimedPreview.status = attempt.requestStatus;
     await claimedPreview.save();
     preview.status = claimedPreview.status;
+    const persistence = await persistVerifiedUpdateBaseline(preview, attempt, "update_existing");
     return {
       status: attempt.requestStatus,
       verified: attempt.requestStatus === "verified_success",
       retried: false,
       remoteProductId: preview.remoteProductId,
+      persisted: persistence.persisted === true,
+      persistence,
       attempt: publicAttempt(attempt),
     };
   } catch (err) {
@@ -1068,6 +1075,20 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
       });
     }
   }
+}
+
+async function persistVerifiedUpdateBaseline(preview, attempt, action) {
+  if (attempt?.requestStatus !== "verified_success") {
+    return { persisted: false, reason: "not_verified" };
+  }
+  return persistVerifiedSyncOneUpdate({
+    merchantId: preview.merchantId,
+    productId: preview.brownstoreProductId,
+    remoteGiniId: preview.remoteProductId,
+    sku: preview.sku,
+    attemptId: String(attempt._id),
+    action,
+  });
 }
 
 function previewExpired(preview) {

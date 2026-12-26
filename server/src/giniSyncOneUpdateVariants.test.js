@@ -17,6 +17,7 @@ import { GiniVariantSku } from "./models/GiniVariantSku.js";
 import { GiniSyncOnePreview } from "./models/GiniSyncOnePreview.js";
 import { GiniSyncOneAttempt } from "./models/GiniSyncOneAttempt.js";
 import { GiniProductIdentity } from "./models/GiniProductIdentity.js";
+import { GiniSyncSnapshot } from "./models/GiniSyncSnapshot.js";
 import { GiniProductWriteLock } from "./models/GiniProductWriteLock.js";
 import { saveGiniConnection, testGiniConnection } from "./services/giniConnection.js";
 import { normalizeMultipartText, setGiniFetch, signGiniRequest } from "./services/giniClient.js";
@@ -388,6 +389,7 @@ describe("Gini existing color-only variant updates", { concurrency: 1, timeout: 
       GiniSyncOnePreview.deleteMany({}),
       GiniSyncOneAttempt.deleteMany({}),
       GiniProductIdentity.deleteMany({}),
+      GiniSyncSnapshot.deleteMany({}),
       GiniProductWriteLock.deleteMany({}),
     ]);
     await Partner.create([{ slug: "gini", name: "Gini", isActive: true }]);

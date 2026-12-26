@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
+import { recordGiniApiCall } from "../utils/giniSyncTelemetry.js";
 
 export const GINI_OFFICIAL_HOST = "https://merchant.gini.iq";
 export const GINI_SIGNATURE_VERSION = "2";
@@ -395,6 +396,13 @@ export async function giniRequest({
 
   const parsedBody = await parseResponse(response);
   const responseMs = Date.now() - started;
+  recordGiniApiCall({
+    method: verb,
+    durationMs: responseMs,
+    httpStatus: response.status,
+    rateLimitRemaining: headerValue(response, "x-ratelimit-remaining"),
+    retryAfter: headerValue(response, "retry-after"),
+  });
   if (response.status >= 200 && response.status < 300) {
     return {
       ok: true,
@@ -652,6 +660,13 @@ export async function giniMultipartRequest({
 
   const parsedBody = await parseResponse(response);
   const responseMs = Date.now() - started;
+  recordGiniApiCall({
+    method: verb,
+    durationMs: responseMs,
+    httpStatus: response.status,
+    rateLimitRemaining: headerValue(response, "x-ratelimit-remaining"),
+    retryAfter: headerValue(response, "retry-after"),
+  });
   if (response.status >= 200 && response.status < 300) {
     return {
       ok: true,

@@ -1,3 +1,5 @@
+import { recordGiniRetry } from "./giniSyncTelemetry.js";
+
 const MAX_READ_RETRIES = 3;
 const MAX_WAIT_MS = 30000;
 const BASE_BACKOFF_MS = 400;
@@ -117,6 +119,7 @@ export async function withGiniReadRetry(fn, { maxRetries = MAX_READ_RETRIES, max
       if (!isRetryableGiniRead(err) || attempt > maxRetries || waitMs > maxWaitMs) {
         throw err;
       }
+      recordGiniRetry();
       await sleepImpl(waitMs);
     }
   }

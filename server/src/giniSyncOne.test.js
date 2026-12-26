@@ -19,6 +19,8 @@ import { GiniCatalogAuditJob } from "./models/GiniCatalogAuditJob.js";
 import { GiniCatalogAuditProduct } from "./models/GiniCatalogAuditProduct.js";
 import { GiniSyncOnePreview } from "./models/GiniSyncOnePreview.js";
 import { GiniSyncOneAttempt } from "./models/GiniSyncOneAttempt.js";
+import { GiniProductIdentity } from "./models/GiniProductIdentity.js";
+import { GiniSyncSnapshot } from "./models/GiniSyncSnapshot.js";
 import { saveGiniConnection, testGiniConnection } from "./services/giniConnection.js";
 import { setGiniFetch } from "./services/giniClient.js";
 import { setGiniImageFetch } from "./utils/giniImageDownload.js";
@@ -267,6 +269,8 @@ describe("Gini sync one product", { concurrency: 1, timeout: 120000 }, () => {
       GiniCatalogAuditProduct.deleteMany({}),
       GiniSyncOnePreview.deleteMany({}),
       GiniSyncOneAttempt.deleteMany({}),
+      GiniProductIdentity.deleteMany({}),
+      GiniSyncSnapshot.deleteMany({}),
     ]);
     await Partner.create([
       { slug: "gini", name: "Gini", isActive: true },

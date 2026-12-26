@@ -1,7 +1,17 @@
 import { GiniClientError } from "./giniClient.js";
 import { GiniProductWriteLock } from "../models/GiniProductWriteLock.js";
 
-const LOCK_MS = 5 * 60 * 1000;
+const DEFAULT_LOCK_MS = 5 * 60 * 1000;
+let LOCK_MS = DEFAULT_LOCK_MS;
+
+export function setGiniProductWriteLockMs(value) {
+  const next = Number(value);
+  LOCK_MS = Number.isFinite(next) && next > 0 ? next : DEFAULT_LOCK_MS;
+}
+
+export function giniProductWriteLockMs() {
+  return LOCK_MS;
+}
 
 function fail(message, status = 409, code = "") {
   throw new GiniClientError(message, { status, code });
@@ -56,6 +66,27 @@ export async function acquireGiniProductWriteLock({
     }
     throw err;
   }
+}
+
+export async function heartbeatGiniProductWriteLock({ merchantId, brownstoreProductId, owner } = {}) {
+  const merchant = String(merchantId || "").trim();
+  const productId = String(brownstoreProductId || "").trim();
+  const lockOwner = String(owner || "").trim();
+  if (!merchant || !productId || !lockOwner) {
+    fail("Product write lock ownership was lost.", 409, "lost_lock_ownership");
+  }
+  const updated = await GiniProductWriteLock.findOneAndUpdate(
+    {
+      merchantId: merchant,
+      brownstoreProductId: productId,
+      owner: lockOwner,
+      expiresAt: { $gt: new Date() },
+    },
+    { $set: { expiresAt: new Date(Date.now() + LOCK_MS) } },
+    { new: true }
+  );
+  if (!updated) fail("Product write lock ownership was lost.", 409, "lost_lock_ownership");
+  return updated;
 }
 
 export async function releaseGiniProductWriteLock({ merchantId, brownstoreProductId, owner } = {}) {

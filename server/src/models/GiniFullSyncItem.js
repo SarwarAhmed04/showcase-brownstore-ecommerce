@@ -60,6 +60,7 @@ const giniFullSyncItemSchema = new mongoose.Schema(
     unchangedVariantIds: { type: [String], default: undefined },
     verificationEvidence: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
     errorMessage: { type: String, default: "" },
+    telemetry: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
     startedAt: { type: Date, default: null },
     finishedAt: { type: Date, default: null },
   },

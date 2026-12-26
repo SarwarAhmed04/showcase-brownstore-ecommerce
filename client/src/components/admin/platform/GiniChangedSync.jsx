@@ -22,6 +22,19 @@ function formatWhen(value) {
   return date.toLocaleString();
 }
 
+function previewStageLabel(t, preview) {
+  const stage = preview?.stage || "";
+  if (stage === "fetching_catalog") return t.giniStageFetchingCatalog;
+  if (stage === "comparing_products" || stage === "local_evaluation" || stage === "local_readiness_completed") {
+    return t.giniStageComparingProducts;
+  }
+  if (stage === "verifying_exceptions" || stage === "remote_verification_running" || stage === "remote_verification_pending") {
+    return t.giniStageVerifyingExceptions;
+  }
+  if (stage === "completed" || preview?.status === "completed") return t.giniStageCompleted;
+  return stage || "—";
+}
+
 function formatElapsed(ms) {
   const total = Math.max(0, Math.floor(Number(ms) || 0) / 1000);
   const hours = Math.floor(total / 3600);
@@ -83,7 +96,7 @@ export default function GiniChangedSync({ t }) {
   const batchProgress = status?.batchProgress || {};
   const jobActive = ["awaiting_confirmation", "queued", "running", "paused", "cancel_requested", "interrupted"].includes(job.status);
   const canStartFirstBatch = previewReady && !jobActive && !(batchProgress.completedBatches > 0);
-  const canStartNextBatch = Boolean(batchProgress.canStartNextBatch) && !busy;
+  const canStartNextBatch = previewReady && Boolean(batchProgress.canStartNextBatch) && !busy;
   const confirmationJob = prepared?.job?.status === "awaiting_confirmation" ? prepared.job : job;
   const previewRows = prepared?.preview?.products || job.manifest || [];
   const confirmationConsumed = Boolean(confirmationJob?.confirmationConsumed || prepared?.confirmationConsumed);
@@ -248,9 +261,30 @@ export default function GiniChangedSync({ t }) {
           </button>
         </div>
         {error ? <p className="mt-3 text-sm text-red-700">{error}</p> : null}
+        <p className="mt-4 text-sm font-semibold text-brown">
+          {t.giniPreviewStage}: {previewStageLabel(t, preview)}
+        </p>
+        <p className="mt-1 text-sm text-brown/55">
+          {t.giniCatalogPages}: {preview.catalogPage || 0} / {preview.catalogLastPage || 0} · {t.giniCatalogProducts}:{" "}
+          {preview.catalogUniqueCount || 0} / {preview.catalogRemoteTotal || 0}
+          {preview.catalogComplete ? ` · ${t.giniCatalogComplete}` : preview.catalogSnapshotId ? ` · ${t.giniCatalogIncomplete}` : ""}
+        </p>
+        {preview.catalogFailedPage || (preview.catalogFailedPages || []).length ? (
+          <p className="mt-1 text-sm text-red-700">
+            {t.giniCatalogFailedPage}: {preview.catalogFailedPage || (preview.catalogFailedPages || []).join(", ")}
+            {preview.catalogErrorClassification ? ` · ${preview.catalogErrorClassification}` : ""}
+            {preview.catalogFailedPage || preview.catalogHttpStatus ? ` · HTTP ${preview.catalogHttpStatus || 0}` : ""}
+            {preview.catalogRetryCount ? ` · ${t.giniCatalogRetryCount}: ${preview.catalogRetryCount}` : ""}
+            {preview.lastError ? ` · ${preview.lastError}` : ""}
+          </p>
+        ) : preview.lastError ? (
+          <p className="mt-1 text-sm text-red-700">{preview.lastError}</p>
+        ) : null}
+        {preview.catalogNeedsFreshFetch ? <p className="mt-1 text-sm text-red-700">{t.giniCatalogFreshFetchRequired}</p> : null}
         <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Stat label={t.giniProcessedProducts} value={`${preview.processedCount || 0} / ${preview.totalCount || 0}`} />
           <Stat label={t.giniElapsedTime} value={formatElapsed(preview.elapsedMs)} />
+          <Stat label={t.giniEstimatedRemaining} value={formatElapsed(preview.estimatedRemainingMs)} />
           <Stat label={t.giniChangedProducts} value={preview.changedCount || 0} />
           <Stat label={t.giniReadyCreateSimple} value={counts.READY_TO_CREATE_SIMPLE || 0} />
           <Stat label={t.giniReadyUpdateSimple} value={counts.READY_TO_UPDATE_SIMPLE || 0} />
@@ -273,7 +307,7 @@ export default function GiniChangedSync({ t }) {
           {preview.blockerCounts?.unapproved_variant_sku || 0}
         </p>
         <p className="mt-1 text-sm text-brown/55">
-          {t.giniBatchLimit}: {status?.batchLimit || 5} · {t.giniChangedSyncBatchHint}
+          {t.giniBatchLimit}: {status?.batchLimit ?? "—"} · {t.giniChangedSyncBatchHint}
         </p>
         <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Stat label={t.giniRemainingEligible} value={batchProgress.remainingEligible || 0} />
@@ -480,7 +514,10 @@ export default function GiniChangedSync({ t }) {
                   >
                     <td className="px-3 py-2">{row.sku || "—"}</td>
                     <td className="px-3 py-2">{row.productType}</td>
-                    <td className="px-3 py-2">{actionLabel(t, row.proposedAction)}</td>
+                    <td className="px-3 py-2">
+                      {actionLabel(t, row.proposedAction)}
+                      {row.provisional ? <span className="mt-1 block text-brown/45">{t.giniReviewProvisional}</span> : null}
+                    </td>
                     <td className="px-3 py-2">
                       {row.remotePrice ?? "—"} → {row.proposedPrice ?? "—"}
                     </td>

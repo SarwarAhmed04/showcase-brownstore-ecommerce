@@ -7,6 +7,7 @@ import { GiniFullSyncConfig } from "../models/GiniFullSyncConfig.js";
 import { GiniFullSyncConfirmation } from "../models/GiniFullSyncConfirmation.js";
 import { GiniFullSyncItem } from "../models/GiniFullSyncItem.js";
 import { GiniSyncSnapshot } from "../models/GiniSyncSnapshot.js";
+import { GiniRemoteCatalogSnapshot } from "../models/GiniRemoteCatalogSnapshot.js";
 import { GiniClientError } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
 import {
@@ -38,14 +39,23 @@ import {
 } from "../utils/giniChangeDetection.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { waitForGiniRetry } from "../utils/giniRetry.js";
+import { DEFAULT_BATCH_LIMIT as SHARED_DEFAULT_BATCH_LIMIT, normalizeBatchLimit } from "../utils/giniBatchLimits.js";
+import { assertPreviewStampsCurrent } from "./giniPreviewFreshness.js";
+import {
+  classifyAgainstCatalogSnapshot,
+  fetchCatalogSnapshot,
+  loadCatalogSnapshotIndex,
+  setGiniCatalogSnapshotSleep,
+} from "./giniRemoteCatalogSnapshot.js";
 
 const LOCAL_BATCH = 40;
 const RESULT_BATCH = 20;
 const REMOTE_CONCURRENCY = 2;
+const REMOTE_PAGE = 20;
 const MAX_RETRIES = 4;
 const STALE_HEARTBEAT_MS = 120000;
 const PAGE_LIMIT_MAX = 50;
-const DEFAULT_BATCH_LIMIT = 5;
+const DEFAULT_BATCH_LIMIT = SHARED_DEFAULT_BATCH_LIMIT;
 
 let worker = null;
 let workerMerchantId = "";
@@ -53,6 +63,7 @@ let sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function setGiniChangedPreviewSleep(fn) {
   sleepImpl = typeof fn === "function" ? fn : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  setGiniCatalogSnapshotSleep(sleepImpl);
 }
 
 export function waitForGiniChangedPreviewWorker() {
@@ -76,6 +87,38 @@ async function currentMerchant() {
     merchantName: String(stored?.merchantName || ""),
     connected: stored?.lastStatus === "connected" && stored?.lastAuthOk === true,
   };
+}
+
+function stageElapsedMs(job) {
+  if (!job?.stageStartedAt) return elapsedMs(job);
+  const running = ["preparing", "running"].includes(job.status);
+  const end = running ? Date.now() : new Date(job.lastActivityAt || job.updatedAt || job.stageStartedAt).getTime();
+  return Math.max(0, end - new Date(job.stageStartedAt).getTime());
+}
+
+function estimatedRemainingMs(job) {
+  const elapsed = stageElapsedMs(job);
+  if (!job || !["preparing", "running"].includes(job.status) || elapsed <= 0) return 0;
+  const baseline = Number(job.stageProgressBaseline) || 0;
+  if (job.stage === "fetching_catalog") {
+    const done = Math.max(0, (Number(job.catalogPage) || 0) - baseline);
+    const total = Math.max(0, (Number(job.catalogLastPage) || 0) - baseline);
+    if (!done || !total || done >= total) return 0;
+    return Math.round((elapsed / done) * (total - done));
+  }
+  if (job.stage === "comparing_products" || job.stage === "local_evaluation") {
+    const done = Math.max(0, (Number(job.localProcessedCount) || 0) - baseline);
+    const total = Math.max(0, (Number(job.totalCount) || 0) - baseline);
+    if (!done || !total || done >= total) return 0;
+    return Math.round((elapsed / done) * (total - done));
+  }
+  if (job.stage === "verifying_exceptions" || job.stage === "remote_verification_running") {
+    const done = Math.max(0, (Number(job.exceptionProcessedCount || job.remoteProcessedCount) || 0) - baseline);
+    const total = Math.max(0, (Number(job.exceptionEligibleCount || job.remoteEligibleCount) || 0) - baseline);
+    if (!done || !total || done >= total) return 0;
+    return Math.round((elapsed / done) * (total - done));
+  }
+  return 0;
 }
 
 function elapsedMs(job) {
@@ -240,6 +283,24 @@ function publicJob(job, extras = {}) {
     upToDateCount: job.upToDateCount || 0,
     zeroStockCount: job.zeroStockCount || 0,
     missingSourceCount: job.missingSourceCount || 0,
+    catalogSnapshotId: job.catalogSnapshotId || "",
+    catalogPage: job.catalogPage || 0,
+    catalogLastPage: job.catalogLastPage || 0,
+    catalogRemoteTotal: job.catalogRemoteTotal || 0,
+    catalogUniqueCount: job.catalogUniqueCount || 0,
+    catalogComplete: Boolean(job.catalogComplete),
+    catalogFailedPages: job.catalogFailedPages || [],
+    catalogFailedPage: job.catalogFailedPage || 0,
+    catalogHttpStatus: job.catalogHttpStatus || 0,
+    catalogErrorClassification: job.catalogErrorClassification || "",
+    catalogRetryCount: job.catalogRetryCount || 0,
+    catalogRateLimitRemaining: job.catalogRateLimitRemaining || "",
+    catalogRetryAfter: job.catalogRetryAfter || "",
+    catalogNeedsFreshFetch: Boolean(job.catalogNeedsFreshFetch),
+    catalogConsistencyReasons: job.catalogConsistencyReasons || [],
+    exceptionEligibleCount: job.exceptionEligibleCount || 0,
+    exceptionProcessedCount: job.exceptionProcessedCount || 0,
+    estimatedRemainingMs: estimatedRemainingMs(job),
     percentage: total ? Math.min(100, Math.round((processed / total) * 1000) / 10) : 0,
     elapsedMs: elapsedMs(job),
     lastActivityAt: job.lastActivityAt,
@@ -263,7 +324,42 @@ async function latestChangedPreview(merchantId) {
 
 async function touchJob(jobId, patch = {}) {
   const now = new Date();
-  await GiniFullSyncPreviewJob.updateOne({ _id: jobId }, { $set: { heartbeatAt: now, lastActivityAt: now, ...patch } });
+  const update = { heartbeatAt: now, lastActivityAt: now, ...patch };
+  if (patch.stage) {
+    const current = await GiniFullSyncPreviewJob.findById(jobId).select("stage catalogPage localProcessedCount exceptionProcessedCount remoteProcessedCount").lean();
+    if (!current || current.stage !== patch.stage) {
+      update.stageStartedAt = now;
+      if (patch.stage === "fetching_catalog") update.stageProgressBaseline = Number(current?.catalogPage) || 0;
+      else if (patch.stage === "comparing_products" || patch.stage === "local_evaluation") {
+        update.stageProgressBaseline = Number(current?.localProcessedCount) || 0;
+      } else if (patch.stage === "verifying_exceptions" || patch.stage === "remote_verification_running") {
+        update.stageProgressBaseline = Number(current?.exceptionProcessedCount || current?.remoteProcessedCount) || 0;
+      } else {
+        update.stageProgressBaseline = 0;
+      }
+    }
+  }
+  await GiniFullSyncPreviewJob.updateOne({ _id: jobId }, { $set: update });
+}
+
+function catalogJobPatch(snapshot = {}) {
+  return {
+    catalogSnapshotId: String(snapshot._id || snapshot.id || ""),
+    catalogPage: snapshot.page || 0,
+    catalogLastPage: snapshot.lastPage || 0,
+    catalogRemoteTotal: snapshot.expectedTotal || 0,
+    catalogUniqueCount: snapshot.uniqueCount || 0,
+    catalogComplete: Boolean(snapshot.complete),
+    catalogFailedPages: snapshot.failedPages || [],
+    catalogFailedPage: snapshot.failedPage || 0,
+    catalogHttpStatus: snapshot.httpStatus || 0,
+    catalogErrorClassification: snapshot.errorClassification || "",
+    catalogRetryCount: snapshot.retryCount || 0,
+    catalogRateLimitRemaining: snapshot.rateLimitRemaining || "",
+    catalogRetryAfter: snapshot.retryAfter || "",
+    catalogNeedsFreshFetch: Boolean(snapshot.needsFreshFetch),
+    catalogConsistencyReasons: snapshot.consistencyReasons || [],
+  };
 }
 
 async function markStaleJobs(merchantId) {
@@ -402,7 +498,7 @@ async function reportMissingSourceProducts(job, catalogIds) {
 async function runLocalEvaluation(job, context) {
   const jobId = String(job._id);
   const merchantId = job.merchantId;
-  await touchJob(jobId, { status: "running", stage: "local_evaluation" });
+  await touchJob(jobId, { status: "running", stage: "comparing_products" });
   const ids = [];
   const cursor = Product.find().select("_id").lean().cursor();
   for await (const product of cursor) ids.push(String(product._id));
@@ -517,18 +613,23 @@ async function runLocalEvaluation(job, context) {
 async function runRemoteVerification(job, context, credentials) {
   const jobId = String(job._id);
   const merchantId = job.merchantId;
-  await touchJob(jobId, { stage: "remote_verification_running", status: "running", remoteApproved: true });
-  const pending = await GiniFullSyncPreviewResult.find({
-    merchantId,
-    jobId,
-    localEligible: true,
-    remoteComplete: { $ne: true },
-    evaluationFailed: { $ne: true },
-  })
-    .sort({ brownstoreProductId: 1 })
-    .lean();
+  await touchJob(jobId, { stage: "verifying_exceptions", status: "running", remoteApproved: true });
+  while (true) {
+    const gate = await controlState(jobId);
+    if (gate?.cancelRequested || gate?.pauseRequested) break;
+    const pending = await GiniFullSyncPreviewResult.find({
+      merchantId,
+      jobId,
+      localEligible: true,
+      remoteComplete: { $ne: true },
+      evaluationFailed: { $ne: true },
+    })
+      .sort({ brownstoreProductId: 1 })
+      .limit(REMOTE_PAGE)
+      .lean();
+    if (!pending.length) break;
 
-  await mapPool(pending, REMOTE_CONCURRENCY, async (row) => {
+    await mapPool(pending, REMOTE_CONCURRENCY, async (row) => {
     const current = await controlState(jobId);
     if (current?.cancelRequested || current?.pauseRequested) return;
     try {
@@ -542,11 +643,13 @@ async function runRemoteVerification(job, context, credentials) {
             ...verified,
             changeType,
             remoteComplete: true,
+            provisional: false,
+            verificationBasis: "live_remote",
             freshness: { ...(row.freshness || {}), remoteVerificationTimestamp: verified.remoteVerifiedAt || new Date() },
           },
         }
       );
-      if (verified.proposedAction === "UP_TO_DATE") {
+      if (verified.proposedAction === "UP_TO_DATE" && verified.provisional !== true) {
         await recordVerifiedGiniSnapshot({
           merchantId,
           local: merged,
@@ -573,6 +676,7 @@ async function runRemoteVerification(job, context, credentials) {
       );
       await GiniFullSyncPreviewJob.updateOne({ _id: jobId }, { $inc: { failedRequests: 1 } });
     }
+    });
     const counts = await recount(jobId, merchantId);
     const remoteProcessedCount = await GiniFullSyncPreviewResult.countDocuments({
       merchantId,
@@ -580,9 +684,17 @@ async function runRemoteVerification(job, context, credentials) {
       localEligible: true,
       remoteComplete: true,
     });
+    const exceptionProcessedCount = await GiniFullSyncPreviewResult.countDocuments({
+      merchantId,
+      jobId,
+      localEligible: true,
+      remoteComplete: true,
+      verificationBasis: { $nin: ["catalog_snapshot", "complete_snapshot_absence"] },
+    });
     await touchJob(jobId, {
-      lastRemoteProductId: row.brownstoreProductId,
+      lastRemoteProductId: pending[pending.length - 1]?.brownstoreProductId || "",
       remoteProcessedCount,
+      exceptionProcessedCount,
       processedCount: counts.processedCount,
       actionCounts: counts.actionCounts,
       blockerCounts: counts.blockerCounts,
@@ -593,7 +705,7 @@ async function runRemoteVerification(job, context, credentials) {
       upToDateCount: counts.upToDateCount,
       zeroStockCount: counts.zeroStockCount,
     });
-  });
+  }
 
   const current = await controlState(jobId);
   if (current?.cancelRequested) {
@@ -632,23 +744,155 @@ async function finishPreview(jobId, merchantId, status, stage, complete) {
   });
 }
 
+async function runSnapshotComparison(job, context, snapshot) {
+  const jobId = String(job._id);
+  const merchantId = job.merchantId;
+  await touchJob(jobId, { stage: "comparing_products", status: "running" });
+  if (!snapshot?.complete) return { stopped: "" };
+  const index = await loadCatalogSnapshotIndex(snapshot._id || snapshot.id);
+  while (true) {
+    const gate = await controlState(jobId);
+    if (gate?.cancelRequested || gate?.pauseRequested) {
+      if (gate.cancelRequested) {
+        await touchJob(jobId, { status: "cancelled", stage: "cancelled", complete: false, incomplete: true, finishedAt: new Date() });
+        return { stopped: "cancelled" };
+      }
+      await touchJob(jobId, { status: "paused", stage: "paused", complete: false, incomplete: true });
+      return { stopped: "paused" };
+    }
+    const pending = await GiniFullSyncPreviewResult.find({
+      merchantId,
+      jobId,
+      localEligible: true,
+      remoteComplete: { $ne: true },
+      evaluationFailed: { $ne: true },
+      $or: [
+        { verificationBasis: { $in: ["", "incomplete_snapshot", "stale_snapshot"] } },
+        { verificationBasis: { $exists: false } },
+        { verificationBasis: null },
+      ],
+    })
+      .sort({ brownstoreProductId: 1 })
+      .limit(100)
+      .lean();
+    if (!pending.length) break;
+    const writes = pending.map((row) => {
+      const identity = context.identityByProduct.get(String(row.brownstoreProductId)) || null;
+      const classified = classifyAgainstCatalogSnapshot({ result: row, snapshot, index, identity });
+      const merged = { ...row, ...classified };
+      return {
+        updateOne: {
+          filter: { _id: row._id },
+          update: {
+            $set: {
+              ...classified,
+              changeType: classifyRemoteChange(merged),
+            },
+          },
+        },
+      };
+    });
+    if (writes.length) await GiniFullSyncPreviewResult.bulkWrite(writes, { ordered: false });
+    const counts = await recount(jobId, merchantId);
+    await touchJob(jobId, {
+      lastRemoteProductId: pending[pending.length - 1].brownstoreProductId,
+      processedCount: counts.processedCount,
+      actionCounts: counts.actionCounts,
+      blockerCounts: counts.blockerCounts,
+      changedCount: counts.changedCount,
+      newCount: counts.newCount,
+      upToDateCount: counts.upToDateCount,
+      locallyUnchangedCount: counts.locallyUnchangedCount,
+    });
+  }
+  return { stopped: "" };
+}
+
 async function runChangedPreview(jobId) {
   let secrets = [];
   try {
     const job = await GiniFullSyncPreviewJob.findById(jobId);
     if (!job) return;
-    await touchJob(jobId, { status: "preparing", stage: "preparing", lastError: "" });
+    const previousMappingStamp = String(job.mappingRevisionStamp || "");
+    const previousCommissionStamp = String(job.commissionRevisionStamp || "");
+    await touchJob(jobId, { status: "preparing", stage: job.catalogComplete ? job.stage || "comparing_products" : "fetching_catalog", lastError: "" });
     const context = await loadPreviewContext(job.merchantId, { liveDuplicateGroups: true });
+    const stampsCurrent =
+      (!previousMappingStamp || previousMappingStamp === String(context.mappingRevisionStamp || "")) &&
+      (!previousCommissionStamp || previousCommissionStamp === String(context.commissionRevisionStamp || ""));
     await touchJob(jobId, {
       mappingRevisionStamp: context.mappingRevisionStamp,
       commissionRevisionStamp: context.commissionRevisionStamp,
     });
-    if (!job.localComplete) {
-      const local = await runLocalEvaluation(job, context);
-      if (local.stopped) return;
-    }
     const credentials = await resolveGiniCredentials();
     secrets = [credentials.clientId, credentials.clientSecret];
+    const catalog = await fetchCatalogSnapshot({
+      merchantId: job.merchantId,
+      previewJobId: String(jobId),
+      credentials,
+      shouldStop: async () => {
+        const gate = await controlState(jobId);
+        if (gate?.cancelRequested) return "cancelled";
+        if (gate?.pauseRequested) return "paused";
+        return "";
+      },
+      onProgress: async (snapshot) => {
+        await touchJob(jobId, {
+          ...catalogJobPatch(snapshot),
+          stage: "fetching_catalog",
+          status: "running",
+          lastError: snapshot.lastError || "",
+        });
+      },
+    });
+    if (catalog.stopped === "cancelled") {
+      await touchJob(jobId, { status: "cancelled", stage: "cancelled", complete: false, incomplete: true, finishedAt: new Date() });
+      return;
+    }
+    if (catalog.stopped === "paused") {
+      await touchJob(jobId, { status: "paused", stage: "paused", complete: false, incomplete: true });
+      return;
+    }
+    if (catalog.failed || !catalog.snapshot?.complete) {
+      await GiniFullSyncPreviewJob.updateOne(
+        { _id: jobId },
+        { $inc: { failedRequests: Math.max(1, Number(catalog.snapshot?.retryCount) || 1) } }
+      );
+      await touchJob(jobId, {
+        ...catalogJobPatch(catalog.snapshot || {}),
+        status: "paused",
+        stage: "paused",
+        complete: false,
+        incomplete: true,
+        lastError: catalog.snapshot?.lastError || "Gini catalog snapshot is incomplete.",
+      });
+      return;
+    }
+    if (!stampsCurrent) {
+      await GiniFullSyncPreviewResult.deleteMany({ merchantId: job.merchantId, jobId: String(jobId) });
+      await touchJob(jobId, { localComplete: false, lastLocalProductId: "", localProcessedCount: 0 });
+    }
+    const latestForLocal = await GiniFullSyncPreviewJob.findById(jobId);
+    if (!latestForLocal.localComplete) {
+      await touchJob(jobId, { stage: "comparing_products", status: "running" });
+      const local = await runLocalEvaluation(latestForLocal, context);
+      if (local.stopped) return;
+    }
+    await touchJob(jobId, { stage: "comparing_products", status: "running" });
+    const compared = await runSnapshotComparison(
+      await GiniFullSyncPreviewJob.findById(jobId).lean(),
+      context,
+      catalog.snapshot
+    );
+    if (compared.stopped) return;
+    const exceptionEligibleCount = await GiniFullSyncPreviewResult.countDocuments({
+      merchantId: job.merchantId,
+      jobId: String(jobId),
+      localEligible: true,
+      remoteComplete: { $ne: true },
+      evaluationFailed: { $ne: true },
+    });
+    await touchJob(jobId, { exceptionEligibleCount, exceptionProcessedCount: 0 });
     const remote = await runRemoteVerification(await GiniFullSyncPreviewJob.findById(jobId).lean(), context, credentials);
     if (remote.stopped) return;
     const remaining = await GiniFullSyncPreviewResult.countDocuments({
@@ -692,7 +936,25 @@ export async function getGiniChangedPreviewStatus() {
   const job = await latestChangedPreview(merchant.merchantId);
   if (!job) return publicJob(null, { merchantId: merchant.merchantId });
   const counts = await recount(String(job._id), merchant.merchantId);
-  return publicJob({ ...job, ...counts }, { merchantId: merchant.merchantId });
+  const snapshot = job.catalogSnapshotId
+    ? await GiniRemoteCatalogSnapshot.findById(job.catalogSnapshotId).lean()
+    : await GiniRemoteCatalogSnapshot.findOne({ previewJobId: String(job._id) }).lean();
+  const overlay = {};
+  if (snapshot && !job.catalogComplete) {
+    overlay.catalogFailedPages = (job.catalogFailedPages || []).length ? job.catalogFailedPages : snapshot.failedPages || [];
+    overlay.catalogFailedPage = job.catalogFailedPage || snapshot.failedPage || snapshot.failedPages?.[0] || 0;
+    overlay.catalogHttpStatus = job.catalogHttpStatus || snapshot.httpStatus || 0;
+    overlay.catalogErrorClassification = job.catalogErrorClassification || snapshot.errorClassification || "";
+    overlay.catalogRetryCount = job.catalogRetryCount || snapshot.retryCount || 0;
+    overlay.catalogRateLimitRemaining = job.catalogRateLimitRemaining || snapshot.rateLimitRemaining || "";
+    overlay.catalogRetryAfter = job.catalogRetryAfter || snapshot.retryAfter || "";
+    overlay.catalogNeedsFreshFetch = Boolean(job.catalogNeedsFreshFetch || snapshot.needsFreshFetch);
+    overlay.catalogConsistencyReasons = (job.catalogConsistencyReasons || []).length
+      ? job.catalogConsistencyReasons
+      : snapshot.consistencyReasons || [];
+    overlay.lastError = job.lastError || snapshot.lastError || "";
+  }
+  return publicJob({ ...job, ...counts, ...overlay }, { merchantId: merchant.merchantId });
 }
 
 export async function startGiniChangedPreview(administrator = {}) {
@@ -705,7 +967,7 @@ export async function startGiniChangedPreview(administrator = {}) {
     merchantId: merchant.merchantId,
     strategy: "changed",
     status: "preparing",
-    stage: "preparing",
+    stage: "fetching_catalog",
     complete: false,
     incomplete: true,
     localComplete: false,
@@ -723,24 +985,19 @@ export async function startGiniChangedPreview(administrator = {}) {
 
 export async function pauseGiniChangedPreview() {
   const merchant = await currentMerchant();
-  const job = await GiniFullSyncPreviewJob.findOne({
-    merchantId: merchant.merchantId,
-    strategy: "changed",
-    status: { $in: ["preparing", "running"] },
-  });
-  if (!job) return getGiniChangedPreviewStatus();
-  job.pauseRequested = true;
-  await job.save();
+  const job = await latestChangedPreview(merchant.merchantId);
+  if (!job || !["preparing", "running"].includes(job.status)) return getGiniChangedPreviewStatus();
+  await GiniFullSyncPreviewJob.updateOne({ _id: job._id }, { $set: { pauseRequested: true } });
   return getGiniChangedPreviewStatus();
 }
 
 export async function cancelGiniChangedPreview() {
   const merchant = await currentMerchant();
-  const job = await GiniFullSyncPreviewJob.findOne({
-    merchantId: merchant.merchantId,
-    strategy: "changed",
-    status: { $in: ["preparing", "running", "paused", "interrupted"] },
-  }).sort({ createdAt: -1 });
+  const latest = await latestChangedPreview(merchant.merchantId);
+  if (!latest || !["preparing", "running", "paused", "interrupted"].includes(latest.status)) {
+    return getGiniChangedPreviewStatus();
+  }
+  const job = await GiniFullSyncPreviewJob.findById(latest._id);
   if (!job) return getGiniChangedPreviewStatus();
   job.cancelRequested = true;
   if (["paused", "interrupted"].includes(job.status)) {
@@ -758,15 +1015,14 @@ export async function resumeGiniChangedPreview() {
   const merchant = await currentMerchant();
   await markStaleJobs(merchant.merchantId);
   await assertNoConcurrentPreview(merchant.merchantId);
-  const job = await GiniFullSyncPreviewJob.findOne({
-    merchantId: merchant.merchantId,
-    strategy: "changed",
-    status: { $in: ["paused", "interrupted", "failed"] },
-    complete: false,
-  }).sort({ createdAt: -1 });
+  const latest = await latestChangedPreview(merchant.merchantId);
+  if (!latest || !["paused", "interrupted", "failed"].includes(latest.status) || latest.complete) {
+    fail("There is no paused or interrupted Changed Preview to resume.", 409, "nothing_to_resume");
+  }
+  const job = await GiniFullSyncPreviewJob.findById(latest._id);
   if (!job) fail("There is no paused or interrupted Changed Preview to resume.", 409, "nothing_to_resume");
   job.status = "running";
-  job.stage = job.localComplete ? "remote_verification_pending" : "local_evaluation";
+  job.stage = job.catalogComplete ? (job.localComplete ? "verifying_exceptions" : "comparing_products") : "fetching_catalog";
   job.pauseRequested = false;
   job.cancelRequested = false;
   job.lastError = "";
@@ -821,6 +1077,8 @@ function publicResult(row) {
     primaryBlocker: row.stale ? row.primaryBlocker || "stale_preview" : row.primaryBlocker,
     blockers: row.stale ? [...new Set([...(row.blockers || []), "stale_preview"])] : row.blockers || [],
     remoteVerificationState: row.remoteVerificationState,
+    verificationBasis: row.verificationBasis || "",
+    provisional: Boolean(row.provisional),
     remoteComplete: Boolean(row.remoteComplete),
     localEligible: Boolean(row.localEligible),
     stale: Boolean(row.stale),
@@ -945,7 +1203,26 @@ export async function streamGiniChangedPreviewCsv(query = {}, writable) {
 
 async function loadBatchLimit(merchantId) {
   const config = await GiniFullSyncConfig.findOne({ merchantId }).lean();
-  return Math.max(1, Number(config?.maxParentProducts) || DEFAULT_BATCH_LIMIT);
+  return normalizeBatchLimit(config?.maxParentProducts, DEFAULT_BATCH_LIMIT);
+}
+
+async function latestChangedSyncJobForPreview(merchantId, previewJobId) {
+  if (!merchantId || !previewJobId) return null;
+  return GiniFullSyncJob.findOne({
+    merchantId,
+    source: "changed",
+    previewJobId: String(previewJobId),
+  })
+    .sort({ createdAt: -1 })
+    .lean();
+}
+
+async function currentPreviewCampaignScope(merchantId) {
+  const preview = await latestChangedPreview(merchantId);
+  return {
+    preview,
+    previewJobId: preview ? String(preview._id) : "",
+  };
 }
 
 async function completedChangedPreview(merchantId) {
@@ -955,6 +1232,8 @@ async function completedChangedPreview(merchantId) {
   if (!(job.status === "completed" || job.complete === true)) {
     fail("The Changed Preview is incomplete. Incomplete results cannot start Changed Sync.", 409, "preview_incomplete");
   }
+  const context = await loadPreviewContext(merchantId, { liveDuplicateGroups: true });
+  assertPreviewStampsCurrent(job, context);
   return job;
 }
 
@@ -1180,9 +1459,10 @@ async function changedSyncSummary(job, previewJobId, merchantId) {
 export async function getGiniChangedSyncStatus() {
   const preview = await getGiniChangedPreviewStatus();
   const merchant = await currentMerchant().catch(() => null);
-  const job = merchant?.merchantId
-    ? await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, source: "changed" }).sort({ createdAt: -1 }).lean()
-    : null;
+  const job =
+    merchant?.merchantId && preview?.id
+      ? await latestChangedSyncJobForPreview(merchant.merchantId, preview.id)
+      : null;
   const execution = job ? await getGiniFullSyncStatus(String(job._id)) : { status: "idle" };
   const preflight = merchant?.merchantId ? await getGiniFullSyncPreflight().catch(() => null) : null;
   const items = job
@@ -1199,21 +1479,13 @@ export async function getGiniChangedSyncStatus() {
       jobId: String(job._id),
     };
   }
-  const summary = job && merchant?.merchantId ? await changedSyncSummary(job, job.previewJobId, merchant.merchantId) : null;
+  const summary = job && merchant?.merchantId ? await changedSyncSummary(job, preview.id, merchant.merchantId) : null;
   if (summary && job) {
     const zeroStock = (items.items || []).filter((row) => Number(row.approvedStock) === 0).length;
     summary.zeroStockProducts = zeroStock;
   }
-  let batchProgress = summary
-    ? {
-        remainingEligible: summary.remainingEligible || 0,
-        verifiedCount: summary.verifiedCount || 0,
-        completedBatches: summary.completedBatches || 0,
-        nextBatchSize: Math.min(preflight?.batchLimit || DEFAULT_BATCH_LIMIT, summary.remainingEligible || 0),
-        canStartNextBatch: false,
-      }
-    : null;
-  if (!batchProgress && preview?.id && merchant?.merchantId && preview.status === "completed" && preview.complete === true && preview.stale !== true) {
+  let batchProgress = null;
+  if (preview?.id && merchant?.merchantId && preview.status === "completed" && preview.complete === true && preview.stale !== true) {
     const verifiedIds = await verifiedChangedProductIds(merchant.merchantId, preview.id);
     const remainingEligible = await GiniFullSyncPreviewResult.countDocuments(
       remainingEligibleFilter(merchant.merchantId, preview.id, verifiedIds)
@@ -1231,10 +1503,20 @@ export async function getGiniChangedSyncStatus() {
       nextBatchSize: Math.min(preflight?.batchLimit || DEFAULT_BATCH_LIMIT, remainingEligible),
       canStartNextBatch: false,
     };
+  } else if (summary) {
+    batchProgress = {
+      remainingEligible: summary.remainingEligible || 0,
+      verifiedCount: summary.verifiedCount || 0,
+      completedBatches: summary.completedBatches || 0,
+      nextBatchSize: Math.min(preflight?.batchLimit || DEFAULT_BATCH_LIMIT, summary.remainingEligible || 0),
+      canStartNextBatch: false,
+    };
   }
   if (batchProgress) {
     const active = ["awaiting_confirmation", "queued", "running", "paused", "cancel_requested", "interrupted"].includes(job?.status);
-    batchProgress.canStartNextBatch = batchProgress.completedBatches > 0 && batchProgress.remainingEligible > 0 && !active;
+    const previewReady = preview.status === "completed" && preview.complete === true && preview.stale !== true;
+    batchProgress.canStartNextBatch =
+      previewReady && batchProgress.completedBatches > 0 && batchProgress.remainingEligible > 0 && !active;
   }
   return {
     preview,
@@ -1252,16 +1534,18 @@ export async function getGiniChangedSyncStatus() {
 
 export async function restoreGiniChangedSync(administrator = {}) {
   const merchant = await currentMerchant();
+  const { previewJobId } = await currentPreviewCampaignScope(merchant.merchantId);
   const job = await GiniFullSyncJob.findOne({
     merchantId: merchant.merchantId,
     source: "changed",
+    previewJobId,
     status: "awaiting_confirmation",
   })
     .sort({ createdAt: -1 })
     .lean();
   if (!job) fail("No Changed Sync confirmation is waiting.", 409, "not_awaiting_confirmation");
   const restored = await restoreGiniFullSyncConfirmation(String(job._id), administrator);
-  const summary = await changedSyncSummary(job, job.previewJobId, merchant.merchantId);
+  const summary = await changedSyncSummary(job, previewJobId, merchant.merchantId);
   if (summary) {
     summary.zeroStockProducts = (job.manifest || []).filter((row) => Number(row.approvedStock) === 0).length;
   }
@@ -1274,9 +1558,15 @@ export async function restoreGiniChangedSync(administrator = {}) {
 
 export async function listGiniChangedSyncItems(query = {}) {
   const merchant = await currentMerchant();
+  const { previewJobId } = await currentPreviewCampaignScope(merchant.merchantId);
   const job = query.jobId
-    ? await GiniFullSyncJob.findOne({ _id: query.jobId, merchantId: merchant.merchantId, source: "changed" }).lean()
-    : await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, source: "changed" }).sort({ createdAt: -1 }).lean();
+    ? await GiniFullSyncJob.findOne({
+        _id: query.jobId,
+        merchantId: merchant.merchantId,
+        source: "changed",
+        previewJobId,
+      }).lean()
+    : await latestChangedSyncJobForPreview(merchant.merchantId, previewJobId);
   if (!job) return { items: [], pagination: { page: 1, limit: 25, total: 0, pages: 0 } };
   return listGiniFullSyncItems({ ...query, jobId: String(job._id) });
 }
@@ -1351,6 +1641,9 @@ export async function prepareNextGiniChangedSync(administrator = {}) {
     status: { $in: ["completed", "completed_with_issues"] },
   }).lean();
   if (!completed) fail("Complete the current Changed Sync batch before starting the next batch.", 409, "next_batch_unavailable");
+  if (String(completed.previewJobId) !== String(previewJob._id)) {
+    fail("Start Next Batch cannot continue a previous or stale Changed Preview.", 409, "stale_preview");
+  }
   return prepareGiniChangedSync(administrator);
 }
 
@@ -1359,17 +1652,27 @@ export async function confirmGiniChangedSync(input = {}, administrator = {}) {
   const job = await GiniFullSyncJob.findOne({ _id: input.jobId, merchantId: merchant.merchantId }).lean();
   if (!job) fail("Changed Sync job was not found.", 404, "missing_job");
   if (job.source !== "changed") fail("This confirmation does not belong to Changed Sync.", 409, "wrong_source");
+  const previewJob = await completedChangedPreview(merchant.merchantId);
+  if (String(job.previewJobId) !== String(previewJob._id)) {
+    fail("This confirmation belongs to a previous Changed Preview.", 409, "stale_preview");
+  }
   return confirmGiniFullSync(input, administrator);
 }
 
 export async function pauseGiniChangedSync() {
-  return pauseGiniFullSync({ source: "changed" });
+  const merchant = await currentMerchant();
+  const { previewJobId } = await currentPreviewCampaignScope(merchant.merchantId);
+  return pauseGiniFullSync({ source: "changed", previewJobId });
 }
 
 export async function resumeGiniChangedSync(administrator = {}) {
-  return resumeGiniFullSync(administrator, { source: "changed" });
+  const merchant = await currentMerchant();
+  const { previewJobId } = await currentPreviewCampaignScope(merchant.merchantId);
+  return resumeGiniFullSync(administrator, { source: "changed", previewJobId });
 }
 
 export async function cancelGiniChangedSync() {
-  return cancelGiniFullSync({ source: "changed" });
+  const merchant = await currentMerchant();
+  const { previewJobId } = await currentPreviewCampaignScope(merchant.merchantId);
+  return cancelGiniFullSync({ source: "changed", previewJobId });
 }

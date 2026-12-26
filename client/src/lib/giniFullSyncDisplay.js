@@ -173,3 +173,17 @@ export function codeLabel(t, code) {
 export function codeList(t, codes = []) {
   return (Array.isArray(codes) ? codes : []).map((code) => codeLabel(t, code)).join(" · ");
 }
+
+export function displayedBatchLimit(preflight) {
+  const value = Number(preflight?.batchLimit);
+  return value === 5 || value === 10 ? value : 5;
+}
+
+export function displayedBatchRevision(preflight) {
+  const value = Number(preflight?.revision);
+  return Number.isInteger(value) && value >= 1 ? value : null;
+}
+
+export function batchSettingsUnchanged(batchSize, preflight) {
+  return Number(batchSize) === displayedBatchLimit(preflight);
+}

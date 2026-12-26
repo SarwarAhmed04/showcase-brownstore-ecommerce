@@ -27,6 +27,7 @@ import { evaluateGiniVendorEligibility } from "./giniVendorMapping.js";
 import { loadEligibilityContext } from "./giniVariantMapping.js";
 import { giniSyncOneLockOwner } from "./giniSyncOne.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
+import { persistVerifiedSyncOneUpdate } from "./giniVerifiedPersistence.js";
 import {
   claimReadyGiniPreview,
   expireGiniPreviewAfterLookupFailure,
@@ -721,6 +722,20 @@ function classifyWriteOutcome(readback, expectedRows) {
   return "reconciliation_required";
 }
 
+async function persistVerifiedVariantUpdateBaseline(preview, attempt) {
+  if (attempt?.requestStatus !== "verified_success") {
+    return { persisted: false, reason: "not_verified" };
+  }
+  return persistVerifiedSyncOneUpdate({
+    merchantId: preview.merchantId,
+    productId: preview.brownstoreProductId,
+    remoteGiniId: preview.remoteProductId,
+    sku: preview.sku,
+    attemptId: String(attempt._id),
+    action: "update_variants",
+  });
+}
+
 export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator = {}, options = {}) {
   if (input.confirm !== true) fail("Explicit administrator confirmation is required.", 400, "confirmation_required");
   if (input.acknowledgeNoCreate !== true) fail("Confirm that no new Gini product will be created.", 400, "confirmation_required");
@@ -881,6 +896,7 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
       await claimedPreview.save();
       preview.status = claimedPreview.status;
       if (status === "failed") throw err;
+      const persistence = await persistVerifiedVariantUpdateBaseline(preview, attempt);
       return {
         status: attempt.requestStatus,
         verified: attempt.requestStatus === "verified_success",
@@ -889,6 +905,8 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
         remoteProductId: preview.remoteProductId,
         variantCount: verified.resolution.rows.length,
         evidence: attempt.verificationEvidence,
+        persisted: persistence.persisted === true,
+        persistence,
         attempt: publicAttempt(attempt),
       };
     }
@@ -925,6 +943,7 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
     claimedPreview.status = attempt.requestStatus;
     await claimedPreview.save();
     preview.status = claimedPreview.status;
+    const persistence = await persistVerifiedVariantUpdateBaseline(preview, attempt);
     return {
       status: attempt.requestStatus,
       verified: attempt.requestStatus === "verified_success",
@@ -933,6 +952,8 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
       remoteProductId: preview.remoteProductId,
       variantCount: verified.resolution.rows.length,
       evidence: attempt.verificationEvidence,
+      persisted: persistence.persisted === true,
+      persistence,
       attempt: publicAttempt(attempt),
     };
   } catch (err) {

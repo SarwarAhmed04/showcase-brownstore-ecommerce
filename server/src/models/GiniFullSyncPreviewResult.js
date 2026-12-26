@@ -37,6 +37,8 @@ const giniFullSyncPreviewResultSchema = new mongoose.Schema(
     visibilityChangeProposed: { type: Boolean, default: false },
     protectionStatus: { type: String, default: "unknown" },
     remoteVerificationState: { type: String, default: "remote_verification_pending", index: true },
+    verificationBasis: { type: String, default: "" },
+    provisional: { type: Boolean, default: false },
     remoteVerifiedAt: { type: Date, default: null },
     proposedAction: { type: String, default: "BLOCKED", index: true },
     primaryBlocker: { type: String, default: "" },

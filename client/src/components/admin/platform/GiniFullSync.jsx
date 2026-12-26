@@ -2,10 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../../../api";
 import { imgUrl } from "../../../lib/img";
 import {
+  batchSettingsUnchanged,
   codeLabel,
   codeList,
   completedResultLabel,
   confirmationActionVisible,
+  displayedBatchLimit,
+  displayedBatchRevision,
   isTerminalJobStatus,
   jobStatusLabel,
   recoveryRequired,
@@ -78,6 +81,10 @@ export default function GiniFullSync({ t }) {
   const [ackUnsupported, setAckUnsupported] = useState(false);
   const [backupPath, setBackupPath] = useState("");
   const [backupChecksum, setBackupChecksum] = useState("");
+  const [batchSize, setBatchSize] = useState(null);
+  const [batchReason, setBatchReason] = useState("");
+  const [ackBatchChange, setAckBatchChange] = useState(false);
+  const [ackBatchIncrease, setAckBatchIncrease] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -93,6 +100,9 @@ export default function GiniFullSync({ t }) {
   const previewRows = prepared?.preview?.products || live.manifest || [];
   const showConfirm = confirmationActionVisible({ prepared, job: live, confirming });
   const confirmationConsumed = Boolean(live.confirmationConsumed || prepared?.confirmationConsumed);
+  const savedBatchLimit = displayedBatchLimit(preflight);
+  const savedBatchRevision = displayedBatchRevision(preflight);
+  const batchUnchanged = batchSettingsUnchanged(batchSize, preflight);
 
   async function load(nextPage = page) {
     const [status, listed, ready, historyRows, itemRows] = await Promise.all([
@@ -111,6 +121,7 @@ export default function GiniFullSync({ t }) {
     setCounts(listed.counts || {});
     setPagination(listed.pagination || { page: nextPage, limit: 25, total: 0, pages: 0 });
     setPreflight(ready);
+    setBatchSize(displayedBatchLimit(ready));
     setHistory(historyRows.jobs || []);
     setItems(itemRows.items || []);
     setItemPagination(itemRows.pagination || { page: itemPage, pages: 0 });
@@ -201,8 +212,75 @@ export default function GiniFullSync({ t }) {
         <p className="mt-2 max-w-3xl text-sm text-brown/55">{t.giniFullSyncHint}</p>
         <p className="mt-2 max-w-3xl text-sm text-brown/55">{t.giniNoLiveWritesUntilConfirm}</p>
         <p className="mt-2 text-sm font-semibold text-brown">
-          {t.giniBatchLimit}: {preflight?.batchLimit || 5}
+          {t.giniBatchLimit}: {preflight?.batchLimit ?? "—"} · {t.giniWriteConcurrency}: {preflight?.concurrency || 1}
         </p>
+        <div className="mt-4 rounded-2xl bg-cream/60 p-4">
+          <p className="text-sm font-semibold text-brown">{t.giniBatchSettings}</p>
+          <p className="mt-1 text-sm text-brown/55">{t.giniBatchSettingsHint}</p>
+          <div className="mt-3 grid gap-3 md:grid-cols-2">
+            <label className="text-sm text-brown">
+              {t.giniBatchSize}
+              <select
+                className={`${CONTROL} mt-1`}
+                value={batchSize ?? ""}
+                disabled={!preflight}
+                onChange={(event) => setBatchSize(Number(event.target.value))}
+              >
+                <option value={5}>5</option>
+                <option value={10}>10</option>
+              </select>
+            </label>
+            <input
+              className={CONTROL}
+              value={batchReason}
+              onChange={(event) => setBatchReason(event.target.value)}
+              placeholder={t.giniBatchReason}
+            />
+          </div>
+          <label className="mt-3 flex items-start gap-2 text-sm text-brown">
+            <input type="checkbox" checked={ackBatchChange} onChange={(event) => setAckBatchChange(event.target.checked)} />
+            {t.giniConfirmBatchChange}
+          </label>
+          {Number(batchSize) > savedBatchLimit ? (
+            <label className="mt-2 flex items-start gap-2 text-sm text-brown">
+              <input type="checkbox" checked={ackBatchIncrease} onChange={(event) => setAckBatchIncrease(event.target.checked)} />
+              {t.giniAcknowledgeBatchIncrease}
+            </label>
+          ) : null}
+          <button
+            type="button"
+            className={`${GHOST} mt-3`}
+            disabled={
+              busy ||
+              running ||
+              batchUnchanged ||
+              !ackBatchChange ||
+              !savedBatchRevision ||
+              (Number(batchSize) > savedBatchLimit && (!ackBatchIncrease || !batchReason.trim()))
+            }
+            onClick={() =>
+              run(async () => {
+                try {
+                  await api.updateGiniFullSyncBatchLimit({
+                    confirm: true,
+                    maxParentProducts: Number(batchSize),
+                    acknowledgeIncrease: Number(batchSize) > savedBatchLimit,
+                    reason: batchReason,
+                    revision: savedBatchRevision,
+                  });
+                } catch (err) {
+                  if (err.code === "config_conflict" || err.code === "revision_required") {
+                    await load(page);
+                    throw new Error(t.giniBatchConfigConflict);
+                  }
+                  throw err;
+                }
+              })
+            }
+          >
+            {t.giniSaveBatchSettings}
+          </button>
+        </div>
         {preflight?.backup?.ok ? (
           <p className="mt-2 text-sm text-brown/55">{preflight.backup.message}</p>
         ) : (
@@ -563,6 +641,11 @@ export default function GiniFullSync({ t }) {
           {live.currentSku || "—"} · {t.giniProgress}: {live.percentage || 0}% · {t.giniTotalDuration}: {formatElapsed(live.totalDurationMs ?? live.elapsedMs)} · {t.giniActiveProcessing}: {formatElapsed(live.activeProcessingMs)} · {t.giniLastActivity}: {formatWhen(live.lastActivityAt)}
           {live.estimatedRemainingMs != null ? ` · ${t.giniEstimatedRemaining}: ${formatElapsed(live.estimatedRemainingMs)}` : ""}
         </p>
+        {live.telemetry?.itemCount ? (
+          <p className="mt-1 text-sm text-brown/55">
+            {t.giniTelemetry}: {live.telemetry.itemCount} · {formatElapsed(live.telemetry.averageItemDurationMs)} · API {live.telemetry.apiRequestCount || 0} · {t.giniReadRequests || "reads"} {live.telemetry.readRequestCount || 0} · {t.giniWriteRequests || "writes"} {live.telemetry.writeRequestCount || 0}
+          </p>
+        ) : null}
         {recoveryNeeded ? (
           <div className="mt-3 space-y-2">
             <label className="flex items-start gap-2 text-sm text-brown">

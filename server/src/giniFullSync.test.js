@@ -1129,10 +1129,8 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
     const prepared = await prepareSelected([String(product._id)]);
     await GiniCollectionMapping.updateOne({ brownCollectionId: "col-1" }, { $set: { status: "stale", staleReasons: ["gini_category_unavailable"] } });
     const confirmed = await confirmPrepared(prepared);
-    assert.equal(confirmed.status, 202);
-    await waitForGiniFullSyncWorker();
-    const items = await call("GET", "/api/admin/platforms/gini/full-sync/items");
-    assert.equal(["blocked", "requires_revalidation"].includes(items.json.items[0].status), true);
+    assert.equal(confirmed.status, 409);
+    assert.equal(confirmed.json.code, "stale_preview");
     assert.equal(writes.length, 0);
   });
 

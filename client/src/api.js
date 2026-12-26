@@ -957,6 +957,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body || {}),
     }),
+  updateGiniFullSyncBatchLimit: (body) =>
+    request("/api/admin/platforms/gini/full-sync/batch-limit", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
   giniCommissionPreview: (params = {}) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {

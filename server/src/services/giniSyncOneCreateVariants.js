@@ -6,7 +6,6 @@ import { GiniColorMapping } from "../models/GiniColorMapping.js";
 import { GiniSizeMapping } from "../models/GiniSizeMapping.js";
 import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
 import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
-import { GiniSyncOneCreateLock } from "../models/GiniSyncOneCreateLock.js";
 import { GiniSyncOnePreview } from "../models/GiniSyncOnePreview.js";
 import { GiniVariantSku } from "../models/GiniVariantSku.js";
 import { downloadGiniSourceImage } from "../utils/giniImageDownload.js";
@@ -40,6 +39,7 @@ import { evaluateGiniVendorEligibility } from "./giniVendorMapping.js";
 import { loadEligibilityContext, skuConflicts } from "./giniVariantMapping.js";
 import { giniSyncOneLockOwner, verifyGiniSyncOneRemote } from "./giniSyncOne.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
+import { acquireGiniCreateLock, releaseGiniCreateLock } from "./giniCreateLock.js";
 import {
   claimReadyGiniPreview,
   expireGiniPreviewAfterLookupFailure,
@@ -49,7 +49,6 @@ import {
 } from "../utils/giniRetry.js";
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
-const CREATE_LOCK_MS = 2 * 60 * 1000;
 const DEFAULT_SECURITY_STOCK = 1;
 const PARENT_TEMP_QUANTITY = 0;
 const VARIANT_SKU_COVERAGE_NOTE =
@@ -879,22 +878,8 @@ export async function previewGiniSyncOneCreateVariants(productId, administrator,
   return previewCreateVariantsFromSource(productId, administrator, options);
 }
 
-async function acquireCreateLock(merchantId, sku, previewId, idempotencyKey) {
-  const now = new Date();
-  await GiniSyncOneCreateLock.deleteMany({ merchantId, sku, expiresAt: { $lte: now } });
-  try {
-    await GiniSyncOneCreateLock.create({
-      merchantId,
-      sku,
-      previewId,
-      idempotencyKey,
-      status: "creating",
-      expiresAt: new Date(Date.now() + CREATE_LOCK_MS),
-    });
-  } catch (err) {
-    if (err?.code === 11000) fail("A create for this SKU is already in progress.", 409, "concurrent_create");
-    throw err;
-  }
+async function acquireCreateLock(merchantId, sku, previewId, idempotencyKey, owner = "") {
+  return acquireGiniCreateLock({ merchantId, sku, previewId, idempotencyKey, owner });
 }
 
 async function persistParentIdentity(preview, remoteId, attemptId) {
@@ -1154,7 +1139,7 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
     fail("The SKU already exists in Gini. Creation stopped.", 409, "duplicate_sku_conflict");
   }
 
-  await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey);
+  await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey, lockOwner);
   claimedPreview.consumedAt = new Date();
   claimedPreview.status = "creating_parent";
   await claimedPreview.save();
@@ -1298,7 +1283,7 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
 
     return completeVariantCreation({ credentials, preview, attempt, remoteId, payload, images });
   } finally {
-    await GiniSyncOneCreateLock.deleteOne({ merchantId: preview.merchantId, sku: preview.sku });
+    await releaseGiniCreateLock({ merchantId: preview.merchantId, sku: preview.sku, owner: lockOwner });
   }
   } finally {
     await releaseGiniPreviewClaim(claimedPreview);
@@ -1467,7 +1452,7 @@ export async function resumeGiniSyncOneCreateVariants(input = {}, administrator 
     jobId: options.jobId || "",
   });
   try {
-  await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey);
+  await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey, lockOwner);
     const existingVariants = await readVariants(credentials, remoteId);
     const expected = (preview.createPayload || preview.payload).variants.variants;
     const unexpected = existingVariants.filter((row) => !expected.some((item) => item.sku === String(row.sku || "")));
@@ -1515,7 +1500,7 @@ export async function resumeGiniSyncOneCreateVariants(input = {}, administrator 
       images,
     });
   } finally {
-    await GiniSyncOneCreateLock.deleteOne({ merchantId: preview.merchantId, sku: preview.sku });
+    await releaseGiniCreateLock({ merchantId: preview.merchantId, sku: preview.sku, owner: lockOwner });
     if (writeLock?.created !== false) {
       await releaseGiniProductWriteLock({
         merchantId: preview.merchantId,
