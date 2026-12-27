@@ -371,6 +371,7 @@ async function createAuthorizedBatch(campaign, confirmation, items) {
       variantSkus: item.variantSkus || [],
       sourceFingerprint: item.sourceFingerprint,
       payloadFingerprint: item.payloadFingerprint,
+      verificationEvidence: item.verificationEvidence || {},
       status: "pending",
     }))
   );

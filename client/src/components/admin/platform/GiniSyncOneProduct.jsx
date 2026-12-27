@@ -75,6 +75,10 @@ export default function GiniSyncOneProduct({ t }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState(null);
+  const [adoption, setAdoption] = useState(null);
+  const [adoptionResult, setAdoptionResult] = useState(null);
+  const [ackAdoptNoRemote, setAckAdoptNoRemote] = useState(false);
+  const [ackAdoptLocalOnly, setAckAdoptLocalOnly] = useState(false);
 
   async function loadAttempts() {
     try {
@@ -132,6 +136,10 @@ export default function GiniSyncOneProduct({ t }) {
     setRemote(null);
     setPreview(null);
     setResult(null);
+    setAdoption(null);
+    setAdoptionResult(null);
+    setAckAdoptNoRemote(false);
+    setAckAdoptLocalOnly(false);
     resetConfirmations();
     setError("");
   }
@@ -398,6 +406,136 @@ export default function GiniSyncOneProduct({ t }) {
                 onChange={(event) => setSecurityStock(event.target.value)}
                 aria-label={t.giniSyncOneSecurityStock}
               />
+            ) : null}
+          </div>
+          <div className="mt-5 rounded-2xl bg-cream p-4">
+            <h4 className="font-extrabold text-brown">{t.giniBaselineAdopt}</h4>
+            <p className="mt-2 text-sm text-brown/70">{t.giniBaselineAdoptHint}</p>
+            <ul className="mt-2 list-disc space-y-1 ps-5 text-sm text-brown/70">
+              <li>{t.giniBaselineAdoptNoRemoteWrite}</li>
+              <li>{t.giniBaselineAdoptMatchSnapshot}</li>
+              <li>{t.giniBaselineAdoptMismatchIdentity}</li>
+            </ul>
+            <button
+              className={`${BUTTON} mt-4`}
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                run(async () => {
+                  const data = await api.previewGiniBaselineAdoption(selected.productId);
+                  setAdoption(data);
+                  setAdoptionResult(null);
+                  setAckAdoptNoRemote(false);
+                  setAckAdoptLocalOnly(false);
+                  if (data.remoteIdentity?.lookupFailed) {
+                    setError(
+                      data.remoteIdentity.reason === "rate_limited" ? t.giniRateLimited : t.giniLookupFailedFreshPreview
+                    );
+                  }
+                })
+              }
+            >
+              {t.giniBaselineAdopt}
+            </button>
+            {adoption ? (
+              <div className="mt-4 space-y-3 text-sm text-brown">
+                <h5 className="font-bold">{t.giniBaselineAdoptPreview}</h5>
+                <dl className="grid gap-2 md:grid-cols-2">
+                  <div>
+                    <dt className="text-brown/60">BrownStore</dt>
+                    <dd dir="ltr">
+                      {adoption.brownstoreProductId} · {adoption.sku}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-brown/60">Gini</dt>
+                    <dd dir="ltr">
+                      {adoption.giniProductId || "—"} · {adoption.remoteSku || "—"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-brown/60">{t.giniBaselineAdoptLocalPrice}</dt>
+                    <dd>{money(adoption.localApprovedPrice)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-brown/60">{t.giniBaselineAdoptLocalStock}</dt>
+                    <dd>{display(adoption.localApprovedStock)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-brown/60">{t.giniBaselineAdoptRemotePrice}</dt>
+                    <dd>{money(adoption.remotePrice)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-brown/60">{t.giniBaselineAdoptRemoteStock}</dt>
+                    <dd>{display(adoption.remoteStock)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-brown/60">{t.giniBaselineAdoptRemoteVisibility}</dt>
+                    <dd>{display(adoption.remoteVisibility)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-brown/60">{t.giniBaselineAdoptVerifiedAt}</dt>
+                    <dd>{adoption.verifiedAt ? new Date(adoption.verifiedAt).toLocaleString() : "—"}</dd>
+                  </div>
+                </dl>
+                <p className="font-semibold">
+                  {t.giniBaselineAdoptProposedResult}:{" "}
+                  {adoption.result === "identity_and_snapshot"
+                    ? t.giniBaselineAdoptIdentityAndSnapshot
+                    : adoption.result === "identity_only"
+                      ? t.giniBaselineAdoptIdentityOnly
+                      : t.giniBaselineAdoptBlocked}
+                </p>
+                {adoption.blockers?.length ? (
+                  <p className="text-sm font-semibold text-brown">{adoption.blockers.join(", ")}</p>
+                ) : null}
+                {adoption.status === "ready_for_confirmation" && !adoption.blocked ? (
+                  <div className="space-y-2">
+                    <label className="flex items-start gap-2">
+                      <input
+                        type="checkbox"
+                        checked={ackAdoptNoRemote}
+                        onChange={(event) => setAckAdoptNoRemote(event.target.checked)}
+                      />
+                      <span>{t.giniBaselineAdoptAckNoRemote}</span>
+                    </label>
+                    <label className="flex items-start gap-2">
+                      <input
+                        type="checkbox"
+                        checked={ackAdoptLocalOnly}
+                        onChange={(event) => setAckAdoptLocalOnly(event.target.checked)}
+                      />
+                      <span>{t.giniBaselineAdoptAckLocalOnly}</span>
+                    </label>
+                    <button
+                      className={BUTTON}
+                      type="button"
+                      disabled={busy || !ackAdoptNoRemote || !ackAdoptLocalOnly}
+                      onClick={() =>
+                        run(async () => {
+                          const data = await api.confirmGiniBaselineAdoption({
+                            previewId: adoption.previewId,
+                            confirm: true,
+                            acknowledgeNoRemoteWrite: true,
+                            acknowledgeLocalPersistenceOnly: true,
+                          });
+                          setAdoptionResult(data);
+                          setAdoption(data);
+                        })
+                      }
+                    >
+                      {t.giniBaselineAdoptConfirm}
+                    </button>
+                  </div>
+                ) : null}
+                {adoptionResult ? (
+                  <p className="font-semibold">
+                    {adoptionResult.result === "identity_and_snapshot"
+                      ? t.giniBaselineAdoptIdentityAndSnapshot
+                      : t.giniBaselineAdoptIdentityOnly}
+                  </p>
+                ) : null}
+              </div>
             ) : null}
           </div>
         </section>

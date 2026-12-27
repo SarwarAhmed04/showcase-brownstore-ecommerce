@@ -10,6 +10,7 @@ import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
 import { GiniProductWriteLock } from "../models/GiniProductWriteLock.js";
 import { GiniSyncOneCreateLock } from "../models/GiniSyncOneCreateLock.js";
 import { GiniSyncSnapshot } from "../models/GiniSyncSnapshot.js";
+import { GiniBaselineAdoption } from "../models/GiniBaselineAdoption.js";
 import { GiniClientError } from "./giniClient.js";
 
 function fail(message, status = 400, code = "") {
@@ -30,6 +31,7 @@ const REQUIRED_INDEXES = [
   { model: GiniProductIdentity, keys: { merchantId: 1, brownstoreProductId: 1 }, unique: true },
   { model: GiniProductIdentity, keys: { merchantId: 1, giniProductId: 1 }, unique: true },
   { model: GiniSyncSnapshot, keys: { merchantId: 1, brownstoreProductId: 1 }, unique: true },
+  { model: GiniBaselineAdoption, keys: { merchantId: 1, brownstoreProductId: 1, createdAt: -1 }, unique: false },
 ];
 
 function sameKeys(actual = {}, expected = {}) {

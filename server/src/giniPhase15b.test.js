@@ -17,6 +17,7 @@ import { GiniConnection } from "./models/GiniConnection.js";
 import { GiniCollectionMapping } from "./models/GiniCollectionMapping.js";
 import { GiniProductIdentity } from "./models/GiniProductIdentity.js";
 import { GiniSyncSnapshot } from "./models/GiniSyncSnapshot.js";
+import { GiniBaselineAdoption } from "./models/GiniBaselineAdoption.js";
 import { GiniFullSyncPreviewJob } from "./models/GiniFullSyncPreviewJob.js";
 import { GiniFullSyncConfig } from "./models/GiniFullSyncConfig.js";
 import { GiniFullSyncJob } from "./models/GiniFullSyncJob.js";
@@ -319,6 +320,7 @@ describe("Gini Phase 15B production gate and controlled pilot", { concurrency: 1
       GiniSyncOneCreateLock.syncIndexes(),
       GiniProductIdentity.syncIndexes(),
       GiniSyncSnapshot.syncIndexes(),
+      GiniBaselineAdoption.syncIndexes(),
     ]);
   });
 

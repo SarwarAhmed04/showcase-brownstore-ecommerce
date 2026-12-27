@@ -13,6 +13,7 @@ import {
   resumeGiniSyncOneCreateVariants,
 } from "../services/giniSyncOneCreateVariants.js";
 import { confirmGiniSyncOneUpdateVariants } from "../services/giniSyncOneUpdateVariants.js";
+import { confirmGiniBaselineAdoption, previewGiniBaselineAdoption } from "../services/giniBaselineAdoption.js";
 import { assertNoGiniSecretLeak } from "../utils/giniRedact.js";
 import { sendGiniRouteError } from "../utils/giniRouteError.js";
 
@@ -51,6 +52,24 @@ giniSyncOneRouter.post("/platforms/gini/sync-one/verify-remote", async (req, res
     res.json(assertNoGiniSecretLeak(await verifyGiniSyncOneRemote(req.body?.productId), ""));
   } catch (err) {
     fail(res, err, "Failed to verify the remote Gini product");
+  }
+});
+
+giniSyncOneRouter.post("/platforms/gini/sync-one/baseline-adoption/preview", async (req, res) => {
+  try {
+    res.json(
+      assertNoGiniSecretLeak(await previewGiniBaselineAdoption(req.body?.productId, administrator(req)), "")
+    );
+  } catch (err) {
+    fail(res, err, "Failed to verify the existing Gini product for baseline adoption");
+  }
+});
+
+giniSyncOneRouter.post("/platforms/gini/sync-one/baseline-adoption/confirm", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await confirmGiniBaselineAdoption(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to confirm local Gini baseline adoption");
   }
 });
 

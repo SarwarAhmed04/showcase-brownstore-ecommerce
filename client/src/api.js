@@ -716,6 +716,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ productId }),
     }),
+  previewGiniBaselineAdoption: (productId) =>
+    request("/api/admin/platforms/gini/sync-one/baseline-adoption/preview", {
+      method: "POST",
+      body: JSON.stringify({ productId }),
+    }),
+  confirmGiniBaselineAdoption: (body) =>
+    request("/api/admin/platforms/gini/sync-one/baseline-adoption/confirm", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   previewGiniSyncOne: (productId, options = {}) =>
     request("/api/admin/platforms/gini/sync-one/preview", {
       method: "POST",

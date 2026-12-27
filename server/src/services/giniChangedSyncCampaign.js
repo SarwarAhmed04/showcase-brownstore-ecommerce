@@ -39,6 +39,7 @@ import {
   resolvePrepareScope,
   snapshotsForPage,
 } from "./giniCampaignPilotScope.js";
+import { adoptionsForPage } from "./giniBaselineAdoption.js";
 
 const PAGE_SIZE = 100;
 const PAGE_LIMIT_MAX = 50;
@@ -691,13 +692,19 @@ async function reserveSkusForPage(campaign, items) {
   }
 }
 
-function evaluateCandidate(row, { product, identity, snapshot, verified, context, campaign }) {
+function evaluateCandidate(row, { product, identity, snapshot, adoption, verified, context, campaign }) {
   if (verified) return { include: false, reason: "already_verified_for_preview" };
   if (!product) return { include: false, reason: "missing_source_product" };
   if (isAnyOperationallyExcludedSku([row.sku, ...outboundSkus(row).variants])) {
     return { include: false, reason: "operational_sku_excluded" };
   }
-  const pilot = evaluatePilotCandidate(row, { product, identity, snapshot, scope: campaign.approvalScope || {} });
+  const pilot = evaluatePilotCandidate(row, {
+    product,
+    identity,
+    snapshot,
+    adoption,
+    scope: campaign.approvalScope || {},
+  });
   if (!pilot.ok) return { include: false, reason: pilot.reason };
   const liveFingerprint = sourceFingerprint(product);
   const previousSku = String(row.freshness?.effectiveSku || row.sku || "");
@@ -746,6 +753,20 @@ function evaluateCandidate(row, { product, identity, snapshot, verified, context
     remoteVisibility: row.remoteVisibility,
     proposedVisibility: derivedProposedVisibility(row),
     visibilityPolicy: action.startsWith("READY_TO_CREATE") ? "create_hidden" : "preserve_existing",
+    verificationEvidence:
+      adoption && (!snapshot || snapshot.status !== "verified")
+        ? {
+            identityOnlyBaseline: adoption.result === "identity_only",
+            baselineAdoptionId: String(adoption._id),
+            adoptedGiniProductId: String(adoption.giniProductId || ""),
+            adoptedRemotePrice: adoption.remotePrice,
+            adoptedRemoteStock: adoption.remoteStock,
+            adoptedRemoteVisibility: adoption.remoteVisibility,
+            adoptedVerifiedAt: adoption.verifiedAt || adoption.adoptedAt,
+            approvedPrice: row.proposedPrice,
+            approvedStock: row.proposedStock,
+          }
+        : {},
     status: "pending",
   };
   item.payloadFingerprint = payloadFingerprint(item);
@@ -801,6 +822,7 @@ async function runPreparation(campaignId) {
       const protection = await pageProtectionContext(live.merchantId, pageProducts, context);
       const verified = await verifiedIdsForPage(live.merchantId, live.previewJobId, productIds);
       const snapshots = isPilotScope(live.approvalScope) ? await snapshotsForPage(live.merchantId, productIds) : new Map();
+      const adoptions = isPilotScope(live.approvalScope) ? await adoptionsForPage(live.merchantId, productIds) : new Map();
 
       let excluded = 0;
       const pendingItems = [];
@@ -811,6 +833,7 @@ async function runPreparation(campaignId) {
           product,
           identity: protection.identitiesByProduct.get(productId) || null,
           snapshot: snapshots.get(productId) || null,
+          adoption: adoptions.get(productId) || null,
           verified: verified.has(productId),
           context: protection,
           campaign: live,

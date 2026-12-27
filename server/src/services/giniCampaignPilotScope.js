@@ -5,6 +5,7 @@ import { GiniFullSyncPreviewResult } from "../models/GiniFullSyncPreviewResult.j
 import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
 import { GiniSyncSnapshot } from "../models/GiniSyncSnapshot.js";
 import { GiniClientError } from "./giniClient.js";
+import { isFreshAdoptedBaseline, latestAdoptedBaseline } from "./giniBaselineAdoption.js";
 import { isOperationallyExcludedSku, operationalExclusionForSku } from "./giniOperationalExclusions.js";
 import { requiresFrozenPilotScope } from "./giniBulkExecutionGate.js";
 import { effectiveParentSku } from "../utils/giniSkuGroups.js";
@@ -118,6 +119,7 @@ export function buildPilotApprovalScope(input = {}, previewJobId = "") {
     allowedActions: [...PILOT_ALLOWED_ACTIONS],
     requireVerifiedIdentity: true,
     requireVerifiedSnapshot: true,
+    allowIdentityOnlyWithAdoptionEvidence: true,
     simpleUpdatesOnly: true,
     excludeBlocked: true,
     excludeUnsupported: true,
@@ -146,6 +148,7 @@ export function pilotScopeFingerprint(scope = {}) {
     allowedActions: [...(scope.allowedActions || [])].sort(),
     requireVerifiedIdentity: scope.requireVerifiedIdentity === true,
     requireVerifiedSnapshot: scope.requireVerifiedSnapshot === true,
+    allowIdentityOnlyWithAdoptionEvidence: scope.allowIdentityOnlyWithAdoptionEvidence === true,
   });
 }
 
@@ -191,11 +194,31 @@ export async function snapshotsForPage(merchantId, productIds) {
   const rows = await GiniSyncSnapshot.find({
     merchantId,
     brownstoreProductId: { $in: productIds },
-    status: "verified",
   })
-    .select("brownstoreProductId giniProductId status")
+    .select("brownstoreProductId giniProductId status proposedPrice proposedStock verifiedAt")
     .lean();
   return new Map(rows.map((row) => [String(row.brownstoreProductId), row]));
+}
+
+function snapshotPilotBlocker(snapshot, identity) {
+  if (!snapshot) return "";
+  if (snapshot.status !== "verified") return "uncertain_snapshot";
+  if (snapshot.giniProductId && identity?.giniProductId && String(snapshot.giniProductId) !== String(identity.giniProductId)) {
+    return "snapshot_identity_mismatch";
+  }
+  return "";
+}
+
+export function identityOnlyAdoptionAllowed(adoption, identity, pair = {}) {
+  if (!adoption || adoption.result !== "identity_only") {
+    return { ok: false, reason: "missing_adoption_evidence" };
+  }
+  return isFreshAdoptedBaseline(adoption, {
+    merchantId: identity?.merchantId,
+    productId: pair.productId || identity?.brownstoreProductId,
+    sku: pair.sku || identity?.sku,
+    giniProductId: identity?.giniProductId,
+  });
 }
 
 export async function assertPilotPairBindings(merchantId, scope = {}, { previewJobId = "", requirePreview = false } = {}) {
@@ -235,11 +258,24 @@ export async function assertPilotPairBindings(merchantId, scope = {}, { previewJ
     const snapshot = await GiniSyncSnapshot.findOne({
       merchantId: String(merchantId),
       brownstoreProductId: pair.productId,
-      status: "verified",
     }).lean();
-    if (!snapshot) fail("Pilot products require a verified snapshot.", 409, "missing_verified_snapshot");
-    if (snapshot.giniProductId && String(snapshot.giniProductId) !== String(identity.giniProductId)) {
+    const snapshotBlocker = snapshotPilotBlocker(snapshot, identity);
+    if (snapshotBlocker === "uncertain_snapshot") {
+      fail("Pilot products cannot use a stale, provisional, or uncertain snapshot.", 409, "uncertain_snapshot");
+    }
+    if (snapshotBlocker === "snapshot_identity_mismatch") {
       fail("Pilot snapshot identity does not match the verified remote identity.", 409, "snapshot_identity_mismatch");
+    }
+    if (!snapshot || snapshot.status !== "verified") {
+      const adoption = await latestAdoptedBaseline(merchantId, pair.productId);
+      const allowed = identityOnlyAdoptionAllowed(adoption, identity, pair);
+      if (!allowed.ok) {
+        fail(
+          "Pilot products require a verified snapshot or fresh approved identity-only baseline adoption evidence.",
+          409,
+          allowed.reason || "missing_adoption_evidence"
+        );
+      }
     }
     if (requirePreview) {
       const previewId = String(previewJobId || scope.previewJobId || "");
@@ -262,7 +298,7 @@ export async function assertPilotPairBindings(merchantId, scope = {}, { previewJ
   return pairs;
 }
 
-export function evaluatePilotCandidate(row, { product, identity, snapshot, scope }) {
+export function evaluatePilotCandidate(row, { product, identity, snapshot, adoption, scope }) {
   if (!isPilotScope(scope)) return { ok: true };
   const productId = String(row.brownstoreProductId || product?._id || "");
   const sku = String(row.sku || "");
@@ -285,11 +321,11 @@ export function evaluatePilotCandidate(row, { product, identity, snapshot, scope
   if (row.remoteGiniId && String(identity.giniProductId) !== String(row.remoteGiniId)) {
     return { ok: false, reason: "identity_mismatch" };
   }
+  const snapshotBlocker = snapshotPilotBlocker(snapshot, identity);
+  if (snapshotBlocker) return { ok: false, reason: snapshotBlocker };
   if (!snapshot || snapshot.status !== "verified") {
-    return { ok: false, reason: "missing_verified_snapshot" };
-  }
-  if (snapshot.giniProductId && String(snapshot.giniProductId) !== String(identity.giniProductId)) {
-    return { ok: false, reason: "snapshot_identity_mismatch" };
+    const allowed = identityOnlyAdoptionAllowed(adoption, identity, pair);
+    if (!allowed.ok) return { ok: false, reason: allowed.reason || "missing_adoption_evidence" };
   }
   return { ok: true };
 }

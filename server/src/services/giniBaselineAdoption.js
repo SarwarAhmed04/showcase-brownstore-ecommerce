@@ -1,0 +1,505 @@
+import crypto from "node:crypto";
+import { GiniBaselineAdoption } from "../models/GiniBaselineAdoption.js";
+import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
+import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
+import { GiniSyncSnapshot } from "../models/GiniSyncSnapshot.js";
+import { GiniClientError } from "./giniClient.js";
+import { validateGiniSyncOneProduct, verifyGiniSyncOneRemote } from "./giniSyncOne.js";
+import { loadPreviewContext, PRODUCT_SELECT, sourceFingerprint } from "./giniFullSyncReadiness.js";
+import { persistIdentityIfSafe, persistVerifiedSyncOneUpdate } from "./giniVerifiedPersistence.js";
+import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
+import { isOperationallyExcludedSku } from "./giniOperationalExclusions.js";
+import { Product } from "../models/Product.js";
+import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
+import { sanitizeGiniText } from "../utils/giniRedact.js";
+
+const PREVIEW_TTL_MS = 10 * 60 * 1000;
+export const BASELINE_ADOPTION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+
+function fail(message, status = 400, code = "") {
+  throw new GiniClientError(message, { status, code });
+}
+
+function fingerprintOf(parts) {
+  return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+function asNumber(value) {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? amount : null;
+}
+
+function visibilityValue(value) {
+  if (value == null || value === "") return null;
+  if (value === true || value === 1 || value === "1") return 1;
+  if (value === false || value === 0 || value === "0") return 0;
+  return value;
+}
+
+function valuesMatch(left, right) {
+  return asNumber(left) != null && asNumber(right) != null && Number(left) === Number(right);
+}
+
+function lockOwner(productId) {
+  return `baseline_adopt:${String(productId || "")}`;
+}
+
+function publicAdoption(row) {
+  if (!row) return null;
+  return {
+    previewId: String(row._id),
+    merchantId: row.merchantId,
+    brownstoreProductId: row.brownstoreProductId,
+    sku: row.sku,
+    giniProductId: row.giniProductId,
+    remoteSku: row.remoteSku,
+    localApprovedPrice: row.localApprovedPrice,
+    localApprovedStock: row.localApprovedStock,
+    remotePrice: row.remotePrice,
+    remoteStock: row.remoteStock,
+    remoteVisibility: row.remoteVisibility,
+    proposedPrice: row.proposedPrice,
+    proposedStock: row.proposedStock,
+    result: row.result,
+    blockers: row.blockers || [],
+    blocked: row.result === "blocked" || row.status === "blocked",
+    status: row.status,
+    verifiedAt: row.verifiedAt,
+    expiresAt: row.expiresAt,
+    adoptedAt: row.adoptedAt,
+    identityPersisted: row.identityPersisted === true,
+    snapshotPersisted: row.snapshotPersisted === true,
+    remoteWrites: 0,
+    noRemoteWrite: true,
+    fingerprint: row.fingerprint,
+    evidence: row.evidence || {},
+  };
+}
+
+async function ownershipBlockers(merchantId, productId, remoteId, sku) {
+  const blockers = [];
+  const productKey = String(productId);
+  const remoteKey = String(remoteId || "");
+  const byProduct = await GiniProductIdentity.findOne({ merchantId, brownstoreProductId: productKey }).lean();
+  const byRemote = remoteKey
+    ? await GiniProductIdentity.findOne({ merchantId, giniProductId: remoteKey }).lean()
+    : null;
+  if (byProduct && remoteKey && String(byProduct.giniProductId) !== remoteKey) {
+    blockers.push("identity_owned_by_product");
+  }
+  if (byRemote && String(byRemote.brownstoreProductId) !== productKey) {
+    blockers.push("identity_owned_by_remote");
+  }
+  const skuKey = normalizeGiniSku(sku);
+  if (skuKey) {
+    const identities = await GiniProductIdentity.find({ merchantId }).select("brownstoreProductId giniProductId sku").lean();
+    const conflict = identities.find(
+      (row) =>
+        normalizeGiniSku(row.sku) === skuKey &&
+        (String(row.brownstoreProductId) !== productKey || (remoteKey && String(row.giniProductId) !== remoteKey))
+    );
+    if (conflict) blockers.push("duplicate_sku_identity");
+  }
+  return { blockers, byProduct, byRemote };
+}
+
+async function inspectBaseline(productId) {
+  const local = await validateGiniSyncOneProduct(productId);
+  const merchantId = String(local.merchant?.merchantId || "");
+  const blockers = [];
+  if (!merchantId) blockers.push("not_connected");
+  if (local.merchant?.connected !== true) blockers.push("not_connected");
+  if (isOperationallyExcludedSku(local.sku)) blockers.push("operational_sku_excluded");
+  if (local.genuineVariants) blockers.push("genuine_variants");
+  for (const check of local.checks || []) {
+    if (!check.ok) blockers.push(check.reason || check.id);
+  }
+
+  const product = await Product.findById(local.product.productId).select(PRODUCT_SELECT).lean();
+  const context = merchantId ? await loadPreviewContext(merchantId, { liveDuplicateGroups: true }) : {};
+  const liveSourceFingerprint = product ? sourceFingerprint(product) : "";
+
+  let remote = null;
+  if (local.sku && !isOperationallyExcludedSku(local.sku)) {
+    remote = await verifyGiniSyncOneRemote(productId);
+  }
+
+  const remoteIdentity = remote?.remoteIdentity || {};
+  const remoteDetail = remote?.remoteDetail || null;
+  if (remoteIdentity.lookupFailed) blockers.push("failed_remote_lookup");
+  else if (remoteIdentity.status === "ambiguous") blockers.push("ambiguous_remote_match");
+  else if (remoteIdentity.status === "normalization_collision") blockers.push("normalization_collision");
+  else if (remoteIdentity.verified !== true) blockers.push(remoteIdentity.reason || "remote_not_verified");
+  if (remoteIdentity.merchantId && merchantId && String(remoteIdentity.merchantId) !== merchantId) {
+    blockers.push("merchant_mismatch");
+  }
+  if (remoteDetail && String(remoteDetail.sku || "") !== String(local.sku || "")) {
+    blockers.push("remote_sku_mismatch");
+  }
+
+  const remoteId = String(remoteIdentity.remoteProductId || remoteDetail?.id || "");
+  const ownership = merchantId
+    ? await ownershipBlockers(merchantId, local.product.productId, remoteId, local.sku)
+    : { blockers: ["not_connected"] };
+  blockers.push(...ownership.blockers);
+
+  const localApprovedPrice = asNumber(local.pricing?.finalPrice);
+  const localApprovedStock = asNumber(local.stock);
+  const remotePrice = asNumber(remoteDetail?.price);
+  const remoteStock = asNumber(remoteDetail?.quantity);
+  const remoteVisibility = visibilityValue(remoteDetail?.is_visible ?? remoteIdentity.visibility);
+  const priceAndStockMatch =
+    valuesMatch(localApprovedPrice, remotePrice) && valuesMatch(localApprovedStock, remoteStock);
+
+  const uniqueBlockers = [...new Set(blockers.filter(Boolean))];
+  let result = "blocked";
+  if (!uniqueBlockers.length && remoteIdentity.verified === true && remoteId) {
+    result = priceAndStockMatch ? "identity_and_snapshot" : "identity_only";
+  }
+
+  const verifiedAt = new Date();
+  const fingerprint = fingerprintOf({
+    merchantId,
+    brownstoreProductId: String(local.product.productId),
+    sku: String(local.sku || ""),
+    sourceFingerprint: liveSourceFingerprint,
+    mappingRevisionStamp: String(context.mappingRevisionStamp || ""),
+    commissionRevisionStamp: String(context.commissionRevisionStamp || ""),
+    localApprovedPrice,
+    localApprovedStock,
+    giniProductId: remoteId,
+    remoteSku: String(remoteDetail?.sku || remoteIdentity.remoteSku || ""),
+    remotePrice,
+    remoteStock,
+    remoteVisibility,
+    result,
+    blockers: uniqueBlockers,
+  });
+
+  return {
+    merchantId,
+    brownstoreProductId: String(local.product.productId),
+    sku: String(local.sku || ""),
+    skuNormalized: normalizeGiniSku(local.sku),
+    giniProductId: remoteId,
+    remoteSku: String(remoteDetail?.sku || remoteIdentity.remoteSku || ""),
+    localApprovedPrice,
+    localApprovedStock,
+    remotePrice,
+    remoteStock,
+    remoteVisibility,
+    proposedPrice: localApprovedPrice,
+    proposedStock: localApprovedStock,
+    result,
+    blockers: uniqueBlockers,
+    fingerprint,
+    sourceFingerprint: liveSourceFingerprint,
+    mappingRevisionStamp: String(context.mappingRevisionStamp || ""),
+    commissionRevisionStamp: String(context.commissionRevisionStamp || ""),
+    verifiedAt,
+    local,
+    remote,
+    evidence: {
+      lookupFailed: remoteIdentity.lookupFailed === true,
+      confirmedAbsent: remoteIdentity.confirmedAbsent === true,
+      remoteStatus: remoteIdentity.status || "",
+      remoteReason: remoteIdentity.reason || "",
+      merchantId,
+      merchantName: local.merchant?.merchantName || "",
+      catalogAuditUsed: false,
+      provisionalCatalogEvidence: false,
+      priceAndStockMatch,
+      remoteWrites: 0,
+    },
+  };
+}
+
+export async function previewGiniBaselineAdoption(productId, administrator = {}) {
+  const inspection = await inspectBaseline(productId);
+  await GiniBaselineAdoption.updateMany(
+    {
+      merchantId: inspection.merchantId,
+      brownstoreProductId: inspection.brownstoreProductId,
+      status: { $in: ["ready_for_confirmation", "confirming"] },
+      consumedAt: null,
+    },
+    { $set: { status: "superseded" } }
+  );
+  const status = inspection.result === "blocked" ? "blocked" : "ready_for_confirmation";
+  const created = await GiniBaselineAdoption.create({
+    ...inspection,
+    status,
+    expiresAt: new Date(Date.now() + PREVIEW_TTL_MS),
+    administratorId: String(administrator.id || ""),
+    administratorEmail: String(administrator.email || ""),
+    remoteWrites: 0,
+  });
+  return {
+    ...publicAdoption(created),
+    localValidation: {
+      blocked: inspection.local.blocked,
+      checks: inspection.local.checks,
+      sku: inspection.local.sku,
+      stock: inspection.local.stock,
+      pricing: inspection.local.pricing,
+    },
+    remoteIdentity: inspection.remote?.remoteIdentity || null,
+    comparison: {
+      brownstoreProductId: inspection.brownstoreProductId,
+      brownstoreSku: inspection.sku,
+      giniProductId: inspection.giniProductId,
+      giniSku: inspection.remoteSku,
+      localApprovedPrice: inspection.localApprovedPrice,
+      localApprovedStock: inspection.localApprovedStock,
+      remotePrice: inspection.remotePrice,
+      remoteStock: inspection.remoteStock,
+      remoteVisibility: inspection.remoteVisibility,
+      verifiedAt: inspection.verifiedAt,
+      proposedResult: inspection.result,
+    },
+  };
+}
+
+async function claimAdoptionPreview(previewId) {
+  const claimed = await GiniBaselineAdoption.findOneAndUpdate(
+    {
+      _id: previewId,
+      consumedAt: null,
+      status: "ready_for_confirmation",
+      expiresAt: { $gt: new Date() },
+    },
+    { $set: { status: "confirming" } },
+    { new: true }
+  );
+  if (claimed) return claimed;
+  const latest = await GiniBaselineAdoption.findById(previewId);
+  if (!latest) fail("Adoption preview was not found.", 404, "missing_preview");
+  if (latest.consumedAt || latest.status === "adopted") {
+    fail("This adoption preview was already used.", 409, "duplicate_submission");
+  }
+  if (latest.expiresAt && latest.expiresAt.getTime() <= Date.now()) {
+    fail("This adoption preview has expired. Verify the product again.", 409, "expired_preview");
+  }
+  if (latest.status === "blocked" || latest.result === "blocked") {
+    fail("This adoption preview is blocked and cannot be confirmed.", 409, "adoption_blocked");
+  }
+  fail("This adoption preview is not ready for confirmation.", 409, "preview_not_ready");
+}
+
+export async function confirmGiniBaselineAdoption(input = {}, administrator = {}) {
+  if (input.confirm !== true) fail("Administrator confirmation is required.", 400, "confirmation_required");
+  if (input.acknowledgeNoRemoteWrite !== true) {
+    fail("Confirm that no remote Gini product update will occur.", 400, "no_remote_write_acknowledgment_required");
+  }
+  if (input.acknowledgeLocalPersistenceOnly !== true) {
+    fail("Confirm that this action persists local identity evidence only.", 400, "local_persistence_acknowledgment_required");
+  }
+  const previewId = String(input.previewId || "").trim();
+  if (!previewId) fail("Select an adoption preview.", 400, "missing_preview");
+
+  const preview = await claimAdoptionPreview(previewId);
+  const owner = lockOwner(preview.brownstoreProductId);
+  try {
+    await acquireGiniProductWriteLock({
+      merchantId: preview.merchantId,
+      brownstoreProductId: preview.brownstoreProductId,
+      sku: preview.sku,
+      owner,
+    });
+    const live = await inspectBaseline(preview.brownstoreProductId);
+    if (live.evidence.lookupFailed) {
+      preview.status = "aborted";
+      preview.consumedAt = new Date();
+      await preview.save();
+      fail("Remote lookup failed. Failed lookup is never treated as absence.", 409, "failed_remote_lookup");
+    }
+    if (
+      live.fingerprint !== preview.fingerprint ||
+      live.result !== preview.result ||
+      live.giniProductId !== preview.giniProductId ||
+      live.sku !== preview.sku ||
+      !valuesMatch(live.remotePrice, preview.remotePrice) ||
+      !valuesMatch(live.remoteStock, preview.remoteStock) ||
+      visibilityValue(live.remoteVisibility) !== visibilityValue(preview.remoteVisibility) ||
+      live.sourceFingerprint !== preview.sourceFingerprint ||
+      live.mappingRevisionStamp !== preview.mappingRevisionStamp ||
+      live.commissionRevisionStamp !== preview.commissionRevisionStamp
+    ) {
+      preview.status = "aborted";
+      preview.consumedAt = new Date();
+      await preview.save();
+      fail("Verification evidence changed before confirmation. Review a fresh adoption preview.", 409, "adoption_evidence_changed");
+    }
+    if (live.result === "blocked") {
+      preview.status = "blocked";
+      preview.consumedAt = new Date();
+      preview.blockers = live.blockers;
+      await preview.save();
+      fail("Baseline adoption is blocked.", 409, live.blockers[0] || "adoption_blocked");
+    }
+
+    const identity = await persistIdentityIfSafe(
+      live.merchantId,
+      live.brownstoreProductId,
+      live.giniProductId,
+      live.sku,
+      ""
+    );
+    if (!identity.ok) {
+      preview.status = "aborted";
+      preview.consumedAt = new Date();
+      await preview.save();
+      fail("Identity ownership checks blocked baseline adoption.", 409, identity.reason || "identity_persist_failed");
+    }
+
+    let snapshotPersisted = false;
+    if (live.result === "identity_and_snapshot") {
+      const persisted = await persistVerifiedSyncOneUpdate({
+        merchantId: live.merchantId,
+        productId: live.brownstoreProductId,
+        remoteGiniId: live.giniProductId,
+        sku: live.sku,
+        attemptId: "",
+        action: "baseline_adopt",
+      });
+      if (!persisted.persisted) {
+        preview.status = "aborted";
+        preview.consumedAt = new Date();
+        await preview.save();
+        fail("Verified snapshot persistence failed.", 409, persisted.reason || "snapshot_persist_failed");
+      }
+      snapshotPersisted = true;
+    } else {
+      const existingSnapshot = await GiniSyncSnapshot.findOne({
+        merchantId: live.merchantId,
+        brownstoreProductId: live.brownstoreProductId,
+        status: "verified",
+      }).lean();
+      if (existingSnapshot) {
+        preview.status = "aborted";
+        preview.consumedAt = new Date();
+        await preview.save();
+        fail(
+          "Mismatched remote values cannot keep or fabricate a verified snapshot.",
+          409,
+          "mismatched_verified_snapshot"
+        );
+      }
+    }
+
+    const verifiedSuccess = await GiniSyncOneAttempt.countDocuments({
+      merchantId: live.merchantId,
+      brownstoreProductId: live.brownstoreProductId,
+      requestStatus: "verified_success",
+      createdAt: { $gte: preview.createdAt },
+    });
+    if (verifiedSuccess > 0) {
+      fail("Baseline adoption must not create a verified-success Sync One attempt.", 500, "fabricated_verified_success");
+    }
+
+    preview.status = "adopted";
+    preview.consumedAt = new Date();
+    preview.adoptedAt = new Date();
+    preview.identityPersisted = true;
+    preview.snapshotPersisted = snapshotPersisted;
+    preview.remoteWrites = 0;
+    preview.verifiedAt = live.verifiedAt;
+    preview.remotePrice = live.remotePrice;
+    preview.remoteStock = live.remoteStock;
+    preview.remoteVisibility = live.remoteVisibility;
+    preview.administratorId = String(administrator.id || preview.administratorId || "");
+    preview.administratorEmail = String(administrator.email || preview.administratorEmail || "");
+    preview.evidence = {
+      ...(preview.evidence || {}),
+      ...live.evidence,
+      confirmedFingerprint: live.fingerprint,
+      remoteWrites: 0,
+    };
+    await preview.save();
+    return publicAdoption(preview);
+  } catch (err) {
+    if (preview.status === "confirming") {
+      preview.status = "ready_for_confirmation";
+      await preview.save();
+    }
+    if (err instanceof GiniClientError) throw err;
+    fail(sanitizeGiniText(err?.message || "Baseline adoption failed."), 500, "adoption_failed");
+  } finally {
+    await releaseGiniProductWriteLock({
+      merchantId: preview.merchantId,
+      brownstoreProductId: preview.brownstoreProductId,
+      owner,
+    });
+  }
+}
+
+export async function latestAdoptedBaseline(merchantId, productId) {
+  if (!merchantId || !productId) return null;
+  return GiniBaselineAdoption.findOne({
+    merchantId: String(merchantId),
+    brownstoreProductId: String(productId),
+    status: "adopted",
+  })
+    .sort({ adoptedAt: -1, createdAt: -1 })
+    .lean();
+}
+
+export async function adoptionsForPage(merchantId, productIds = []) {
+  if (!productIds.length) return new Map();
+  const rows = await GiniBaselineAdoption.find({
+    merchantId: String(merchantId),
+    brownstoreProductId: { $in: productIds.map(String) },
+    status: "adopted",
+  })
+    .sort({ adoptedAt: -1, createdAt: -1 })
+    .lean();
+  const map = new Map();
+  for (const row of rows) {
+    const key = String(row.brownstoreProductId);
+    if (!map.has(key)) map.set(key, row);
+  }
+  return map;
+}
+
+export function isFreshAdoptedBaseline(adoption, { merchantId, productId, sku, giniProductId } = {}) {
+  if (!adoption || adoption.status !== "adopted") return { ok: false, reason: "missing_adoption_evidence" };
+  if (String(adoption.merchantId) !== String(merchantId || adoption.merchantId)) {
+    return { ok: false, reason: "merchant_mismatch" };
+  }
+  if (productId && String(adoption.brownstoreProductId) !== String(productId)) {
+    return { ok: false, reason: "adoption_product_mismatch" };
+  }
+  if (sku && normalizeGiniSku(adoption.sku) !== normalizeGiniSku(sku)) {
+    return { ok: false, reason: "adoption_sku_mismatch" };
+  }
+  if (giniProductId && String(adoption.giniProductId) !== String(giniProductId)) {
+    return { ok: false, reason: "adoption_identity_mismatch" };
+  }
+  if (!adoption.giniProductId || !adoption.sku) return { ok: false, reason: "missing_adoption_evidence" };
+  if (adoption.remotePrice == null || adoption.remoteStock == null || adoption.remoteVisibility == null) {
+    return { ok: false, reason: "incomplete_adoption_evidence" };
+  }
+  const verifiedAt = adoption.verifiedAt || adoption.adoptedAt;
+  const age = verifiedAt ? Date.now() - new Date(verifiedAt).getTime() : Number.POSITIVE_INFINITY;
+  if (!Number.isFinite(age) || age > BASELINE_ADOPTION_MAX_AGE_MS) {
+    return { ok: false, reason: "stale_adoption_evidence" };
+  }
+  return { ok: true };
+}
+
+export function adoptedRemoteEvidenceChanged(adoption, remote = {}) {
+  if (!adoption) return true;
+  if (remote.remoteGiniId && String(adoption.giniProductId) !== String(remote.remoteGiniId)) return true;
+  if (remote.remoteSku && normalizeGiniSku(adoption.remoteSku || adoption.sku) !== normalizeGiniSku(remote.remoteSku)) {
+    return true;
+  }
+  if (remote.remotePrice != null && !valuesMatch(adoption.remotePrice, remote.remotePrice)) return true;
+  if (remote.remoteStock != null && !valuesMatch(adoption.remoteStock, remote.remoteStock)) return true;
+  if (
+    remote.remoteVisibility != null &&
+    visibilityValue(adoption.remoteVisibility) !== visibilityValue(remote.remoteVisibility)
+  ) {
+    return true;
+  }
+  return false;
+}

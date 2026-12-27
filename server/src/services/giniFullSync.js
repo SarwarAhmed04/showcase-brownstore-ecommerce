@@ -29,6 +29,7 @@ import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { markGiniSnapshotAttemptPending, recordVerifiedGiniSnapshot } from "./giniSyncSnapshot.js";
 import { persistIdentityIfSafe } from "./giniVerifiedPersistence.js";
+import { adoptedRemoteEvidenceChanged, latestAdoptedBaseline } from "./giniBaselineAdoption.js";
 import {
   DEFAULT_BATCH_LIMIT,
   HARD_MAX_BATCH_LIMIT,
@@ -1227,6 +1228,36 @@ async function revalidateItem(item, merchant, credentials, context) {
   }
   if (freshness.stale) {
     return { ok: false, status: "requires_revalidation", reason: "stale_source_or_mapping", localValidationMs, remoteVerificationMs };
+  }
+  const adoptedEvidence = item.verificationEvidence || {};
+  if (adoptedEvidence.identityOnlyBaseline || adoptedEvidence.baselineAdoptionId) {
+    const adoption = adoptedEvidence.baselineAdoptionId
+      ? await latestAdoptedBaseline(merchant.merchantId, item.brownstoreProductId)
+      : null;
+    if (
+      !adoption ||
+      String(adoption._id) !== String(adoptedEvidence.baselineAdoptionId) ||
+      adoptedRemoteEvidenceChanged(adoption, remote) ||
+      adoptedRemoteEvidenceChanged(
+        {
+          giniProductId: adoptedEvidence.adoptedGiniProductId,
+          sku: item.sku,
+          remoteSku: item.sku,
+          remotePrice: adoptedEvidence.adoptedRemotePrice,
+          remoteStock: adoptedEvidence.adoptedRemoteStock,
+          remoteVisibility: adoptedEvidence.adoptedRemoteVisibility,
+        },
+        remote
+      )
+    ) {
+      return {
+        ok: false,
+        status: "requires_revalidation",
+        reason: "adopted_remote_evidence_changed",
+        localValidationMs,
+        remoteVerificationMs,
+      };
+    }
   }
   if (remote.proposedAction !== item.requestedAction) {
     if (item.requestedAction === "READY_TO_CREATE_SIMPLE" && remote.proposedAction === "READY_TO_UPDATE_SIMPLE") {
