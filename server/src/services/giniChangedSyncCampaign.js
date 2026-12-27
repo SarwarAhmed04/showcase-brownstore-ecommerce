@@ -18,8 +18,9 @@ import { GiniChangedSyncCampaign } from "../models/GiniChangedSyncCampaign.js";
 import { GiniChangedSyncCampaignItem } from "../models/GiniChangedSyncCampaignItem.js";
 import { GiniChangedSyncCampaignSku } from "../models/GiniChangedSyncCampaignSku.js";
 import { GiniClientError } from "./giniClient.js";
-import { PRODUCT_SELECT, sourceFingerprint } from "./giniFullSyncReadiness.js";
+import { PRODUCT_SELECT, loadPreviewContext, sourceFingerprint } from "./giniFullSyncReadiness.js";
 import { collectionEligibility, vendorEligibility } from "./giniVariantMapping.js";
+import { loadLiveVendorMappingContext } from "./giniVendorMapping.js";
 import { inspectCollectionMapping } from "./giniCollectionMapping.js";
 import { CHANGED_ELIGIBLE_ACTIONS } from "../utils/giniChangeDetection.js";
 import { DEFAULT_BATCH_LIMIT, HARD_MAX_BATCH_LIMIT, normalizeBatchLimit } from "../utils/giniBatchLimits.js";
@@ -360,6 +361,16 @@ async function latestChangedPreview(merchantId) {
   return GiniFullSyncPreviewJob.findOne({ merchantId, strategy: "changed" }).sort({ createdAt: -1 }).lean();
 }
 
+async function assertLivePreviewStamp(merchantId, job) {
+  const previewContext = await loadPreviewContext(merchantId, { liveDuplicateGroups: true });
+  if (job.mappingRevisionStamp && job.mappingRevisionStamp !== previewContext.mappingRevisionStamp) {
+    fail("This Changed Preview is stale. Run a fresh Changed Preview before campaign preparation.", 409, "stale_preview");
+  }
+  if (job.commissionRevisionStamp && job.commissionRevisionStamp !== previewContext.commissionRevisionStamp) {
+    fail("This Changed Preview is stale. Run a fresh Changed Preview before campaign preparation.", 409, "stale_preview");
+  }
+}
+
 export async function completedChangedPreview(merchantId) {
   const job = await latestChangedPreview(merchantId);
   if (!job) fail("Run a completed Changed Preview before preparing a Changed Sync campaign.", 409, "preview_missing");
@@ -371,6 +382,7 @@ export async function completedChangedPreview(merchantId) {
   if (job.commissionRevisionStamp && job.commissionRevisionStamp !== context.commissionRevisionStamp) {
     fail("This Changed Preview is stale. Run a fresh Changed Preview before campaign preparation.", 409, "stale_preview");
   }
+  await assertLivePreviewStamp(merchantId, job);
   return { preview: job, context };
 }
 
@@ -569,7 +581,7 @@ async function pageProtectionContext(merchantId, pageProducts, stampContext) {
   const { products, rawSkus } = await duplicateOwnersForPage(pageProducts);
   const keys = [...new Set(products.flatMap((product) => collectProductSkuEntries(product).map((entry) => entry.key)))];
   const productIds = pageProducts.map((row) => String(row._id));
-  const [identities, variantSkus, auditJob] = await Promise.all([
+  const [identities, variantSkus, auditJob, live] = await Promise.all([
     identitiesForPage(merchantId, productIds, rawSkus),
     rawSkus.length
       ? GiniVariantSku.find({
@@ -581,6 +593,7 @@ async function pageProtectionContext(merchantId, pageProducts, stampContext) {
           .lean()
       : [],
     GiniCatalogAuditJob.findOne({ merchantId }).sort({ createdAt: -1 }).select("_id").lean(),
+    loadLiveVendorMappingContext(merchantId),
   ]);
   const auditRows =
     auditJob?._id && keys.length
@@ -595,11 +608,11 @@ async function pageProtectionContext(merchantId, pageProducts, stampContext) {
   return {
     productsById: new Map(pageProducts.map((row) => [String(row._id), row])),
     identitiesByProduct: new Map(identities.map((row) => [String(row.brownstoreProductId), row])),
-    identityBySku: new Map(identities.map((row) => [normalizeGiniSku(row.sku), row])),
+    identityBySku: live.identityBySku,
     variantSkus,
     auditRows,
-    groupsByKey: groupsByKeyFromProducts(products),
-    vendorByKey: stampContext.vendorByKey,
+    groupsByKey: live.groupsByKey,
+    vendorByKey: live.vendorByKey,
     collectionById: stampContext.collectionById,
     categorySnapshot: stampContext.categorySnapshot,
   };

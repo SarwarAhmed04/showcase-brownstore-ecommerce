@@ -17,8 +17,18 @@ import {
   effectiveParentSku,
 } from "../utils/giniSkuGroups.js";
 
-const LIVE_CACHE_MS = process.env.NODE_TEST_CONTEXT ? 0 : 15000;
+const DEFAULT_GROUP_LIMIT = 50;
+const MAX_GROUP_LIMIT = 50;
 let liveContextCache = null;
+let liveContextInflight = null;
+
+function liveCacheMs() {
+  if (process.env.GINI_VENDOR_MAPPING_CACHE_MS != null && process.env.GINI_VENDOR_MAPPING_CACHE_MS !== "") {
+    const parsed = Number(process.env.GINI_VENDOR_MAPPING_CACHE_MS);
+    return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+  }
+  return 15000;
+}
 
 const PRODUCT_SELECT =
   "_id ibsherId itemCode sku name price isActive variants overrides createdBy";
@@ -145,6 +155,7 @@ function staleReasonsFor(mapping, group, productsById) {
 
 export function invalidateLiveVendorMappingContext() {
   liveContextCache = null;
+  liveContextInflight = null;
 }
 
 function identityIndex(identities) {
@@ -176,9 +187,17 @@ function identityConflictFor(product, identityBySku) {
 }
 
 async function liveContextStamp(merchantId) {
-  const [productCount, latestProduct, mappingCount, latestMapping, identityCount, latestIdentity] = await Promise.all([
-    Product.countDocuments(),
-    Product.findOne().sort({ updatedAt: -1 }).select("updatedAt").lean(),
+  const [productStats, mappingCount, latestMapping, identityCount, latestIdentity] = await Promise.all([
+    Product.aggregate([
+      {
+        $group: {
+          _id: null,
+          count: { $sum: 1 },
+          latest: { $max: "$updatedAt" },
+          stampSum: { $sum: { $ifNull: [{ $toLong: "$updatedAt" }, 0] } },
+        },
+      },
+    ]),
     merchantId ? GiniVendorMapping.countDocuments({ merchantId, platform: "gini" }) : Promise.resolve(0),
     merchantId
       ? GiniVendorMapping.findOne({ merchantId, platform: "gini" }).sort({ updatedAt: -1 }).select("updatedAt revision status").lean()
@@ -188,10 +207,12 @@ async function liveContextStamp(merchantId) {
       ? GiniProductIdentity.findOne({ merchantId }).sort({ updatedAt: -1 }).select("updatedAt").lean()
       : Promise.resolve(null),
   ]);
+  const products = productStats[0] || {};
   return [
     merchantId || "",
-    productCount,
-    latestProduct?.updatedAt || "",
+    products.count || 0,
+    products.latest || "",
+    products.stampSum || 0,
     mappingCount,
     latestMapping?.updatedAt || "",
     latestMapping?.revision || "",
@@ -212,6 +233,58 @@ function liveMappingView(mapping, group, productsById) {
     view.staleReasons = [...new Set(reasons)];
   }
   return view;
+}
+
+function mappingBucket(mapping) {
+  if (mapping?.status === "active") return "mapped";
+  if (mapping?.status === "stale") return "stale";
+  if (mapping?.status === "cleared") return "cleared";
+  return "unmapped";
+}
+
+function skuEqualsQuery(value, raw, normalized) {
+  const text = String(value || "").trim();
+  if (!text) return false;
+  return text.toLowerCase() === raw.toLowerCase() || (normalized && normalizeGiniSku(text) === normalized);
+}
+
+function groupMatchesSearch(group, query) {
+  const raw = String(query || "").trim();
+  if (!raw) return true;
+  const lower = raw.toLowerCase();
+  const normalized = normalizeGiniSku(raw);
+  if (skuEqualsQuery(group.groupKey, raw, normalized) || skuEqualsQuery(group.displaySku, raw, normalized)) {
+    return true;
+  }
+  if (normalized && String(group.groupKey || "").startsWith(normalized)) return true;
+  for (const candidate of group.candidates || []) {
+    if (
+      skuEqualsQuery(candidate.originalSku, raw, normalized) ||
+      skuEqualsQuery(candidate.effectiveSku, raw, normalized) ||
+      skuEqualsQuery(candidate.ibsherId, raw, normalized) ||
+      skuEqualsQuery(candidate.overrideSku, raw, normalized)
+    ) {
+      return true;
+    }
+    if (textMatchesQuery(candidate.name, raw, lower)) return true;
+    if (textMatchesQuery(candidate.vendorName, raw, lower)) return true;
+  }
+  return textMatchesQuery(group.searchText, raw, lower);
+}
+
+function textMatchesQuery(value, raw, lower) {
+  const text = String(value || "").toLowerCase();
+  if (!text) return false;
+  if (/^[0-9]+$/.test(raw)) {
+    return text.split(/[^a-z0-9]+/).filter(Boolean).includes(lower);
+  }
+  return text.includes(lower);
+}
+
+function parseGroupLimit(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_GROUP_LIMIT;
+  return Math.min(MAX_GROUP_LIMIT, Math.max(1, parsed));
 }
 
 async function persistLiveGroups(merchantId, groups) {
@@ -244,21 +317,7 @@ async function persistLiveGroups(merchantId, groups) {
   return rebuiltAt;
 }
 
-export async function loadLiveVendorMappingContext(merchantId, { persistSnapshot = false } = {}) {
-  const stamp = await liveContextStamp(merchantId);
-  if (
-    liveContextCache &&
-    liveContextCache.merchantId === String(merchantId || "") &&
-    liveContextCache.stamp === stamp &&
-    Date.now() - liveContextCache.at < LIVE_CACHE_MS
-  ) {
-    if (persistSnapshot && merchantId && !liveContextCache.persisted) {
-      await persistLiveGroups(merchantId, liveContextCache.groups);
-      liveContextCache.persisted = true;
-    }
-    return liveContextCache;
-  }
-
+async function buildLiveVendorMappingContext(merchantId, stamp) {
   const products = await loadCatalogProducts();
   const productsById = new Map(products.map((product) => [String(product._id), product]));
   const groups = buildDuplicateSkuGroups(products);
@@ -272,8 +331,7 @@ export async function loadLiveVendorMappingContext(merchantId, { persistSnapshot
   for (const mapping of mappings) {
     vendorByKey.set(mapping.groupKey, liveMappingView(mapping, groupsByKey.get(mapping.groupKey), productsById));
   }
-
-  liveContextCache = {
+  return {
     merchantId: String(merchantId || ""),
     stamp,
     at: Date.now(),
@@ -287,12 +345,55 @@ export async function loadLiveVendorMappingContext(merchantId, { persistSnapshot
     identities,
     identityBySku,
   };
+}
 
-  if (persistSnapshot && merchantId) {
-    await persistLiveGroups(merchantId, groups);
-    liveContextCache.persisted = true;
+export async function loadLiveVendorMappingContext(merchantId, { persistSnapshot = false } = {}) {
+  const merchantKey = String(merchantId || "");
+  const stamp = await liveContextStamp(merchantId);
+  if (
+    liveContextCache &&
+    liveContextCache.merchantId === merchantKey &&
+    liveContextCache.stamp === stamp &&
+    Date.now() - liveContextCache.at < liveCacheMs()
+  ) {
+    if (persistSnapshot && merchantId && !liveContextCache.persisted) {
+      await persistLiveGroups(merchantId, liveContextCache.groups);
+      liveContextCache.persisted = true;
+    }
+    return liveContextCache;
   }
-  return liveContextCache;
+
+  if (
+    liveContextInflight &&
+    liveContextInflight.merchantId === merchantKey &&
+    liveContextInflight.stamp === stamp
+  ) {
+    const shared = await liveContextInflight.promise;
+    if (persistSnapshot && merchantId && !shared.persisted) {
+      await persistLiveGroups(merchantId, shared.groups);
+      shared.persisted = true;
+    }
+    return shared;
+  }
+
+  const promise = buildLiveVendorMappingContext(merchantId, stamp);
+  liveContextInflight = { merchantId: merchantKey, stamp, promise };
+  try {
+    const built = await promise;
+    const stampAfter = await liveContextStamp(merchantId);
+    if (stampAfter === stamp) {
+      liveContextCache = built;
+    } else {
+      liveContextCache = null;
+    }
+    if (persistSnapshot && merchantId) {
+      await persistLiveGroups(merchantId, built.groups);
+      built.persisted = true;
+    }
+    return built;
+  } finally {
+    if (liveContextInflight?.promise === promise) liveContextInflight = null;
+  }
 }
 
 export function productSharesDuplicateSku(product, groupsByKey) {
@@ -379,9 +480,7 @@ export async function refreshGiniDuplicateGroups() {
   return getGiniVendorMappingSummary();
 }
 
-export async function getGiniVendorMappingSummary() {
-  const { merchantId, merchantName } = await currentMerchant();
-  const context = await loadLiveVendorMappingContext(merchantId, { persistSnapshot: true });
+async function buildVendorMappingSummary(merchantId, merchantName, context) {
   const audit = await latestAuditId(merchantId).then(async (auditId) => {
     if (!auditId) return null;
     const job = await GiniCatalogAuditJob.findById(auditId).lean();
@@ -397,20 +496,23 @@ export async function getGiniVendorMappingSummary() {
   let mapped = 0;
   let unmapped = 0;
   let stale = 0;
+  let cleared = 0;
   let blocked = 0;
   const productsInGroups = new Set();
   for (const group of context.groups) {
     group.candidateProductIds.forEach((id) => productsInGroups.add(id));
     const mapping = context.vendorByKey.get(group.groupKey);
-    if (mapping?.status === "active") {
+    const bucket = mappingBucket(mapping);
+    if (bucket === "mapped") {
       mapped += 1;
       blocked += Math.max(0, group.candidateCount - 1);
     } else {
-      unmapped += 1;
+      if (bucket === "stale") stale += 1;
+      else if (bucket === "cleared") cleared += 1;
+      else unmapped += 1;
       blocked += group.candidateCount;
     }
   }
-  stale = [...context.vendorByKey.values()].filter((row) => row.status === "stale").length;
   return {
     merchantId,
     merchantName,
@@ -418,12 +520,19 @@ export async function getGiniVendorMappingSummary() {
     totalGroups: context.groups.length,
     mappedGroups: mapped,
     unmappedGroups: unmapped,
-    blockedCandidates: blocked,
     staleMappings: stale,
+    clearedMappings: cleared,
+    blockedCandidates: blocked,
     productsInGroups: productsInGroups.size,
-    rebuiltAt: (await GiniSkuGroupIndex.findOne({ merchantId }).lean())?.rebuiltAt || new Date(),
+    rebuiltAt: (await GiniSkuGroupIndex.findOne({ merchantId }).lean())?.rebuiltAt || null,
     audit,
   };
+}
+
+export async function getGiniVendorMappingSummary() {
+  const { merchantId, merchantName } = await currentMerchant();
+  const context = await loadLiveVendorMappingContext(merchantId);
+  return buildVendorMappingSummary(merchantId, merchantName, context);
 }
 
 function candidateStatus({ mapping, candidate, group }) {
@@ -435,39 +544,28 @@ function candidateStatus({ mapping, candidate, group }) {
 }
 
 export async function listGiniDuplicateGroups(query = {}) {
-  const { merchantId } = await currentMerchant();
-  const context = await loadLiveVendorMappingContext(merchantId, { persistSnapshot: true });
-  const page = Math.max(1, Number(query.page) || 1);
-  const limit = Math.min(50, Math.max(1, Number(query.limit) || 10));
+  const { merchantId, merchantName } = await currentMerchant();
+  const context = await loadLiveVendorMappingContext(merchantId);
+  const requestedPage = Math.max(1, Number(query.page) || 1);
+  const limit = parseGroupLimit(query.limit);
   const status = String(query.status || "").trim();
-  const q = String(query.q || "").trim().toLowerCase();
-  const storedGroups = await GiniDuplicateSkuGroup.find({ merchantId }).select("groupKey giniProductIds").lean();
-  const giniIdsByGroup = new Map(storedGroups.map((row) => [row.groupKey, row.giniProductIds || []]));
+  const q = String(query.q || "").trim();
+  const giniIds = await giniIdsBySku(merchantId);
 
   let groups = context.groups;
-  if (q) groups = groups.filter((group) => String(group.searchText || "").includes(q));
-  if (status === "mapped" || status === "unmapped") {
-    groups = groups.filter((group) => {
-      const mapping = context.vendorByKey.get(group.groupKey);
-      return status === "mapped" ? mapping?.status === "active" : mapping?.status !== "active";
-    });
+  if (q) groups = groups.filter((group) => groupMatchesSearch(group, q));
+  if (status === "mapped" || status === "unmapped" || status === "stale" || status === "cleared") {
+    groups = groups.filter((group) => mappingBucket(context.vendorByKey.get(group.groupKey)) === status);
   }
 
   const total = groups.length;
-  const pageGroups = groups.slice((page - 1) * limit, page * limit);
+  const pages = Math.ceil(total / limit) || 0;
+  const page = pages ? Math.min(requestedPage, pages) : 1;
+  const start = (page - 1) * limit;
+  const pageGroups = groups.slice(start, start + limit);
   const items = [];
   for (const group of pageGroups) {
-    let mapping = context.vendorByKey.get(group.groupKey) || null;
-    if (mapping && mapping.status !== "cleared") {
-      const liveMapping = await GiniVendorMapping.findOne({ merchantId, platform: "gini", groupKey: group.groupKey });
-      if (liveMapping) {
-        const reasons = staleReasonsFor(liveMapping, group, context.productsById);
-        if (!group) reasons.push("duplicate_group_changed");
-        mapping = mappingPublic(await persistStale(liveMapping, reasons));
-      }
-    } else {
-      mapping = mappingPublic(mapping);
-    }
+    const mapping = mappingPublic(context.vendorByKey.get(group.groupKey) || null);
     const candidates = group.candidateProductIds
       .map((id) => context.productsById.get(id))
       .filter(Boolean)
@@ -479,7 +577,8 @@ export async function listGiniDuplicateGroups(query = {}) {
           status: candidateStatus({ mapping, candidate: snapshot, group }),
         };
       });
-    const giniProductIds = giniIdsByGroup.get(group.groupKey) || [];
+    const giniProductIds = [...new Set((giniIds.get(group.groupKey) || []).filter(Boolean))];
+    const bucket = mappingBucket(mapping);
     items.push({
       groupKey: group.groupKey,
       displaySku: group.displaySku,
@@ -488,7 +587,7 @@ export async function listGiniDuplicateGroups(query = {}) {
       vendorCount: group.vendorCount,
       giniProductId: giniProductIds.length === 1 ? giniProductIds[0] : "",
       giniProductIds,
-      mappingStatus: mapping?.status === "active" ? "mapped" : mapping?.status === "stale" ? "stale" : "unmapped",
+      mappingStatus: bucket === "mapped" ? "mapped" : bucket === "stale" ? "stale" : bucket === "cleared" ? "cleared" : "unmapped",
       mapping,
       candidates,
     });
@@ -496,14 +595,21 @@ export async function listGiniDuplicateGroups(query = {}) {
 
   return {
     groups: items,
-    pagination: { page, limit, total, pages: Math.ceil(total / limit) || 0 },
-    summary: await getGiniVendorMappingSummary(),
+    pagination: {
+      page,
+      limit,
+      total,
+      pages,
+      from: total ? start + 1 : 0,
+      to: total ? start + pageGroups.length : 0,
+    },
+    summary: await buildVendorMappingSummary(merchantId, merchantName, context),
   };
 }
 
 export async function saveGiniVendorMapping({ groupKey, productId, revision } = {}) {
   const { merchantId } = await currentMerchant();
-  const context = await loadLiveVendorMappingContext(merchantId, { persistSnapshot: true });
+  const context = await loadLiveVendorMappingContext(merchantId);
   const key = normalizeGiniSku(groupKey);
   const selectedId = String(productId || "").trim();
   if (!key || !selectedId) {

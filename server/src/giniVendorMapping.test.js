@@ -18,9 +18,12 @@ import { saveGiniConnection, testGiniConnection } from "./services/giniConnectio
 import { setGiniFetch } from "./services/giniClient.js";
 import {
   evaluateGiniVendorEligibility,
+  invalidateLiveVendorMappingContext,
+  loadLiveVendorMappingContext,
   refreshGiniDuplicateGroups,
   saveGiniVendorMapping,
 } from "./services/giniVendorMapping.js";
+import { vendorEligibility } from "./services/giniVariantMapping.js";
 import { buildDuplicateSkuGroups } from "./utils/giniSkuGroups.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-mapping-test-secret";
@@ -223,6 +226,7 @@ describe("Gini vendor mapping", { concurrency: 1 }, () => {
   beforeEach(async () => {
     methods.length = 0;
     setGiniFetch(null);
+    invalidateLiveVendorMappingContext();
     await Promise.all([
       GiniConnection.deleteMany({}),
       GiniCatalogAuditJob.deleteMany({}),
@@ -661,5 +665,360 @@ describe("Gini vendor mapping", { concurrency: 1 }, () => {
     const identity = await GiniProductIdentity.findOne({ merchantId: "6249", sku: "ID-SKU" }).lean();
     assert.equal(identity.brownstoreProductId, String(owner._id));
     assert.equal(identity.giniProductId, "88001");
+  });
+
+  async function createDuplicateGroup(sku, extras = {}) {
+    await createProduct({
+      ibsherId: `${sku}-a`,
+      itemCode: extras.itemCodeA || sku,
+      vendorId: extras.vendorIdA || "vendor-a",
+      vendorName: extras.vendorNameA || "Vendor A",
+      extras: { name: extras.nameA || `${sku} Alpha` },
+    });
+    await createProduct({
+      ibsherId: `${sku}-b`,
+      itemCode: extras.itemCodeB || sku,
+      vendorId: extras.vendorIdB || "vendor-b",
+      vendorName: extras.vendorNameB || "Vendor B",
+      extras: { name: extras.nameB || `${sku} Beta` },
+    });
+  }
+
+  it("defaults to 50 groups per page and accepts 10, 25, and 50", async () => {
+    await connectMerchant();
+    for (let index = 1; index <= 12; index += 1) {
+      await createDuplicateGroup(`PAGE-${String(index).padStart(2, "0")}`);
+    }
+    const defaults = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups");
+    assert.equal(defaults.status, 200);
+    assert.equal(defaults.json.pagination.limit, 50);
+    assert.equal(defaults.json.pagination.total, 12);
+    assert.equal(defaults.json.groups.length, 12);
+    assert.equal(defaults.json.pagination.from, 1);
+    assert.equal(defaults.json.pagination.to, 12);
+
+    for (const limit of [10, 25, 50]) {
+      const listed = await call("GET", `/api/admin/platforms/gini/vendor-mapping/groups?limit=${limit}`);
+      assert.equal(listed.json.pagination.limit, limit);
+      assert.equal(listed.json.groups.length, Math.min(limit, 12));
+    }
+    const capped = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=500");
+    assert.equal(capped.json.pagination.limit, 50);
+  });
+
+  it("pages through first, middle, and last groups without gaps or duplicates", async () => {
+    await connectMerchant();
+    for (let index = 1; index <= 25; index += 1) {
+      await createDuplicateGroup(`WALK-${String(index).padStart(2, "0")}`);
+    }
+    const first = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10&page=1");
+    const middle = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10&page=2");
+    const last = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10&page=3");
+    assert.equal(first.json.pagination.pages, 3);
+    assert.equal(first.json.groups.length, 10);
+    assert.equal(middle.json.groups.length, 10);
+    assert.equal(last.json.groups.length, 5);
+    assert.equal(first.json.pagination.from, 1);
+    assert.equal(first.json.pagination.to, 10);
+    assert.equal(last.json.pagination.from, 21);
+    assert.equal(last.json.pagination.to, 25);
+    const keys = [...first.json.groups, ...middle.json.groups, ...last.json.groups].map((row) => row.groupKey);
+    assert.equal(keys.length, 25);
+    assert.equal(new Set(keys).size, 25);
+    assert.equal(keys[0], "walk-01");
+    assert.equal(keys[24], "walk-25");
+  });
+
+  it("searches the full dataset, including SKUs outside page 1, hyphen/space, names, and vendors", async () => {
+    await connectMerchant();
+    for (let index = 1; index <= 12; index += 1) {
+      await createDuplicateGroup(`SEEK-${String(index).padStart(2, "0")}`);
+    }
+    await createDuplicateGroup("YJ-NL65037AD", {
+      itemCodeA: "YJ-NL65037AD",
+      itemCodeB: "YJ NL65037AD",
+      nameA: "Night Lamp",
+      nameB: "Desk Lamp",
+      vendorNameA: "Royal Pet",
+      vendorNameB: "Home Kitchen",
+    });
+    const page1 = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10&page=1");
+    assert.equal(page1.json.groups.some((row) => row.groupKey === "yj-nl65037ad"), false);
+
+    const exact = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10&q=YJ-NL65037AD");
+    assert.equal(exact.json.groups.length, 1);
+    assert.equal(exact.json.groups[0].groupKey, "yj-nl65037ad");
+
+    const spaced = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10&q=YJ%20NL65037AD");
+    assert.equal(spaced.json.groups.some((row) => row.groupKey === "yj-nl65037ad"), true);
+
+    const cased = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10&q=yj-nl65037ad");
+    assert.equal(cased.json.groups[0].groupKey, "yj-nl65037ad");
+
+    const byName = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10&q=Night%20Lamp");
+    assert.equal(byName.json.groups.some((row) => row.groupKey === "yj-nl65037ad"), true);
+
+    const byVendor = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10&q=Royal%20Pet");
+    assert.equal(byVendor.json.groups.some((row) => row.groupKey === "yj-nl65037ad"), true);
+
+    const laterSku = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10&q=SEEK-12");
+    assert.equal(laterSku.json.groups.length, 1);
+    assert.equal(laterSku.json.groups[0].groupKey, "seek-12");
+  });
+
+  it("preserves leading-zero SKU distinctions in grouping and search", async () => {
+    await connectMerchant();
+    await createDuplicateGroup("0211");
+    await createDuplicateGroup("211");
+    const listed = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups");
+    const keys = listed.json.groups.map((row) => row.groupKey).sort();
+    assert.deepEqual(keys, ["0211", "211"]);
+    const zero = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?q=0211");
+    assert.equal(zero.json.groups.length, 1);
+    assert.equal(zero.json.groups[0].groupKey, "0211");
+    const plain = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?q=211");
+    assert.equal(plain.json.groups.some((row) => row.groupKey === "211"), true);
+    assert.equal(plain.json.groups.some((row) => row.groupKey === "0211"), false);
+  });
+
+  it("filters stale groups and returns stale reasons without changing the selected product", async () => {
+    await connectMerchant();
+    const first = await createProduct({
+      ibsherId: "stale-filter-a",
+      itemCode: "STALE-FILTER",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    await createProduct({
+      ibsherId: "stale-filter-b",
+      itemCode: "STALE-FILTER",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    await createDuplicateGroup("OPEN-GROUP");
+    await saveGiniVendorMapping({ groupKey: "stale-filter", productId: String(first._id) });
+    await Product.updateOne({ _id: first._id }, { $set: { createdBy: { _id: "vendor-z", name: "Vendor Z" } } });
+
+    const listed = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?status=stale");
+    assert.equal(listed.json.groups.length, 1);
+    assert.equal(listed.json.groups[0].groupKey, "stale-filter");
+    assert.equal(listed.json.groups[0].mappingStatus, "stale");
+    assert.equal(listed.json.groups[0].mapping.selectedProductId, String(first._id));
+    assert.equal(listed.json.groups[0].mapping.staleReasons.includes("selected_vendor_changed"), true);
+    assert.equal(listed.json.summary.staleMappings, 1);
+    assert.equal(listed.json.summary.mappedGroups, 0);
+    assert.equal(listed.json.summary.unmappedGroups, 1);
+    assert.equal(listed.json.summary.clearedMappings, 0);
+
+    const unmapped = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?status=unmapped");
+    assert.equal(unmapped.json.groups.every((row) => row.mappingStatus === "unmapped"), true);
+    const mapped = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?status=mapped");
+    assert.equal(mapped.json.groups.length, 0);
+  });
+
+  it("keeps mapped, unmapped, stale, and cleared counts aligned with filters and preserves mappings", async () => {
+    await connectMerchant();
+    const mappedProduct = await createProduct({
+      ibsherId: "keep-a",
+      itemCode: "KEEP-MAP",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    await createProduct({
+      ibsherId: "keep-b",
+      itemCode: "KEEP-MAP",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    await createDuplicateGroup("KEEP-OPEN");
+    const clearProduct = await createProduct({
+      ibsherId: "keep-c",
+      itemCode: "KEEP-CLEAR",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    await createProduct({
+      ibsherId: "keep-d",
+      itemCode: "KEEP-CLEAR",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    await saveGiniVendorMapping({ groupKey: "keep-map", productId: String(mappedProduct._id) });
+    await saveGiniVendorMapping({ groupKey: "keep-clear", productId: String(clearProduct._id) });
+    await call("DELETE", "/api/admin/platforms/gini/vendor-mapping/groups/keep-clear");
+
+    const listed = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups");
+    assert.equal(listed.json.summary.totalGroups, 3);
+    assert.equal(listed.json.summary.mappedGroups, 1);
+    assert.equal(listed.json.summary.unmappedGroups, 1);
+    assert.equal(listed.json.summary.staleMappings, 0);
+    assert.equal(listed.json.summary.clearedMappings, 1);
+
+    const mapped = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?status=mapped");
+    const unmapped = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?status=unmapped");
+    const cleared = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?status=cleared");
+    assert.equal(mapped.json.pagination.total, listed.json.summary.mappedGroups);
+    assert.equal(unmapped.json.pagination.total, listed.json.summary.unmappedGroups);
+    assert.equal(cleared.json.pagination.total, listed.json.summary.clearedMappings);
+    assert.equal(mapped.json.groups[0].mapping.selectedProductId, String(mappedProduct._id));
+
+    const stored = await GiniVendorMapping.find({ merchantId: "6249" }).lean();
+    assert.equal(stored.length, 2);
+    assert.equal(stored.find((row) => row.groupKey === "keep-map").status, "active");
+    assert.equal(stored.find((row) => row.groupKey === "keep-clear").status, "cleared");
+  });
+
+  it("does not rebuild the stored snapshot on list or summary reads", async () => {
+    await connectMerchant();
+    await createDuplicateGroup("SNAP-1");
+    await refreshGiniDuplicateGroups();
+    const before = await GiniSkuGroupIndex.findOne({ merchantId: "6249" }).lean();
+    const groupsBefore = await GiniDuplicateSkuGroup.countDocuments({ merchantId: "6249" });
+    await call("GET", "/api/admin/platforms/gini/vendor-mapping");
+    await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?page=1&limit=10");
+    await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?page=1&limit=10&q=snap");
+    const after = await GiniSkuGroupIndex.findOne({ merchantId: "6249" }).lean();
+    assert.equal(String(after.rebuiltAt), String(before.rebuiltAt));
+    assert.equal(await GiniDuplicateSkuGroup.countDocuments({ merchantId: "6249" }), groupsBefore);
+    const stored = await GiniVendorMapping.countDocuments({ merchantId: "6249" });
+    assert.equal(stored, 0);
+  });
+
+  it("keeps live duplicate blocking after catalog changes without a manual refresh", async () => {
+    await connectMerchant();
+    const unique = await createProduct({
+      ibsherId: "live-unique",
+      itemCode: "LIVE-UNIQUE",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    const keeper = await createProduct({
+      ibsherId: "live-keep",
+      itemCode: "LIVE-KEEP",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    await refreshGiniDuplicateGroups();
+    const snapshotBefore = await GiniSkuGroupIndex.findOne({ merchantId: "6249" }).lean();
+
+    const added = await createProduct({
+      ibsherId: "live-added",
+      itemCode: "LIVE-NEW",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    assert.equal((await evaluateGiniVendorEligibility(added._id)).reason, "unique_sku");
+
+    await Product.updateOne({ _id: unique._id }, { $set: { itemCode: "LIVE-KEEP" } });
+    assert.equal((await evaluateGiniVendorEligibility(unique._id)).reason, "unresolved_duplicate");
+    assert.equal((await evaluateGiniVendorEligibility(keeper._id)).reason, "unresolved_duplicate");
+    const afterSkuChange = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?q=LIVE-KEEP");
+    assert.equal(afterSkuChange.json.groups.some((row) => row.groupKey === "live-keep" && row.candidateCount === 2), true);
+
+    await saveGiniVendorMapping({ groupKey: "live-keep", productId: String(keeper._id) });
+    assert.equal((await evaluateGiniVendorEligibility(keeper._id)).eligible, true);
+    const extra = await createProduct({
+      ibsherId: "live-extra",
+      itemCode: "LIVE-KEEP",
+      vendorId: "vendor-c",
+      vendorName: "Vendor C",
+    });
+    const storedActive = await GiniVendorMapping.findOne({ merchantId: "6249", groupKey: "live-keep" }).lean();
+    assert.equal(storedActive.status, "active");
+    const listedStale = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?q=LIVE-KEEP");
+    assert.equal(listedStale.json.groups[0].mappingStatus, "stale");
+    assert.equal(listedStale.json.groups[0].mapping.selectedProductId, String(keeper._id));
+    assert.equal((await evaluateGiniVendorEligibility(keeper._id)).reason, "stale_mapping");
+    const live = await loadLiveVendorMappingContext("6249");
+    assert.equal(
+      vendorEligibility(keeper, {
+        groupsByKey: live.groupsByKey,
+        vendorByKey: live.vendorByKey,
+        identityBySku: live.identityBySku,
+      }).reason,
+      "stale_mapping"
+    );
+    assert.equal((await GiniVendorMapping.findOne({ merchantId: "6249", groupKey: "live-keep" }).lean()).status, "active");
+
+    await Product.deleteOne({ _id: extra._id });
+    await Product.deleteOne({ _id: unique._id });
+    assert.equal((await evaluateGiniVendorEligibility(keeper._id)).reason, "unique_sku");
+    const afterDelete = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?q=LIVE-KEEP");
+    assert.equal(afterDelete.json.groups.length, 0);
+
+    const snapshotAfter = await GiniSkuGroupIndex.findOne({ merchantId: "6249" }).lean();
+    assert.equal(String(snapshotAfter.rebuiltAt), String(snapshotBefore.rebuiltAt));
+  });
+
+  it("reloads the live cache after a non-latest product SKU change and coalesces concurrent reads", async () => {
+    await connectMerchant();
+    const older = await createProduct({
+      ibsherId: "cache-old",
+      itemCode: "CACHE-OLD",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    await createProduct({
+      ibsherId: "cache-new",
+      itemCode: "CACHE-NEW",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    const previousCache = process.env.GINI_VENDOR_MAPPING_CACHE_MS;
+    process.env.GINI_VENDOR_MAPPING_CACHE_MS = "60000";
+    try {
+      invalidateLiveVendorMappingContext();
+      const first = await loadLiveVendorMappingContext("6249");
+      assert.equal(first.groupsByKey.has("cache-old"), false);
+      await Product.updateOne({ _id: older._id }, { $set: { itemCode: "CACHE-NEW" } });
+      const second = await loadLiveVendorMappingContext("6249");
+      assert.equal(second.groupsByKey.has("cache-new"), true);
+      assert.equal(second.groupsByKey.get("cache-new").candidateCount, 2);
+      const [left, right, summary] = await Promise.all([
+        call("GET", "/api/admin/platforms/gini/vendor-mapping/groups"),
+        call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?limit=10"),
+        call("GET", "/api/admin/platforms/gini/vendor-mapping"),
+      ]);
+      assert.equal(left.status, 200);
+      assert.equal(right.status, 200);
+      assert.equal(summary.status, 200);
+      assert.equal(left.json.summary.totalGroups, 1);
+      assert.equal(right.json.pagination.total, 1);
+      assert.equal(summary.json.totalGroups, 1);
+    } finally {
+      if (previousCache == null) delete process.env.GINI_VENDOR_MAPPING_CACHE_MS;
+      else process.env.GINI_VENDOR_MAPPING_CACHE_MS = previousCache;
+      invalidateLiveVendorMappingContext();
+    }
+  });
+
+  it("lets an administrator explicitly remap a cleared group to the previous product", async () => {
+    await connectMerchant();
+    const first = await createProduct({
+      ibsherId: "remap-a",
+      itemCode: "REMAP-1",
+      vendorId: "vendor-a",
+      vendorName: "Vendor A",
+    });
+    await createProduct({
+      ibsherId: "remap-b",
+      itemCode: "REMAP-1",
+      vendorId: "vendor-b",
+      vendorName: "Vendor B",
+    });
+    await saveGiniVendorMapping({ groupKey: "remap-1", productId: String(first._id) });
+    const cleared = await call("DELETE", "/api/admin/platforms/gini/vendor-mapping/groups/remap-1");
+    assert.equal(cleared.json.mapping.status, "cleared");
+    const listed = await call("GET", "/api/admin/platforms/gini/vendor-mapping/groups?status=cleared");
+    assert.equal(listed.json.groups[0].mappingStatus, "cleared");
+    assert.equal(listed.json.groups[0].candidates.every((row) => row.status === "unresolved"), true);
+    assert.equal((await evaluateGiniVendorEligibility(first._id)).reason, "unresolved_duplicate");
+    const saved = await call("PUT", "/api/admin/platforms/gini/vendor-mapping/groups/remap-1", {
+      body: { productId: String(first._id), revision: listed.json.groups[0].mapping.revision },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.json.mapping.status, "active");
+    assert.equal(saved.json.mapping.selectedProductId, String(first._id));
+    assert.equal((await evaluateGiniVendorEligibility(first._id)).eligible, true);
   });
 });

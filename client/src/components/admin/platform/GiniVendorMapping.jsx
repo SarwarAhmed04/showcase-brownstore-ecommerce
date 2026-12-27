@@ -9,6 +9,16 @@ const GHOST =
   "rounded-full bg-white px-4 py-2.5 text-sm font-semibold text-brown ring-1 ring-brown/10 disabled:opacity-50";
 const CONTROL =
   "w-full rounded-full border border-brown/10 bg-cream px-4 py-2.5 text-sm font-semibold text-brown outline-none ring-tan/40 focus:ring-2";
+const PAGE_SIZES = [10, 25, 50];
+const DEFAULT_LIMIT = 50;
+const SEARCH_DEBOUNCE_MS = 250;
+
+function fillTemplate(template, values) {
+  return Object.entries(values).reduce(
+    (text, [key, value]) => text.replaceAll(`{${key}}`, String(value)),
+    String(template || "")
+  );
+}
 
 function kindLabel(t, kind) {
   if (kind === "normalization_collision") return t.giniKindNormalization;
@@ -31,6 +41,17 @@ function candidateStatusClass(status) {
   if (status === "unavailable") return "bg-brown/10 text-brown/55";
   if (status === "stale") return "bg-amber-50 text-amber-900";
   return "bg-amber-50 text-amber-900";
+}
+
+function staleReasonLabel(t, reason) {
+  if (reason === "selected_product_missing") return t.giniStaleReasonMissing;
+  if (reason === "selected_product_not_in_group") return t.giniStaleReasonNotInGroup;
+  if (reason === "selected_sku_changed") return t.giniStaleReasonSkuChanged;
+  if (reason === "selected_product_unavailable") return t.giniStaleReasonUnavailable;
+  if (reason === "selected_vendor_changed") return t.giniStaleReasonVendorChanged;
+  if (reason === "duplicate_group_changed") return t.giniStaleReasonGroupChanged;
+  if (reason === "conflicting_variant_sku") return t.giniStaleReasonVariantSku;
+  return reason;
 }
 
 function formatCandidatePrice(value, t) {
@@ -93,42 +114,165 @@ function CandidateImage({ image, name, onEnlarge }) {
   );
 }
 
+function PaginationBar({ t, pagination, page, limit, busy, jumpValue, onJumpValue, onPage, onLimit }) {
+  const pages = pagination.pages || 1;
+  const from = pagination.from || 0;
+  const to = pagination.to || 0;
+  const total = pagination.total || 0;
+
+  function jump() {
+    const next = Math.max(1, Math.min(pages, Number(jumpValue) || 1));
+    onPage(next);
+  }
+
+  return (
+    <div className="flex flex-col gap-3 rounded-3xl bg-white p-4 shadow-sm ring-1 ring-brown/5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+      <div className="space-y-1">
+        <p className="text-sm font-semibold text-brown" data-vendor-mapping-showing="">
+          {fillTemplate(t.giniShowingGroups, {
+            from,
+            to,
+            total: Number(total).toLocaleString("en-US"),
+          })}
+        </p>
+        <p className="text-xs text-brown/45">
+          {fillTemplate(t.pageOf, { page: pagination.page || page, pages })}
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="flex items-center gap-2 text-xs font-semibold text-brown/55">
+          {t.pageSize}
+          <select
+            className="rounded-full border border-brown/10 bg-cream px-3 py-2 text-sm font-semibold text-brown"
+            value={limit}
+            disabled={busy}
+            onChange={(event) => onLimit(Number(event.target.value))}
+          >
+            {PAGE_SIZES.map((size) => (
+              <option key={size} value={size}>
+                {size}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button type="button" className={GHOST} disabled={busy || page <= 1} onClick={() => onPage(1)}>
+          {t.giniFirstPage}
+        </button>
+        <button
+          type="button"
+          className={GHOST}
+          disabled={busy || page <= 1}
+          onClick={() => onPage(Math.max(1, page - 1))}
+        >
+          {t.platformPrevious}
+        </button>
+        <button
+          type="button"
+          className={GHOST}
+          disabled={busy || !pagination.pages || page >= pagination.pages}
+          onClick={() => onPage(page + 1)}
+        >
+          {t.platformNext}
+        </button>
+        <button
+          type="button"
+          className={GHOST}
+          disabled={busy || !pagination.pages || page >= pagination.pages}
+          onClick={() => onPage(pagination.pages)}
+        >
+          {t.giniLastPage}
+        </button>
+        <form
+          className="flex items-center gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            jump();
+          }}
+        >
+          <input
+            className="w-20 rounded-full border border-brown/10 bg-cream px-3 py-2 text-sm font-semibold text-brown"
+            type="number"
+            min="1"
+            max={pages}
+            value={jumpValue}
+            disabled={busy}
+            onChange={(event) => onJumpValue(event.target.value)}
+            aria-label={t.giniJumpToPage}
+          />
+          <button type="submit" className={GHOST} disabled={busy}>
+            {t.giniJumpToPage}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 export default function GiniVendorMapping({ t }) {
   const [summary, setSummary] = useState(null);
   const [groups, setGroups] = useState([]);
-  const [pagination, setPagination] = useState({ page: 1, limit: 10, total: 0, pages: 0 });
+  const [pagination, setPagination] = useState({
+    page: 1,
+    limit: DEFAULT_LIMIT,
+    total: 0,
+    pages: 0,
+    from: 0,
+    to: 0,
+  });
+  const [qInput, setQInput] = useState("");
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
   const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(DEFAULT_LIMIT);
+  const [jumpValue, setJumpValue] = useState("1");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [drafts, setDrafts] = useState({});
   const [enlarged, setEnlarged] = useState(null);
+  const [reloadToken, setReloadToken] = useState(0);
 
-  async function load(nextPage = page) {
-    const listed = await api.giniVendorMappingGroups({
-      page: nextPage,
-      limit: 10,
-      q,
-      status,
-    });
-    setSummary(listed.summary || null);
-    setGroups(listed.groups || []);
-    setPagination(listed.pagination || { page: nextPage, limit: 10, total: 0, pages: 0 });
-    const nextDrafts = {};
-    for (const group of listed.groups || []) {
-      nextDrafts[group.groupKey] = group.mapping?.selectedProductId || "";
-    }
-    setDrafts(nextDrafts);
-  }
+  useEffect(() => {
+    const handle = setTimeout(() => {
+      setPage(1);
+      setQ(qInput);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(handle);
+  }, [qInput]);
+
+  useEffect(() => {
+    setJumpValue(String(page));
+  }, [page]);
 
   useEffect(() => {
     let ignore = false;
     setLoading(true);
     setError("");
-    load(page)
+    api
+      .giniVendorMappingGroups({
+        page,
+        limit,
+        q,
+        status,
+      })
+      .then((listed) => {
+        if (ignore) return;
+        setSummary(listed.summary || null);
+        setGroups(listed.groups || []);
+        setPagination(
+          listed.pagination || { page, limit, total: 0, pages: 0, from: 0, to: 0 }
+        );
+        if (listed.pagination?.page && listed.pagination.page !== page) {
+          setPage(listed.pagination.page);
+        }
+        const nextDrafts = {};
+        for (const group of listed.groups || []) {
+          const cleared = group.mappingStatus === "cleared" || group.mapping?.status === "cleared";
+          nextDrafts[group.groupKey] = cleared ? "" : group.mapping?.selectedProductId || "";
+        }
+        setDrafts(nextDrafts);
+      })
       .catch((err) => {
         if (!ignore) setError(err.message);
       })
@@ -138,18 +282,23 @@ export default function GiniVendorMapping({ t }) {
     return () => {
       ignore = true;
     };
-  }, [page, q, status]);
+  }, [page, limit, q, status, reloadToken]);
 
   const cards = useMemo(
     () => [
       [t.giniDuplicateGroups, summary?.totalGroups ?? 0],
       [t.giniMappedGroups, summary?.mappedGroups ?? 0],
       [t.giniUnmappedGroups, summary?.unmappedGroups ?? 0],
-      [t.giniBlockedCandidates, summary?.blockedCandidates ?? 0],
       [t.giniStaleMappings, summary?.staleMappings ?? 0],
+      [t.giniClearedMappings, summary?.clearedMappings ?? 0],
+      [t.giniBlockedCandidates, summary?.blockedCandidates ?? 0],
     ],
     [summary, t]
   );
+
+  function reload() {
+    setReloadToken((current) => current + 1);
+  }
 
   async function onRefresh() {
     setBusy(true);
@@ -158,7 +307,7 @@ export default function GiniVendorMapping({ t }) {
     try {
       const next = await api.refreshGiniVendorMapping();
       setSummary(next);
-      await load(page);
+      reload();
     } catch (err) {
       setError(err.message);
     } finally {
@@ -180,7 +329,7 @@ export default function GiniVendorMapping({ t }) {
         productId,
         revision: group.mapping?.revision,
       });
-      await load(page);
+      reload();
       setNotice(t.giniMappingSaved);
     } catch (err) {
       setError(err.message);
@@ -196,7 +345,7 @@ export default function GiniVendorMapping({ t }) {
     setNotice("");
     try {
       await api.clearGiniVendorMapping(group.groupKey);
-      await load(page);
+      reload();
       setNotice(t.giniMappingCleared);
     } catch (err) {
       setError(err.message);
@@ -205,8 +354,23 @@ export default function GiniVendorMapping({ t }) {
     }
   }
 
+  const paginationProps = {
+    t,
+    pagination,
+    page,
+    limit,
+    busy: busy || loading,
+    jumpValue,
+    onJumpValue: setJumpValue,
+    onPage: setPage,
+    onLimit: (nextLimit) => {
+      setPage(1);
+      setLimit(PAGE_SIZES.includes(nextLimit) ? nextLimit : DEFAULT_LIMIT);
+    },
+  };
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-vendor-mapping="">
       <section className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -241,11 +405,8 @@ export default function GiniVendorMapping({ t }) {
         <div className="grid gap-3 md:grid-cols-2">
           <input
             className={CONTROL}
-            value={q}
-            onChange={(event) => {
-              setPage(1);
-              setQ(event.target.value);
-            }}
+            value={qInput}
+            onChange={(event) => setQInput(event.target.value)}
             placeholder={t.giniVendorSearch}
           />
           <select
@@ -259,15 +420,20 @@ export default function GiniVendorMapping({ t }) {
             <option value="">{t.giniFilterMappedAll}</option>
             <option value="mapped">{t.giniFilterMapped}</option>
             <option value="unmapped">{t.giniFilterUnmapped}</option>
+            <option value="stale">{t.giniFilterStale}</option>
+            <option value="cleared">{t.giniFilterCleared}</option>
           </select>
         </div>
       </section>
+
+      <PaginationBar {...paginationProps} />
 
       {loading ? <p className="text-sm text-brown/45">{t.loading}</p> : null}
 
       {groups.map((group) => {
         const selected = drafts[group.groupKey] || "";
         const mapped = group.mappingStatus === "mapped";
+        const stale = group.mappingStatus === "stale";
         return (
           <section key={group.groupKey} className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -291,7 +457,22 @@ export default function GiniVendorMapping({ t }) {
                       {kindLabel(t, kind)}
                     </span>
                   ))}
+                  {stale ? (
+                    <span className="rounded-full bg-amber-50 px-3 py-1 text-[11px] font-semibold text-amber-900">
+                      {t.giniCandidateStale}
+                    </span>
+                  ) : null}
                 </div>
+                {stale && (group.mapping?.staleReasons || []).length ? (
+                  <div className="mt-3 rounded-2xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                    <p className="font-semibold">{t.giniStaleReasons}</p>
+                    <ul className="mt-2 list-disc space-y-1 ps-5">
+                      {group.mapping.staleReasons.map((reason) => (
+                        <li key={reason}>{staleReasonLabel(t, reason)}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
               </div>
               <div className="flex flex-wrap gap-2">
                 <button type="button" className={BUTTON} disabled={busy || !selected} onClick={() => onSave(group)}>
@@ -387,29 +568,7 @@ export default function GiniVendorMapping({ t }) {
         <p className="text-sm text-brown/45">{t.giniNoDuplicateGroups}</p>
       ) : null}
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs text-brown/45">
-          {pagination.total} · {pagination.page}/{pagination.pages || 1}
-        </p>
-        <div className="flex gap-2">
-          <button
-            type="button"
-            className={GHOST}
-            disabled={page <= 1}
-            onClick={() => setPage((current) => Math.max(1, current - 1))}
-          >
-            {t.previous || "Previous"}
-          </button>
-          <button
-            type="button"
-            className={GHOST}
-            disabled={!pagination.pages || page >= pagination.pages}
-            onClick={() => setPage((current) => current + 1)}
-          >
-            {t.next || "Next"}
-          </button>
-        </div>
-      </div>
+      <PaginationBar {...paginationProps} />
 
       {enlarged ? (
         <AdminModal onClose={() => setEnlarged(null)}>

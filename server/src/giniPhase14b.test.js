@@ -31,7 +31,7 @@ import { GiniChangedSyncCampaignItem } from "./models/GiniChangedSyncCampaignIte
 import { GiniChangedSyncCampaignSku } from "./models/GiniChangedSyncCampaignSku.js";
 import { saveGiniConnection, testGiniConnection } from "./services/giniConnection.js";
 import { setGiniFetch } from "./services/giniClient.js";
-import { sourceFingerprint } from "./services/giniFullSyncReadiness.js";
+import { loadPreviewContext, resetPreviewContextCache, sourceFingerprint } from "./services/giniFullSyncReadiness.js";
 import {
   getGiniChangedCampaignPreparationStats,
   markInterruptedGiniChangedSyncCampaigns,
@@ -215,6 +215,15 @@ function previewRow(product, previewJobId, extras = {}) {
   };
 }
 
+async function stampPreviewFromLiveContext(preview) {
+  resetPreviewContextCache();
+  const context = await loadPreviewContext("6249", { liveDuplicateGroups: true });
+  preview.mappingRevisionStamp = context.mappingRevisionStamp;
+  preview.commissionRevisionStamp = context.commissionRevisionStamp;
+  await preview.save();
+  return preview;
+}
+
 async function seedPreview({ products, rowsFor }) {
   const preview = await GiniFullSyncPreviewJob.create({
     merchantId: "6249",
@@ -224,14 +233,14 @@ async function seedPreview({ products, rowsFor }) {
     incomplete: false,
     stale: false,
     localComplete: true,
-    mappingRevisionStamp: "map-stamp-14b",
+    mappingRevisionStamp: "",
     commissionRevisionStamp: "",
     totalCount: products.length,
     processedCount: products.length,
   });
   const rows = products.map((product, index) => previewRow(product, preview._id, rowsFor ? rowsFor(product, index) : {}));
   if (rows.length) await GiniFullSyncPreviewResult.insertMany(rows, { ordered: false });
-  return preview;
+  return stampPreviewFromLiveContext(preview);
 }
 
 async function prepareAndWait() {
@@ -365,6 +374,22 @@ describe("Gini Phase 14B durable Changed Sync campaign", { concurrency: 1, timeo
     assert.equal(confirmed.json.campaign.startedAt, null);
     assert.equal(writes.length, 0);
     assert.equal(await GiniFullSyncJob.countDocuments({}), 0);
+  });
+
+  it("rejects campaign preparation after a new duplicate SKU appears without a manual refresh", async () => {
+    await connectMerchant();
+    await mapCollection();
+    const products = await createSmallCatalog(1);
+    await seedPreview({ products });
+    await Product.create({
+      ...productDoc(99),
+      itemCode: products[0].itemCode,
+      ibsherId: "dup-after-preview",
+    });
+    const started = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/prepare", { body: {} });
+    assert.equal(started.status, 409);
+    assert.equal(started.json.code, "stale_preview");
+    assert.equal(await GiniChangedSyncCampaign.countDocuments({}), 0);
   });
 
   it("excludes blocked, unsupported, stale, unchanged and previously verified preview products", async () => {
@@ -654,6 +679,7 @@ describe("Gini Phase 14B synthetic 53,567 catalog", { concurrency: 1, timeout: 9
 
     assert.equal(await Product.countDocuments({}), CATALOG_SIZE);
     assert.equal(await GiniFullSyncPreviewResult.countDocuments({}), CATALOG_SIZE);
+    await stampPreviewFromLiveContext(preview);
 
     const heapBefore = process.memoryUsage().heapUsed;
     const startedAt = Date.now();
