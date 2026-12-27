@@ -27,6 +27,18 @@ import { collectProductSkuEntries, effectiveParentSku } from "../utils/giniSkuGr
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { loadGiniCommissionRules } from "../utils/giniPricing.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
+import { giniBulkExecutionGateStatus } from "./giniBulkExecutionGate.js";
+import { evaluateGiniSafetyIndexPreflight } from "./giniSafetyIndexes.js";
+import { isAnyOperationallyExcludedSku, isOperationallyExcludedSku, publicOperationalExclusions } from "./giniOperationalExclusions.js";
+import {
+  assertFrozenPilotScope,
+  assertPilotPairBindings,
+  assertPreviewFreshForPilot,
+  evaluatePilotCandidate,
+  isPilotScope,
+  resolvePrepareScope,
+  snapshotsForPage,
+} from "./giniCampaignPilotScope.js";
 
 const PAGE_SIZE = 100;
 const PAGE_LIMIT_MAX = 50;
@@ -219,6 +231,8 @@ function publicCampaign(campaign, extras = {}) {
     currentBatchJobId: campaign.currentBatchJobId || "",
     completedBatchCount: campaign.completedBatchCount || 0,
     rateLimitCooldownUntil: campaign.rateLimitCooldownUntil || null,
+    rateLimitRetryAfter: campaign.rateLimitRetryAfter || "",
+    scopeFingerprint: campaign.scopeFingerprint || campaign.approvalScope?.scopeFingerprint || "",
     elapsedMs: campaignElapsedMs(campaign),
     estimatedRemainingMs: campaignEstimatedRemainingMs(campaign),
     progressPercentage: campaignProgressPercentage(campaign),
@@ -677,9 +691,14 @@ async function reserveSkusForPage(campaign, items) {
   }
 }
 
-function evaluateCandidate(row, { product, identity, verified, context, campaign }) {
+function evaluateCandidate(row, { product, identity, snapshot, verified, context, campaign }) {
   if (verified) return { include: false, reason: "already_verified_for_preview" };
   if (!product) return { include: false, reason: "missing_source_product" };
+  if (isAnyOperationallyExcludedSku([row.sku, ...outboundSkus(row).variants])) {
+    return { include: false, reason: "operational_sku_excluded" };
+  }
+  const pilot = evaluatePilotCandidate(row, { product, identity, snapshot, scope: campaign.approvalScope || {} });
+  if (!pilot.ok) return { include: false, reason: pilot.reason };
   const liveFingerprint = sourceFingerprint(product);
   const previousSku = String(row.freshness?.effectiveSku || row.sku || "");
   if (
@@ -781,6 +800,7 @@ async function runPreparation(campaignId) {
       const pageProducts = await productsForPage(productIds);
       const protection = await pageProtectionContext(live.merchantId, pageProducts, context);
       const verified = await verifiedIdsForPage(live.merchantId, live.previewJobId, productIds);
+      const snapshots = isPilotScope(live.approvalScope) ? await snapshotsForPage(live.merchantId, productIds) : new Map();
 
       let excluded = 0;
       const pendingItems = [];
@@ -790,6 +810,7 @@ async function runPreparation(campaignId) {
         const decision = evaluateCandidate(row, {
           product,
           identity: protection.identitiesByProduct.get(productId) || null,
+          snapshot: snapshots.get(productId) || null,
           verified: verified.has(productId),
           context: protection,
           campaign: live,
@@ -846,16 +867,21 @@ async function runPreparation(campaignId) {
 
     const frozen = await freezeManifest(campaignId);
     const counts = await recountCampaign(campaignId);
+    const preparedCampaign = await GiniChangedSyncCampaign.findById(campaignId).lean();
     if (!counts?.approvedCount) {
       fail("The current Changed Preview has no eligible changed products.", 409, "no_eligible_products");
     }
     if (frozen.count !== counts.approvedCount) {
       fail("The campaign manifest is incomplete and cannot be frozen.", 409, "partial_manifest");
     }
+    if (isPilotScope(preparedCampaign?.approvalScope) && counts.approvedCount > 5) {
+      fail("The first production pilot cannot exceed 5 parent products.", 409, "pilot_scope_limit");
+    }
     await touchCampaign(campaignId, {
       status: "prepared",
       manifestFrozen: true,
       manifestFingerprint: frozen.fingerprint,
+      scopeFingerprint: preparedCampaign?.approvalScope?.scopeFingerprint || "",
       finishedAt: new Date(),
       lastError: "",
       preparationStats: { ...preparationStats, pageSize: PAGE_SIZE, hardMaxBatchLimit: HARD_MAX_BATCH_LIMIT },
@@ -938,12 +964,23 @@ async function confirmationSummary(campaign, preview) {
 
 export async function getGiniChangedSyncCampaignStatus() {
   const { isGiniChangedCampaignExecutionEnabled } = await import("./giniChangedSyncCampaignExecution.js");
+  const gate = giniBulkExecutionGateStatus();
+  const indexes = await evaluateGiniSafetyIndexPreflight().catch(() => ({
+    ok: false,
+    blocker: "required_index_missing",
+    message: "Required Gini safety indexes could not be verified.",
+    missing: [],
+  }));
   const merchant = await currentMerchant().catch(() => null);
   if (!merchant?.merchantId) {
     return {
       campaign: publicCampaign(null),
       executionStarted: false,
       executionEnabled: isGiniChangedCampaignExecutionEnabled(),
+      gate,
+      indexes,
+      operationalExclusions: publicOperationalExclusions(),
+      legacyBulkWritesAllowed: gate.legacyBulkWritesAllowed === true,
     };
   }
   const campaign = await latestCampaign(merchant.merchantId);
@@ -951,15 +988,23 @@ export async function getGiniChangedSyncCampaignStatus() {
   const preview = campaign?.previewJobId
     ? await GiniFullSyncPreviewJob.findOne({ _id: campaign.previewJobId, merchantId: merchant.merchantId }).lean()
     : null;
+  let resumeBlockedReason = campaignResumeBlockedReason(campaign);
+  if (!indexes.ok && ["confirmed", "paused", "interrupted"].includes(campaign?.status)) {
+    resumeBlockedReason = resumeBlockedReason || indexes.blocker;
+  }
   return {
     campaign: publicCampaign(campaign, {
       batchLimit,
       merchantId: merchant.merchantId,
-      resumeBlockedReason: campaignResumeBlockedReason(campaign),
+      resumeBlockedReason,
     }),
     confirmationSummary: await confirmationSummary(campaign, preview),
     executionStarted: Boolean(campaign?.startedAt),
     executionEnabled: isGiniChangedCampaignExecutionEnabled(),
+    gate,
+    indexes,
+    operationalExclusions: publicOperationalExclusions(),
+    legacyBulkWritesAllowed: gate.legacyBulkWritesAllowed === true,
     batchLimit,
     concurrency: 1,
   };
@@ -1039,7 +1084,7 @@ async function assertNoLegacyChangedSync(merchantId) {
   if (active) fail("A legacy Changed Sync batch is already active for this merchant.", 409, "legacy_sync_running");
 }
 
-export async function prepareGiniChangedSyncCampaign(administrator = {}) {
+export async function prepareGiniChangedSyncCampaign(administrator = {}, input = {}) {
   const merchant = await currentMerchant();
   if (!merchant.connected) fail("Reconnect and test the Gini merchant connection before campaign preparation.", 409, "not_connected");
   await assertNoLegacyChangedSync(merchant.merchantId);
@@ -1049,23 +1094,22 @@ export async function prepareGiniChangedSyncCampaign(administrator = {}) {
   }).lean();
   if (active) fail("A Changed Sync campaign is already open for this merchant.", 409, "campaign_exists");
   const { preview, context } = await completedChangedPreview(merchant.merchantId);
+  const approvalScope = resolvePrepareScope(input, preview._id);
+  if (isPilotScope(approvalScope)) {
+    assertPreviewFreshForPilot(preview);
+    await assertPilotPairBindings(merchant.merchantId, approvalScope, {
+      previewJobId: String(preview._id),
+      requirePreview: true,
+    });
+  }
   const batchLimit = await loadBatchLimit(merchant.merchantId);
   const campaign = await GiniChangedSyncCampaign.create({
     merchantId: merchant.merchantId,
     merchantName: merchant.merchantName,
     previewJobId: String(preview._id),
     status: "preparing",
-    approvalScope: {
-      previewJobId: String(preview._id),
-      eligibleActions: CHANGED_ELIGIBLE_ACTIONS,
-      excludeBlocked: true,
-      excludeUnsupported: true,
-      excludeStale: true,
-      excludeUnchanged: true,
-      excludeVerifiedForPreview: true,
-      zeroStockEligible: true,
-      visibilityPolicy: "Existing Hidden products remain Hidden. Existing Visible products remain Visible. New products are created Hidden.",
-    },
+    approvalScope,
+    scopeFingerprint: approvalScope.scopeFingerprint || "",
     mappingRevisionStamp: preview.mappingRevisionStamp || "",
     commissionRevisionStamp: preview.commissionRevisionStamp || context.commissionRevisionStamp,
     mappingDocumentStamp: context.mappingDocumentStamp,
@@ -1148,9 +1192,16 @@ export async function confirmGiniChangedSyncCampaign(input = {}, administrator =
   }
   const { preview, context } = await completedChangedPreview(merchant.merchantId);
   assertCampaignStampsCurrent(campaign, preview, context);
+  if (isPilotScope(campaign.approvalScope)) {
+    assertPreviewFreshForPilot(preview);
+    await assertFrozenPilotScope(campaign);
+  }
   const frozen = await freezeManifest(campaign._id);
   if (frozen.fingerprint !== campaign.manifestFingerprint || frozen.count !== campaign.approvedCount) {
     fail("The frozen campaign manifest changed after preparation.", 409, "manifest_changed");
+  }
+  if (campaign.scopeFingerprint && campaign.approvalScope?.scopeFingerprint && campaign.scopeFingerprint !== campaign.approvalScope.scopeFingerprint) {
+    fail("The frozen campaign scope changed after preparation.", 409, "pilot_scope_changed");
   }
   const { GiniChangedSyncCampaignConfirmation } = await import("../models/GiniChangedSyncCampaignConfirmation.js");
   const confirmation = await GiniChangedSyncCampaignConfirmation.create({
@@ -1160,6 +1211,7 @@ export async function confirmGiniChangedSyncCampaign(input = {}, administrator =
     manifestFingerprint: campaign.manifestFingerprint,
     approvedCount: campaign.approvedCount,
     approvedValuesFingerprint: campaign.manifestFingerprint,
+    scopeFingerprint: campaign.scopeFingerprint || campaign.approvalScope?.scopeFingerprint || "",
     expiresAt: new Date(Date.now() + 10 * 60 * 1000),
     administratorId: String(administrator.id || campaign.administratorId || ""),
     administratorEmail: String(administrator.email || campaign.administratorEmail || ""),

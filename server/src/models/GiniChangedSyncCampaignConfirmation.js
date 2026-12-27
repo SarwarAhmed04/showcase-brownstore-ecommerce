@@ -8,6 +8,7 @@ const giniChangedSyncCampaignConfirmationSchema = new mongoose.Schema(
     manifestFingerprint: { type: String, required: true },
     approvedCount: { type: Number, default: 0 },
     approvedValuesFingerprint: { type: String, required: true },
+    scopeFingerprint: { type: String, default: "" },
     consumedAt: { type: Date, default: null },
     expiresAt: { type: Date, default: null },
     administratorId: { type: String, default: "" },

@@ -89,6 +89,9 @@ export default function GiniChangedSync({ t }) {
   const [ackVisibility, setAckVisibility] = useState(false);
   const [ackUnsupported, setAckUnsupported] = useState(false);
   const [ackZeroCommission, setAckZeroCommission] = useState(false);
+  const [pilotProductIds, setPilotProductIds] = useState("");
+  const [pilotSkus, setPilotSkus] = useState("");
+  const [recovering, setRecovering] = useState(false);
   const actionLock = useRef(false);
 
   const preview = status?.preview || {};
@@ -101,15 +104,24 @@ export default function GiniChangedSync({ t }) {
   const campaignActive = ["queued", "running", "pausing"].includes(campaign.status);
   const counts = preview.actionCounts || {};
   const executionEnabled = campaignStatus?.executionEnabled === true;
+  const productionGateEnabled = campaignStatus?.gate?.productionFlagEnabled === true;
   const controls = campaignControls(campaign, executionEnabled);
   const showConfirm = campaignConfirmVisible(campaign) && !confirming;
   const zeroCommissionRequired = Number(summary.zeroCommissionProducts || campaign.zeroCommissionCount || 0) > 0;
-  const canStartCampaign =
+  const parsedPilotProductIds = pilotProductIds.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
+  const parsedPilotSkus = pilotSkus.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
+  const canPrepareCampaign =
     previewReady &&
     !previewRunning &&
     !campaignPreparing &&
     !campaignActive &&
+    parsedPilotProductIds.length > 0 &&
+    parsedPilotProductIds.length <= 5 &&
+    parsedPilotProductIds.length === parsedPilotSkus.length &&
     !["prepared", "confirmed", "paused", "interrupted", "reconciliation_required"].includes(campaign.status);
+  const indexes = campaignStatus?.indexes || {};
+  const exclusions = campaignStatus?.operationalExclusions?.products || [];
+  const gate = campaignStatus?.gate || {};
 
   async function load(page = pagination.page || 1, campaignPage = campaignPagination.page || 1) {
     const [nextStatus, listed, nextCampaign, listedCampaign] = await Promise.all([
@@ -184,21 +196,6 @@ export default function GiniChangedSync({ t }) {
           >
             {t.giniRunChangedPreview}
           </button>
-          <button
-            type="button"
-            className={BUTTON}
-            disabled={busy || !canStartCampaign}
-            onClick={() =>
-              run(async () => {
-                await api.prepareGiniChangedSyncCampaign();
-                setAckVisibility(false);
-                setAckUnsupported(false);
-                setAckZeroCommission(false);
-              })
-            }
-          >
-            {t.giniStartChangedSync}
-          </button>
           <button type="button" className={GHOST} disabled={busy || !previewRunning} onClick={() => run(() => api.pauseGiniChangedPreview())}>
             {t.giniPausePreview}
           </button>
@@ -223,7 +220,65 @@ export default function GiniChangedSync({ t }) {
           </button>
         </div>
         {error ? <p className="mt-3 text-sm text-red-700">{error}</p> : null}
-        {!executionEnabled ? <p className="mt-3 text-sm text-brown/55">{t.giniCampaignExecutionDisabled}</p> : null}
+        <p className="mt-3 text-sm text-brown/55">
+          {t.giniProductionGateStatus}: {productionGateEnabled ? t.giniProductionGateEnabled : t.giniProductionGateDisabled}
+        </p>
+        <p className="mt-1 text-sm text-brown/55">{t.giniEnvRestartRequired}</p>
+        {!executionEnabled ? <p className="mt-1 text-sm text-brown/55">{t.giniCampaignExecutionDisabled}</p> : null}
+        {indexes.ok === false ? <p className="mt-1 text-sm text-red-700">{t.giniMissingIndexBlocker}</p> : null}
+        {exclusions.length ? (
+          <div className="mt-1 text-sm text-brown/55">
+            <p>{t.giniOperationalExclusions}</p>
+            <ul className="mt-1 space-y-1">
+              {exclusions.map((row) => (
+                <li key={row.sku} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                  <span className="whitespace-nowrap font-medium text-brown">{row.sku}</span>
+                  <span className="min-w-0 break-words">({row.reason})</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+        {gate.restartRequiredAfterEnvChange ? <p className="sr-only">{t.giniEnvRestartRequired}</p> : null}
+        <div className="mt-4 grid gap-3 md:grid-cols-2">
+          <label className="block text-sm text-brown">
+            {t.giniPilotProductIds}
+            <textarea
+              className={`${CONTROL} mt-1 min-h-20 rounded-3xl`}
+              value={pilotProductIds}
+              onChange={(event) => setPilotProductIds(event.target.value)}
+              placeholder={t.giniPilotProductIdsHint}
+            />
+          </label>
+          <label className="block text-sm text-brown">
+            {t.giniPilotSkus}
+            <textarea
+              className={`${CONTROL} mt-1 min-h-20 rounded-3xl`}
+              value={pilotSkus}
+              onChange={(event) => setPilotSkus(event.target.value)}
+              placeholder={t.giniPilotSkusHint}
+            />
+          </label>
+        </div>
+        <button
+          type="button"
+          className={`${BUTTON} mt-3`}
+          disabled={busy || !canPrepareCampaign}
+          onClick={() =>
+            run(async () => {
+              await api.prepareGiniChangedSyncCampaign({
+                mode: "pilot",
+                productIds: parsedPilotProductIds,
+                skus: parsedPilotSkus,
+              });
+              setAckVisibility(false);
+              setAckUnsupported(false);
+              setAckZeroCommission(false);
+            })
+          }
+        >
+          {t.giniPrepareCampaign}
+        </button>
         <p className="mt-4 text-sm font-semibold text-brown">
           {t.giniPreviewStage}: {previewStageLabel(t, preview)}
         </p>
@@ -269,6 +324,13 @@ export default function GiniChangedSync({ t }) {
             <Stat label={t.giniWriteConcurrency} value={summary.writeConcurrency || 1} />
           </div>
           <p className="mt-3 text-sm text-brown/55">{t.giniNoLiveWritesUntilConfirm}</p>
+          <p className="mt-1 text-sm text-brown/55">
+            {t.giniApprovedPilotScope}: {(campaign.approvalScope?.productIds || []).join(", ") || "—"} · {t.giniPilotMaximum}:{" "}
+            {campaign.approvalScope?.maxParentProducts || 5}
+          </p>
+          <p className="mt-1 text-sm text-brown/55">
+            {t.giniApprovedPilotSkus}: {(campaign.approvalScope?.skus || []).join(", ") || "—"}
+          </p>
           {showConfirm ? (
             <>
               <label className="mt-4 flex items-start gap-2 text-sm text-brown">
@@ -300,13 +362,10 @@ export default function GiniChangedSync({ t }) {
                       acknowledgeUnsupported: true,
                       acknowledgeZeroCommission: zeroCommissionRequired,
                     });
-                    if (executionEnabled) {
-                      await api.startGiniChangedSyncCampaign({ campaignId: campaign.id });
-                    }
                   }).finally(() => setConfirming(false));
                 }}
               >
-                {t.giniConfirmExecution}
+                {t.giniConfirmCampaign}
               </button>
             </>
           ) : null}
@@ -320,7 +379,7 @@ export default function GiniChangedSync({ t }) {
               disabled={busy}
               onClick={() => run(() => api.startGiniChangedSyncCampaign({ campaignId: campaign.id }))}
             >
-              {t.giniStartChangedSync}
+              {t.giniStartExecution}
             </button>
           ) : null}
         </section>
@@ -338,6 +397,12 @@ export default function GiniChangedSync({ t }) {
           </p>
           {campaign.lastError ? <p className="mt-2 text-sm text-red-700">{campaign.lastError}</p> : null}
           {campaign.pauseReason ? <p className="mt-1 text-sm text-brown/55">{t.giniPauseReason}: {campaign.pauseReason}</p> : null}
+          {campaign.rateLimitCooldownUntil ? (
+            <p className="mt-1 text-sm text-brown/55">
+              {t.giniRateLimitCooldown}: {formatWhen(campaign.rateLimitCooldownUntil)}
+              {campaign.rateLimitRetryAfter ? ` · Retry-After ${campaign.rateLimitRetryAfter}` : ""}
+            </p>
+          ) : null}
           {resumeBlockedMessage(t, campaign.resumeBlockedReason) ? (
             <p className="mt-1 text-sm text-red-700">{resumeBlockedMessage(t, campaign.resumeBlockedReason)}</p>
           ) : null}
@@ -365,9 +430,7 @@ export default function GiniChangedSync({ t }) {
               type="button"
               className={GHOST}
               disabled={busy || !controls.recover}
-              onClick={() =>
-                run(() => api.recoverGiniChangedSyncCampaign({ campaignId: campaign.id, confirm: true, approveRecovery: true }))
-              }
+              onClick={() => setRecovering(true)}
             >
               {t.giniRecoverCampaign}
             </button>
@@ -388,6 +451,29 @@ export default function GiniChangedSync({ t }) {
               {t.giniExportCampaign}
             </button>
           </div>
+          {recovering ? (
+            <div className="mt-4 rounded-2xl bg-cream p-4">
+              <p className="text-sm text-brown">{t.giniRecoverCampaignConfirm}</p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className={BUTTON}
+                  disabled={busy}
+                  onClick={() =>
+                    run(async () => {
+                      await api.recoverGiniChangedSyncCampaign({ campaignId: campaign.id, confirm: true, approveRecovery: true });
+                      setRecovering(false);
+                    })
+                  }
+                >
+                  {t.giniConfirmRecoverCampaign}
+                </button>
+                <button type="button" className={GHOST} disabled={busy} onClick={() => setRecovering(false)}>
+                  {t.giniKeepCampaign}
+                </button>
+              </div>
+            </div>
+          ) : null}
           {cancelling ? (
             <div className="mt-4 rounded-2xl bg-cream p-4">
               <p className="text-sm text-brown">{t.giniCancelCampaignConfirm}</p>

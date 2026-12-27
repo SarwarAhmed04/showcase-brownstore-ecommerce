@@ -873,10 +873,10 @@ export const api = {
       method: "POST",
     }),
   giniChangedSyncCampaign: () => request("/api/admin/platforms/gini/changed-sync/campaign"),
-  prepareGiniChangedSyncCampaign: () =>
+  prepareGiniChangedSyncCampaign: (body) =>
     request("/api/admin/platforms/gini/changed-sync/campaign/prepare", {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify(body || {}),
     }),
   cancelGiniChangedSyncCampaignPreparation: () =>
     request("/api/admin/platforms/gini/changed-sync/campaign/prepare/cancel", {

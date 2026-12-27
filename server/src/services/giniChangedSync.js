@@ -38,6 +38,7 @@ import {
   outboundFingerprint,
 } from "../utils/giniChangeDetection.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
+import { assertLegacyGiniBulkWriteAllowed } from "./giniBulkExecutionGate.js";
 import { waitForGiniRetry } from "../utils/giniRetry.js";
 import { DEFAULT_BATCH_LIMIT as SHARED_DEFAULT_BATCH_LIMIT, normalizeBatchLimit } from "../utils/giniBatchLimits.js";
 import { assertPreviewStampsCurrent } from "./giniPreviewFreshness.js";
@@ -1654,6 +1655,7 @@ export async function prepareNextGiniChangedSync(administrator = {}) {
 }
 
 export async function confirmGiniChangedSync(input = {}, administrator = {}) {
+  assertLegacyGiniBulkWriteAllowed();
   const merchant = await currentMerchant();
   const job = await GiniFullSyncJob.findOne({ _id: input.jobId, merchantId: merchant.merchantId }).lean();
   if (!job) fail("Changed Sync job was not found.", 404, "missing_job");

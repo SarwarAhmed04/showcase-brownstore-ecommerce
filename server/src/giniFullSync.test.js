@@ -1542,10 +1542,11 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
         approveRetryAbsentCreates: true,
       },
     });
-    assert.equal(recovered.status, 202, recovered.raw);
-    await waitForGiniFullSyncWorker();
+    assert.equal(recovered.status, 409);
+    assert.equal(recovered.json.code, "uncertain_create_requires_reconciliation");
     items = await call("GET", "/api/admin/platforms/gini/full-sync/items");
-    assert.equal(items.json.items[0].status, "verified_success");
+    assert.equal(items.json.items[0].status, "reconciliation_required");
+    assert.equal(writes.filter((row) => row.method === "POST" && row.path === "/api/v2.0/third-party/products").length, 1);
   });
 
   it("reconciles a matching remote create without posting again", async () => {
@@ -1739,21 +1740,14 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
         approveRetryAbsentCreates: true,
       },
     });
-    assert.equal(recovered.status, 202, recovered.raw);
-    await waitForGiniFullSyncWorker();
-    const completed = await call("GET", "/api/admin/platforms/gini/full-sync");
-    assert.equal(completed.json.status, "completed");
-    assert.equal(completed.json.failedRequests >= 1, true);
+    assert.equal(recovered.status, 409);
+    assert.equal(recovered.json.code, "uncertain_create_requires_reconciliation");
     const firstAfter = await GiniProductIdentity.findOne({ brownstoreProductId: String(first._id) }).lean();
     assert.equal(firstAfter.giniProductId, firstRemoteId);
     const attemptsAfter = await GiniSyncOneAttempt.find({}).lean();
-    assert.equal(attemptsAfter.length > attemptsBefore.length, true);
-    assert.equal(
-      attemptsAfter.some((row) => row.requestStatus === "failed" || String(row.errorMessage || "").toLowerCase().includes("signature")),
-      true
-    );
+    assert.equal(attemptsAfter.length, attemptsBefore.length);
     const postsForFirst = writes.filter((row) => row.method === "POST" && row.path === "/api/v2.0/third-party/products").length;
-    assert.equal(postsForFirst, 3);
+    assert.equal(postsForFirst, 2);
     const locks = await GiniFullSyncWorkerLock.countDocuments({});
     const writeLocks = await GiniProductWriteLock.countDocuments({});
     assert.equal(locks, 0);

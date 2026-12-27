@@ -120,7 +120,9 @@ describe("Gini Full Sync confirmation and visibility display", () => {
     assert.match(sidebar, /\["fullSync", "giniFullSync"\]/);
     assert.match(sidebar, /\["changedSync", "giniChangedSync"\]/);
     assert.match(changed, /t\.giniRunChangedPreview/);
-    assert.match(changed, /t\.giniStartChangedSync/);
+    assert.match(changed, /t\.giniPrepareCampaign/);
+    assert.match(changed, /t\.giniConfirmCampaign/);
+    assert.match(changed, /t\.giniStartExecution/);
     assert.doesNotMatch(changed, /t\.giniStartNextBatch/);
     assert.doesNotMatch(changed, /api\.prepareNextGiniChangedSync/);
     assert.match(changed, /api\.prepareGiniChangedSyncCampaign/);

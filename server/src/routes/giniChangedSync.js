@@ -220,7 +220,7 @@ giniChangedSyncRouter.get("/platforms/gini/changed-sync/campaign/export", async 
 
 giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/prepare", async (req, res) => {
   try {
-    res.status(202).json(assertNoGiniSecretLeak(await prepareGiniChangedSyncCampaign(administrator(req)), ""));
+    res.status(202).json(assertNoGiniSecretLeak(await prepareGiniChangedSyncCampaign(administrator(req), req.body || {}), ""));
   } catch (err) {
     fail(res, err, "Failed to prepare Changed Sync campaign");
   }

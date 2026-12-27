@@ -41,6 +41,12 @@ import { giniSyncOneLockOwner, verifyGiniSyncOneRemote } from "./giniSyncOne.js"
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
 import { acquireGiniCreateLock, releaseGiniCreateLock } from "./giniCreateLock.js";
 import {
+  assertOperationalCreateAllowed,
+  findUnresolvedCreateEvidence,
+  isAnyOperationallyExcludedSku,
+  isOperationallyExcludedSku,
+} from "./giniOperationalExclusions.js";
+import {
   claimReadyGiniPreview,
   expireGiniPreviewAfterLookupFailure,
   isUncertainGiniWrite,
@@ -56,6 +62,15 @@ const VARIANT_SKU_COVERAGE_NOTE =
 
 function fail(message, status = 400, code = "") {
   throw new GiniClientError(message, { status, code });
+}
+
+function variantCreateSkus(source = {}) {
+  const payload = source.createPayload || source.payload || source;
+  const parent = String(source.sku || payload?.parent?.sku || payload?.sku || "").trim();
+  const variants = (payload?.variants?.variants || payload?.variants || [])
+    .map((row) => String(row?.sku || row?.approvedSku || "").trim())
+    .filter(Boolean);
+  return [...new Set([parent, ...variants].filter(Boolean))];
 }
 
 function localizedMap(value) {
@@ -357,6 +372,9 @@ async function localSkuConflicts(merchantId, sku, productId, { allowOwnIdentity 
       break;
     }
   }
+  const unresolved = await findUnresolvedCreateEvidence(merchantId, sku);
+  if (unresolved) conflicts.push("uncertain_create_requires_reconciliation");
+  if (isOperationallyExcludedSku(sku)) conflicts.push("operational_sku_excluded");
   return [...new Set(conflicts)];
 }
 
@@ -541,6 +559,9 @@ export async function validateGiniSyncOneVariantCreate(productId) {
   );
 
   const parentConflicts = sku ? await localSkuConflicts(merchant.merchantId, sku, product._id) : ["missing_sku"];
+  if (isAnyOperationallyExcludedSku(collectProductSkuEntries(product).map((entry) => entry.raw))) {
+    parentConflicts.push("operational_sku_excluded");
+  }
   const variantConflicts = [];
   for (const row of mappings) {
     if (!row.approvedSku) continue;
@@ -1025,6 +1046,7 @@ async function verifyCreatedVariants(credentials, remoteId, payload) {
 }
 
 async function createRemoteVariants(credentials, remoteId, payload, imageFiles) {
+  assertOperationalCreateAllowed(variantCreateSkus({ payload }), "");
   return giniSaveProductVariants(
     { ...credentials, timeoutMs: 20000 },
     remoteId,
@@ -1119,6 +1141,15 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
     fail("Remote SKU lookup failed. Creation is blocked. Generate a new preview after revalidation.", 409, "lookup_failed");
   }
   if (!rebuilt.remoteIdentity?.confirmedAbsent) fail("The parent SKU is not confirmed absent from Gini.", 409, "sku_not_absent");
+  const unresolvedParent = await findUnresolvedCreateEvidence(preview.merchantId, preview.sku);
+  if (unresolvedParent) {
+    fail(
+      "A prior uncertain, creating, or queued create exists for this SKU. An absent remote SKU is not sufficient authorization to retry.",
+      409,
+      "uncertain_create_requires_reconciliation"
+    );
+  }
+  assertOperationalCreateAllowed(variantCreateSkus(preview), preview.merchantId);
   if (rebuilt.blocked) fail("Create validation failed. Generate a new preview.", 409, "validation_failed");
   if (rebuilt.fingerprint !== preview.fingerprint) {
     fail("The create preview is no longer current. Generate a new preview.", 409, "preview_changed");
@@ -1138,6 +1169,7 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
   if (existing.exact.length || existing.normalized.length) {
     fail("The SKU already exists in Gini. Creation stopped.", 409, "duplicate_sku_conflict");
   }
+  assertOperationalCreateAllowed([...variantCreateSkus(preview), ...variantCreateSkus(rebuilt)], preview.merchantId);
 
   await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey, lockOwner);
   claimedPreview.consumedAt = new Date();
@@ -1147,6 +1179,7 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
   preview.status = claimedPreview.status;
 
   const payload = preview.createPayload || preview.payload;
+  assertOperationalCreateAllowed(variantCreateSkus({ sku: preview.sku, payload, createPayload: payload }), preview.merchantId);
   const images = { images: rebuilt.imageFiles || [] };
   const attempt = await GiniSyncOneAttempt.create({
     merchantId: preview.merchantId,
@@ -1442,6 +1475,7 @@ export async function resumeGiniSyncOneCreateVariants(input = {}, administrator 
     fail("Resume is blocked because the remote parent is missing, mismatched, or no longer Hidden.", 409, "parent_not_recoverable");
   }
   if (String(parent.id) !== remoteId) fail("Resume is blocked because the remote parent ID does not match.", 409, "identity_mismatch");
+  assertOperationalCreateAllowed(variantCreateSkus(preview), preview.merchantId);
 
   const lockOwner = String(options.lockOwner || giniSyncOneLockOwner(preview.brownstoreProductId));
   const writeLock = await acquireGiniProductWriteLock({

@@ -416,7 +416,9 @@ describe("Gini Phase 14E bulk Changed Sync UI and integration", { concurrency: 1
   it("keeps the Changed Sync page on the campaign workflow with localized operator copy", () => {
     const source = fs.readFileSync(new URL("../../client/src/components/admin/platform/GiniChangedSync.jsx", import.meta.url), "utf8");
     assert.match(source, /t\.giniRunChangedPreview/);
-    assert.match(source, /t\.giniStartChangedSync/);
+    assert.match(source, /t\.giniPrepareCampaign/);
+    assert.match(source, /t\.giniConfirmCampaign/);
+    assert.match(source, /t\.giniStartExecution/);
     assert.doesNotMatch(source, /t\.giniStartNextBatch/);
     assert.doesNotMatch(source, /api\.prepareNextGiniChangedSync/);
     assert.match(source, /api\.prepareGiniChangedSyncCampaign/);
@@ -446,6 +448,12 @@ describe("Gini Phase 14E bulk Changed Sync UI and integration", { concurrency: 1
       "giniPauseReason",
       "giniCampaignExecutionDisabled",
       "giniCampaignConfirmedAwaitingApproval",
+      "giniPrepareCampaign",
+      "giniConfirmCampaign",
+      "giniStartExecution",
+      "giniProductionGateStatus",
+      "giniOperationalExclusions",
+      "giniRecoverCampaignConfirm",
       "giniResumeBlockedUncertain",
       "giniResumeBlockedCooldown",
       "giniResumeBlockedMapping",

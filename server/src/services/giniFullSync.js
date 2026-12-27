@@ -38,6 +38,20 @@ import {
 import { startGiniTelemetry, stopGiniTelemetry } from "../utils/giniSyncTelemetry.js";
 import { startGiniLockHeartbeat } from "./giniLockHeartbeat.js";
 import { assertPreviewStampsCurrent } from "./giniPreviewFreshness.js";
+import {
+  assertGiniBulkExecutionAllowed,
+  assertGiniJobWriteAllowed,
+  assertLegacyGiniBulkWriteAllowed,
+  giniBulkExecutionGateStatus,
+  isGiniBulkExecutionEnabled,
+  isLegacyGiniBulkWriteAllowed,
+} from "./giniBulkExecutionGate.js";
+import { assertGiniSafetyIndexes, evaluateGiniSafetyIndexPreflight } from "./giniSafetyIndexes.js";
+import {
+  findUnresolvedCreateEvidence,
+  isAnyOperationallyExcludedSku,
+  isOperationallyExcludedSku,
+} from "./giniOperationalExclusions.js";
 
 const CONFIRMATION_TTL_MS = 10 * 60 * 1000;
 const WORKER_LOCK_MS = 2 * 60 * 1000;
@@ -699,7 +713,16 @@ export async function getGiniFullSyncPreflight() {
     revision: configuredRevision(config),
     backup,
     backupSteps: BACKUP_ADMIN_STEPS,
-    liveWritesAllowed: false,
+    liveWritesAllowed: isLegacyGiniBulkWriteAllowed(),
+    executionEnabled: isGiniBulkExecutionEnabled(),
+    legacyBulkWritesAllowed: isLegacyGiniBulkWriteAllowed(),
+    gate: giniBulkExecutionGateStatus(),
+    indexes: await evaluateGiniSafetyIndexPreflight().catch(() => ({
+      ok: false,
+      blocker: "required_index_missing",
+      message: "Required Gini safety indexes could not be verified.",
+      missing: [],
+    })),
   };
 }
 
@@ -862,6 +885,15 @@ export async function prepareGiniFullSync(input = {}, administrator = {}) {
     );
   }
   if (!resolved.eligible.length) fail("No eligible products were selected for execution.", 409, "no_eligible_products");
+  if (
+    resolved.eligible.some(
+      (row) =>
+        String(row.proposedAction || "").startsWith("READY_TO_CREATE") &&
+        isAnyOperationallyExcludedSku([row.sku, ...(row.variantSkus || [])])
+    )
+  ) {
+    fail("An excluded operational SKU cannot be created.", 409, "operational_sku_excluded");
+  }
   const batchLimit = await assertBatchLimit(merchant.merchantId, resolved.eligible.length);
   const manifest = resolved.eligible.map(manifestEntry);
   assertUniqueOutboundSkus(manifest);
@@ -1056,17 +1088,23 @@ async function assertApprovedValuesUnchanged(job, confirmation) {
 }
 
 export async function confirmGiniFullSync(input = {}, administrator = {}) {
+  assertLegacyGiniBulkWriteAllowed();
   if (input.confirm !== true) fail("Explicit administrator confirmation is required.", 400, "confirmation_required");
   if (input.acknowledgeVisibility !== true) fail("Confirm that visibility will not be changed automatically.", 400, "confirmation_required");
   if (input.acknowledgeNoUnsupported !== true) {
     fail("Confirm that unsupported operations will not be converted into other writes.", 400, "confirmation_required");
   }
+  await assertGiniSafetyIndexes();
   const merchant = await currentMerchant();
   const job = await GiniFullSyncJob.findById(input.jobId);
   if (!job) fail("Full Sync job was not found.", 404, "missing_job");
   if (job.merchantId !== merchant.merchantId) fail("Merchant isolation check failed.", 409, "merchant_mismatch");
   if (job.source === "changed_campaign") fail("Campaign batches inherit the original campaign confirmation.", 409, "campaign_confirmation_required");
   if (job.status !== "awaiting_confirmation") fail("This Full Sync job is not awaiting confirmation.", 409, "not_awaiting_confirmation");
+  const confirmItems = await GiniFullSyncItem.find({ jobId: String(job._id) }).select("sku variantSkus requestedAction").lean();
+  if (confirmItems.some((item) => isAnyOperationallyExcludedSku([item.sku, ...(item.variantSkus || [])]) && String(item.requestedAction || "").startsWith("READY_TO_CREATE"))) {
+    fail("An excluded operational SKU cannot be created.", 409, "operational_sku_excluded");
+  }
   const confirmation = await loadConfirmation(job, input.confirmationToken);
   await assertApprovedValuesUnchanged(job, confirmation);
   const backup = await evaluateGiniBackupPreflight(merchant.merchantId);
@@ -1275,6 +1313,10 @@ async function persistItemTelemetry(job, item, telemetry, status) {
           writeRequestCount: Number(previous.writeRequestCount || 0) + Number(telemetry.writeRequestCount || 0),
           retryCount: Number(previous.retryCount || 0) + Number(telemetry.retryCount || 0),
           rateLimitCount: Number(previous.rateLimitCount || 0) + Number(telemetry.rateLimitCount || 0),
+          retryAfterEvents: [...(previous.retryAfterEvents || []), ...(telemetry.retryAfterEvents || [])],
+          lastRetryAfter: String(
+            (telemetry.retryAfterEvents || []).slice(-1)[0]?.retryAfter || previous.lastRetryAfter || ""
+          ),
           lastRateLimitRemaining: telemetry.lastRateLimitRemaining || previous.lastRateLimitRemaining || "",
           imageDownloadAndPreparationDurationMs:
             Number(previous.imageDownloadAndPreparationDurationMs || 0) +
@@ -1469,6 +1511,36 @@ function mapSyncOneResult(item, executed) {
 }
 
 async function processItem(job, item, merchant, administrator) {
+  assertGiniJobWriteAllowed(job);
+  if (isAnyOperationallyExcludedSku([item.sku, ...(item.variantSkus || [])])) {
+    await GiniFullSyncItem.updateOne(
+      { _id: item._id },
+      { $set: { status: "blocked", reason: "operational_sku_excluded", errorMessage: "operational_sku_excluded", finishedAt: new Date() } }
+    );
+    return { isolated: true };
+  }
+  if (String(item.requestedAction || "").startsWith("READY_TO_CREATE")) {
+    const createSkus = [item.sku, ...(item.variantSkus || [])];
+    let unresolved = null;
+    for (const sku of createSkus) {
+      unresolved = await findUnresolvedCreateEvidence(merchant.merchantId, sku);
+      if (unresolved) break;
+    }
+    if (unresolved) {
+      await GiniFullSyncItem.updateOne(
+        { _id: item._id },
+        {
+          $set: {
+            status: "reconciliation_required",
+            reason: unresolved.reason,
+            errorMessage: unresolved.reason,
+            finishedAt: new Date(),
+          },
+        }
+      );
+      return { isolated: true };
+    }
+  }
   const lockOwner = `full_sync:${job._id}`;
   const startedAt = Date.now();
   startGiniTelemetry();
@@ -1859,6 +1931,7 @@ async function runJob(jobId) {
     const job = await GiniFullSyncJob.findById(jobId);
     if (!job) return;
     merchantId = job.merchantId;
+    assertGiniJobWriteAllowed(job);
     const merchant = await currentMerchant();
     if (merchant.merchantId !== job.merchantId) fail("Merchant identity changed.", 409, "merchant_mismatch");
     await acquireWorkerLock(merchant.merchantId, String(job._id), workerId);
@@ -1882,6 +1955,13 @@ async function runJob(jobId) {
       }
       if (live.pauseRequested || live.status === "paused") {
         await touchJob(jobId, { status: "paused", pauseRequested: false });
+        await recountJob(jobId);
+        return;
+      }
+      try {
+        assertGiniJobWriteAllowed(live);
+      } catch (err) {
+        await touchJob(jobId, { status: "paused", lastError: "Live Gini bulk execution was disabled before the next write." });
         await recountJob(jobId);
         return;
       }
@@ -1956,6 +2036,8 @@ function startWorker(jobId, merchantId) {
 }
 
 export async function resumeAuthorizedGiniFullSyncJob(jobId) {
+  assertGiniBulkExecutionAllowed();
+  await assertGiniSafetyIndexes();
   const job = await GiniFullSyncJob.findById(jobId);
   if (!job) fail("Full Sync job was not found.", 404, "missing_job");
   if (job.source !== "changed_campaign") fail("This job is not a campaign-authorized batch.", 409, "wrong_source");
@@ -1984,6 +2066,8 @@ export async function reconcileAuthorizedGiniFullSyncJob(jobId, merchant) {
 }
 
 export async function startAuthorizedGiniFullSyncJob(jobId) {
+  assertGiniBulkExecutionAllowed();
+  await assertGiniSafetyIndexes();
   const job = await GiniFullSyncJob.findById(jobId);
   if (!job) fail("Full Sync job was not found.", 404, "missing_job");
   if (job.source !== "changed_campaign") fail("This job is not a campaign-authorized batch.", 409, "wrong_source");
@@ -2138,6 +2222,9 @@ export async function cancelGiniFullSync(options = {}) {
 }
 
 export async function resumeGiniFullSync(administrator = {}, options = {}) {
+  if (options.source === "changed_campaign") assertGiniBulkExecutionAllowed();
+  else assertLegacyGiniBulkWriteAllowed();
+  await assertGiniSafetyIndexes();
   const merchant = await currentMerchant();
   const job = await GiniFullSyncJob.findOne({
     merchantId: merchant.merchantId,
@@ -2197,7 +2284,9 @@ export async function reconcileGiniFullSync(input = {}, administrator = {}) {
 }
 
 export async function recoverGiniFullSync(input = {}, administrator = {}) {
+  assertLegacyGiniBulkWriteAllowed();
   if (input.confirm !== true) fail("Explicit administrator confirmation is required to recover Full Sync.", 400, "confirmation_required");
+  await assertGiniSafetyIndexes();
   if (input.approveRecovery !== true) {
     fail("Administrator acknowledgement alone cannot recover or continue this Full Sync job.", 409, "recovery_approval_required");
   }
@@ -2219,17 +2308,11 @@ export async function recoverGiniFullSync(input = {}, administrator = {}) {
   if (blockedReview.length) {
     fail("Unresolved products still require administrator review before recovery.", 409, "reconciliation_required");
   }
-  if (unresolved.length && input.approveRetryAbsentCreates !== true) {
-    fail("Verified absent creates can be retried only after fresh validation and explicit administrator approval.", 409, "absent_retry_approval_required");
-  }
   if (unresolved.length) {
-    await GiniFullSyncItem.updateMany(
-      {
-        jobId: String(job._id),
-        status: "reconciliation_required",
-        reason: "verified_absent_awaiting_retry_approval",
-      },
-      { $set: { status: "pending", reason: "", errorMessage: "", finishedAt: null } }
+    fail(
+      "An absent remote SKU is not sufficient authorization to retry an uncertain create. Reconcile the unresolved create before any further write.",
+      409,
+      "uncertain_create_requires_reconciliation"
     );
   }
   const pending = await GiniFullSyncItem.countDocuments({ jobId: String(job._id), status: "pending" });
@@ -2248,7 +2331,9 @@ export async function recoverGiniFullSync(input = {}, administrator = {}) {
 }
 
 export async function retryFailedGiniFullSync(input = {}, administrator = {}) {
+  assertLegacyGiniBulkWriteAllowed();
   if (input.confirm !== true) fail("Explicit administrator confirmation is required to retry failed products.", 400, "confirmation_required");
+  await assertGiniSafetyIndexes();
   const merchant = await currentMerchant();
   const job = await GiniFullSyncJob.findOne({ _id: input.jobId, merchantId: merchant.merchantId });
   if (!job) fail("Full Sync job was not found.", 404, "missing_job");
@@ -2277,7 +2362,9 @@ export async function retryFailedGiniFullSync(input = {}, administrator = {}) {
 }
 
 export async function recoverGiniFullSyncVariantItem(input = {}, administrator = {}) {
+  assertLegacyGiniBulkWriteAllowed();
   if (input.confirm !== true) fail("Explicit administrator confirmation is required to resume variant recovery.", 400, "confirmation_required");
+  await assertGiniSafetyIndexes();
   const merchant = await currentMerchant();
   const item = await GiniFullSyncItem.findOne({ _id: input.itemId, merchantId: merchant.merchantId });
   if (!item) fail("Full Sync item was not found.", 404, "missing_item");

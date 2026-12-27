@@ -14,11 +14,16 @@ export const GINI_ATTRIBUTES_PATH = "/api/v2.0/third-party/attributes";
 export const GINI_PRODUCT_BRANDS_PATH = "/api/v2.0/third-party/product-brands";
 export const GINI_USER_AGENT = "BrownStore-GiniClient/1.0";
 
-let fetchImpl = globalThis.fetch.bind(globalThis);
+const defaultGiniFetch = (...args) => globalThis.fetch(...args);
+let fetchImpl = defaultGiniFetch;
 
 /** @param {typeof fetch | null} fn Test helper. */
 export function setGiniFetch(fn) {
-  fetchImpl = typeof fn === "function" ? fn : globalThis.fetch.bind(globalThis);
+  fetchImpl = typeof fn === "function" ? fn : defaultGiniFetch;
+}
+
+export function isGiniFetchMocked() {
+  return fetchImpl !== defaultGiniFetch;
 }
 
 export class GiniClientError extends Error {

@@ -211,6 +211,15 @@ export default function GiniFullSync({ t }) {
         <p className="text-[11px] font-semibold tracking-[0.2em] text-tan uppercase">{t.giniFullSync}</p>
         <p className="mt-2 max-w-3xl text-sm text-brown/55">{t.giniFullSyncHint}</p>
         <p className="mt-2 max-w-3xl text-sm text-brown/55">{t.giniNoLiveWritesUntilConfirm}</p>
+        <p className="mt-2 text-sm text-brown/55">
+          {t.giniProductionGateStatus}: {preflight?.gate?.productionFlagEnabled ? t.giniProductionGateEnabled : t.giniProductionGateDisabled}
+        </p>
+        <p className="mt-1 text-sm text-brown/55">{t.giniEnvRestartRequired}</p>
+        {!preflight?.executionEnabled ? <p className="mt-1 text-sm text-brown/55">{t.giniCampaignExecutionDisabled}</p> : null}
+        {preflight?.executionEnabled && !preflight?.legacyBulkWritesAllowed ? (
+          <p className="mt-1 text-sm text-brown/55">{t.giniLegacyBulkWritesDisabled}</p>
+        ) : null}
+        {preflight?.indexes?.ok === false ? <p className="mt-1 text-sm text-red-700">{t.giniMissingIndexBlocker}</p> : null}
         <p className="mt-2 text-sm font-semibold text-brown">
           {t.giniBatchLimit}: {preflight?.batchLimit ?? "—"} · {t.giniWriteConcurrency}: {preflight?.concurrency || 1}
         </p>
@@ -532,7 +541,7 @@ export default function GiniFullSync({ t }) {
               <button
                 type="button"
                 className={`${BUTTON} mt-4`}
-                disabled={busy || confirming || !ackVisibility || !ackUnsupported || !prepared.backup?.ok}
+                disabled={busy || confirming || !ackVisibility || !ackUnsupported || !prepared.backup?.ok || !preflight?.legacyBulkWritesAllowed}
                 onClick={() => {
                   if (busy || confirming || !prepared?.confirmationToken) return;
                   setConfirming(true);
@@ -565,7 +574,7 @@ export default function GiniFullSync({ t }) {
             <button
               type="button"
               className={GHOST}
-              disabled={busy || !["paused", "interrupted"].includes(live.status)}
+              disabled={busy || !preflight?.legacyBulkWritesAllowed || !["paused", "interrupted"].includes(live.status)}
               onClick={() => run(() => api.resumeGiniFullSync())}
             >
               {t.giniResumeSync}
@@ -581,7 +590,7 @@ export default function GiniFullSync({ t }) {
             <button
               type="button"
               className={GHOST}
-              disabled={busy || !retryFailedAvailable(live)}
+              disabled={busy || !preflight?.legacyBulkWritesAllowed || !retryFailedAvailable(live)}
               onClick={() =>
                 run(() =>
                   api.retryFailedGiniFullSync({
@@ -612,7 +621,7 @@ export default function GiniFullSync({ t }) {
               <button
                 type="button"
                 className={GHOST}
-                disabled={busy || !ackRecovery || running}
+                disabled={busy || !preflight?.legacyBulkWritesAllowed || !ackRecovery || running}
                 onClick={() =>
                   run(() =>
                     api.recoverGiniFullSync({

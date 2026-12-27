@@ -26,6 +26,15 @@ import {
 import { HARD_MAX_BATCH_LIMIT, normalizeBatchLimit } from "../utils/giniBatchLimits.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
+import { parseRetryAfterMs } from "../utils/giniRetry.js";
+import {
+  assertGiniBulkExecutionAllowed,
+  isGiniChangedCampaignExecutionEnabled,
+} from "./giniBulkExecutionGate.js";
+import { assertGiniSafetyIndexes } from "./giniSafetyIndexes.js";
+import { assertFrozenPilotScope, assertPreviewFreshForPilot, isPilotScope } from "./giniCampaignPilotScope.js";
+
+export { isGiniChangedCampaignExecutionEnabled };
 
 const TERMINAL_BATCH_STATUSES = ["completed", "completed_with_issues"];
 const STOP_BATCH_STATUSES = ["paused", "interrupted", "failed", "cancelled"];
@@ -92,18 +101,44 @@ function fingerprintOf(parts) {
   return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-export function isGiniChangedCampaignExecutionEnabled() {
-  return process.env.NODE_TEST_CONTEXT != null || process.env.GINI_CAMPAIGN_EXECUTION_TEST === "1";
+function assertExecutionAllowed() {
+  assertGiniBulkExecutionAllowed();
 }
 
-function assertExecutionAllowed() {
-  if (!isGiniChangedCampaignExecutionEnabled()) {
-    fail(
-      "Live campaign execution stays disabled until explicit operational approval.",
-      403,
-      "execution_not_exposed"
-    );
-  }
+function conservativeCooldownMs(retryAfter, remaining) {
+  const parsed = parseRetryAfterMs(retryAfter);
+  if (parsed != null) return Math.max(parsed, 1000);
+  if (Number.isFinite(remaining) && remaining <= 2) return 30000;
+  return 15000;
+}
+
+function jobHasRateLimitEvidence(job) {
+  return (
+    Number(job?.telemetry?.rateLimitCount || 0) > 0 ||
+    (job?.telemetry?.retryAfterEvents || []).length > 0 ||
+    /rate[- ]limit/i.test(job?.lastError || "")
+  );
+}
+
+async function persistRateLimitCooldown(campaignId, job) {
+  const events = job?.telemetry?.retryAfterEvents || [];
+  const lastEvent = events[events.length - 1] || {};
+  const retryAfter = String(lastEvent.retryAfter || job?.telemetry?.lastRetryAfter || "");
+  const remaining = Number(job?.telemetry?.lastRateLimitRemaining);
+  const waitMs = conservativeCooldownMs(retryAfter, remaining);
+  await GiniChangedSyncCampaign.updateOne(
+    { _id: campaignId },
+    {
+      $set: {
+        rateLimitCooldownUntil: new Date(Date.now() + waitMs),
+        rateLimitRetryAfter: retryAfter,
+      },
+    }
+  );
+}
+
+async function persistCooldownIfRateLimited(campaignId, job) {
+  if (jobHasRateLimitEvidence(job)) await persistRateLimitCooldown(campaignId, job);
 }
 
 function assertAdministrator(administrator = {}) {
@@ -196,6 +231,9 @@ async function assertCampaignAuthorization(campaign, confirmation) {
   if (confirmation.approvedValuesFingerprint !== frozen.fingerprint) {
     fail("Approved campaign values changed after confirmation.", 409, "approved_values_changed");
   }
+  if (campaign.scopeFingerprint && confirmation.scopeFingerprint && confirmation.scopeFingerprint !== campaign.scopeFingerprint) {
+    fail("The frozen campaign scope changed after confirmation.", 409, "pilot_scope_changed");
+  }
 }
 
 async function assertResumeGuards(campaign, merchant) {
@@ -209,6 +247,9 @@ async function assertResumeGuards(campaign, merchant) {
   if (Number(config?.concurrency || 1) !== 1) fail("Write concurrency must remain 1.", 409, "invalid_concurrency");
   const { preview, context } = await completedChangedPreview(merchant.merchantId);
   assertCampaignStampsCurrent(campaign, preview, context);
+  if (isPilotScope(campaign.approvalScope)) assertPreviewFreshForPilot(preview);
+  await assertFrozenPilotScope(campaign);
+  await assertGiniSafetyIndexes();
   const confirmation = await GiniChangedSyncCampaignConfirmation.findOne({
     _id: campaign.confirmationId,
     merchantId: merchant.merchantId,
@@ -250,6 +291,8 @@ async function nextPendingItems(campaign) {
 }
 
 async function createAuthorizedBatch(campaign, confirmation, items) {
+  assertExecutionAllowed();
+  await assertGiniSafetyIndexes();
   if (!items.length) return null;
   if (items.length > 10) fail("Internal campaign batches cannot exceed 10 parents.", 409, "batch_limit");
   for (const item of items) {
@@ -524,6 +567,7 @@ async function continueCurrentBatch(campaign, confirmation) {
     status: { $in: ["reconciliation_required", "partial_failure"] },
   });
   if (uncertain) {
+    await persistCooldownIfRateLimited(campaign._id, job);
     await stopForUncertain(campaign._id);
     return "stopped";
   }
@@ -597,12 +641,30 @@ async function runCampaignExecution(campaignId) {
         if (afterGate?.cancelRequested || afterGate?.pauseRequested || afterGate?.status === "pausing") continue;
       }
 
+      try {
+        assertExecutionAllowed();
+      } catch (err) {
+        await GiniChangedSyncCampaign.updateOne(
+          { _id: campaignId },
+          {
+            $set: {
+              status: "paused",
+              lastError: "",
+              pauseReason: "Live campaign execution was disabled before the next write.",
+            },
+          }
+        );
+        return;
+      }
+
       const preview = await completedChangedPreview(live.merchantId).catch((err) => {
         throw err;
       });
       const context = await loadBoundedStampContext(live.merchantId);
       try {
         assertCampaignStampsCurrent(live, preview.preview, context);
+        if (isPilotScope(live.approvalScope)) assertPreviewFreshForPilot(preview.preview);
+        await assertFrozenPilotScope(live);
       } catch (err) {
         await GiniChangedSyncCampaign.updateOne(
           { _id: campaignId },
@@ -619,7 +681,11 @@ async function runCampaignExecution(campaignId) {
 
       if (live.currentBatchJobId) {
         const continued = await continueCurrentBatch(live, confirmation);
-        if (continued === "stopped") return;
+        if (continued === "stopped") {
+          const stoppedJob = await GiniFullSyncJob.findById(live.currentBatchJobId).lean();
+          await persistCooldownIfRateLimited(campaignId, stoppedJob);
+          return;
+        }
         const afterBatch = await GiniChangedSyncCampaign.findById(campaignId).lean();
         if (!afterBatch) return;
         if (afterBatch.cancelRequested) {
@@ -632,7 +698,7 @@ async function runCampaignExecution(campaignId) {
         }
         if (continued && STOP_BATCH_STATUSES.includes(continued)) {
           const job = await GiniFullSyncJob.findById(live.currentBatchJobId).lean();
-          const rateLimited = /rate limit/i.test(job?.lastError || "");
+          await persistCooldownIfRateLimited(campaignId, job);
           await GiniChangedSyncCampaign.updateOne(
             { _id: campaignId },
             {
@@ -640,7 +706,6 @@ async function runCampaignExecution(campaignId) {
                 status: continued === "paused" ? "paused" : continued === "failed" ? "failed" : "interrupted",
                 lastError: job?.lastError || "Campaign execution stopped before the next internal batch.",
                 pauseReason: continued === "paused" ? job?.lastError || "Campaign execution was paused." : "",
-                rateLimitCooldownUntil: rateLimited ? new Date(Date.now() + 1000) : afterBatch.rateLimitCooldownUntil,
                 finishedAt: continued === "paused" ? null : new Date(),
               },
             }
@@ -652,6 +717,8 @@ async function runCampaignExecution(campaignId) {
           status: "reconciliation_required",
         });
         if (uncertain) {
+          const job = await GiniFullSyncJob.findById(live.currentBatchJobId).lean();
+          await persistCooldownIfRateLimited(campaignId, job);
           await stopForUncertain(campaignId);
           return;
         }
@@ -685,17 +752,12 @@ async function runCampaignExecution(campaignId) {
         return;
       }
       if (afterRun?.pauseRequested || afterRun?.status === "pausing" || finished?.status === "paused") {
-        const rateLimited = /rate limit/i.test(finished?.lastError || "");
-        if (rateLimited) {
-          await GiniChangedSyncCampaign.updateOne(
-            { _id: campaignId },
-            { $set: { rateLimitCooldownUntil: new Date(Date.now() + 1000) } }
-          );
-        }
+        await persistCooldownIfRateLimited(campaignId, finished);
         await finishPause(campaignId, finished?.lastError || afterRun?.pauseReason || "Campaign execution was paused.");
         return;
       }
       if (!finished || STOP_BATCH_STATUSES.includes(finished.status)) {
+        await persistCooldownIfRateLimited(campaignId, finished);
         await GiniChangedSyncCampaign.updateOne(
           { _id: campaignId },
           {
@@ -713,6 +775,7 @@ async function runCampaignExecution(campaignId) {
         status: "reconciliation_required",
       });
       if (uncertain) {
+        await persistCooldownIfRateLimited(campaignId, finished);
         await stopForUncertain(campaignId);
         return;
       }
@@ -779,6 +842,9 @@ export async function startGiniChangedSyncCampaignExecution(input = {}, administ
   if (Number(campaign.frozenConcurrency || 1) !== 1) fail("Write concurrency must remain 1.", 409, "invalid_concurrency");
   const { preview, context } = await completedChangedPreview(merchant.merchantId);
   assertCampaignStampsCurrent(campaign, preview, context);
+  if (isPilotScope(campaign.approvalScope)) assertPreviewFreshForPilot(preview);
+  await assertFrozenPilotScope(campaign);
+  await assertGiniSafetyIndexes();
   const confirmation = await GiniChangedSyncCampaignConfirmation.findOne({
     _id: campaign.confirmationId,
     merchantId: merchant.merchantId,

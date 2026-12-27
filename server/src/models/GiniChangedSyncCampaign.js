@@ -73,6 +73,8 @@ const giniChangedSyncCampaignSchema = new mongoose.Schema(
     lastAppliedBatchJobId: { type: String, default: "" },
     completedBatchCount: { type: Number, default: 0 },
     rateLimitCooldownUntil: { type: Date, default: null },
+    rateLimitRetryAfter: { type: String, default: "" },
+    scopeFingerprint: { type: String, default: "" },
     startedAt: { type: Date, default: null },
     finishedAt: { type: Date, default: null },
     preparationStats: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },

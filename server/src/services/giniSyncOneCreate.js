@@ -5,6 +5,7 @@ import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
 import { GiniSyncOnePreview } from "../models/GiniSyncOnePreview.js";
 import { GiniVariantSku } from "../models/GiniVariantSku.js";
 import { downloadGiniSourceImage, productImageUrls } from "../utils/giniImageDownload.js";
+import { collectProductSkuEntries } from "../utils/giniSkuGroups.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { GiniClientError, giniCreateProduct, giniGetProduct, giniListProductBrands, giniListProducts } from "./giniClient.js";
@@ -12,6 +13,12 @@ import { resolveGiniCredentials } from "./giniConnection.js";
 import { giniSyncOneLockOwner, verifyGiniSyncOneRemote } from "./giniSyncOne.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
 import { acquireGiniCreateLock, releaseGiniCreateLock } from "./giniCreateLock.js";
+import {
+  assertOperationalCreateAllowed,
+  findUnresolvedCreateEvidence,
+  isAnyOperationallyExcludedSku,
+  isOperationallyExcludedSku,
+} from "./giniOperationalExclusions.js";
 import {
   claimReadyGiniPreview,
   expireGiniPreviewAfterLookupFailure,
@@ -123,6 +130,12 @@ async function localSkuConflicts(merchantId, sku, productId) {
   if (priorCreate && priorCreate.brownstoreProductId === String(productId) && priorCreate.requestStatus === "verified_success") {
     conflicts.push("already_created");
   }
+  if (priorCreate && ["uncertain_outcome", "creating", "accepted_or_queued"].includes(priorCreate.requestStatus)) {
+    conflicts.push("uncertain_create_requires_reconciliation");
+  }
+  const unresolved = await findUnresolvedCreateEvidence(merchantId, sku);
+  if (unresolved) conflicts.push("uncertain_create_requires_reconciliation");
+  if (isOperationallyExcludedSku(sku)) conflicts.push("operational_sku_excluded");
   return {
     conflicts,
     identity,
@@ -222,6 +235,9 @@ async function previewCreateFromVerified(verified, administrator, options, { per
   }
   const images = await loadCreateImages(source);
   const local = await localSkuConflicts(verified.merchant.merchantId, verified.sku, verified.product.productId);
+  if (source && isAnyOperationallyExcludedSku(collectProductSkuEntries(source).map((entry) => entry.raw))) {
+    local.conflicts.push("operational_sku_excluded");
+  }
   const confirmedAbsent = Boolean(verified.remoteIdentity?.confirmedAbsent) && !verified.remoteIdentity?.lookupFailed;
   const checks = createChecks(verified, {
     title: outgoingName.value,
@@ -446,6 +462,19 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
     fail("Remote SKU lookup failed. Creation is blocked. Generate a new preview after revalidation.", 409, "lookup_failed");
   }
   if (!verified.remoteIdentity?.confirmedAbsent) fail("The SKU is not confirmed absent from Gini.", 409, "sku_not_absent");
+  const unresolvedCreate = await findUnresolvedCreateEvidence(preview.merchantId, preview.sku);
+  if (unresolvedCreate) {
+    fail(
+      "A prior uncertain, creating, or queued create exists for this SKU. An absent remote SKU is not sufficient authorization to retry.",
+      409,
+      "uncertain_create_requires_reconciliation"
+    );
+  }
+  const sourceProduct = await loadSourceProduct(preview.brownstoreProductId);
+  assertOperationalCreateAllowed(
+    [preview.sku, ...(sourceProduct ? collectProductSkuEntries(sourceProduct).map((entry) => entry.raw) : [])],
+    preview.merchantId
+  );
   if (verified.blocked) fail("Local validation failed. Generate a new preview.", 409, "validation_failed");
   if (verified.noRuleApplies && input.acknowledgeNoCommissionRule !== true) {
     fail("Acknowledge the 0% commission before creating this product.", 400, "no_rule_acknowledgment_required");
@@ -474,6 +503,10 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
   const credentials = await resolveGiniCredentials();
   const existing = await lookupSku(credentials, preview.sku);
   if (existing.length) fail("The SKU already exists in Gini. Creation stopped.", 409, "duplicate_sku_conflict");
+  assertOperationalCreateAllowed(
+    [preview.sku, ...(sourceProduct ? collectProductSkuEntries(sourceProduct).map((entry) => entry.raw) : [])],
+    preview.merchantId
+  );
 
   await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey, lockOwner);
   claimedPreview.consumedAt = new Date();

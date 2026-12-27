@@ -64,5 +64,7 @@ export function resumeBlockedMessage(t, reason) {
   if (reason === "mapping_changed") return t.giniResumeBlockedMapping;
   if (reason === "commission_changed") return t.giniResumeBlockedCommission;
   if (reason === "cancelled") return t.giniResumeBlockedCancelled;
+  if (reason === "required_index_missing" || reason === "required_index_incompatible") return t.giniResumeBlockedIndexes;
+  if (reason === "stale_preview") return t.giniResumeBlockedFreshness;
   return "";
 }
