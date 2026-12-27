@@ -76,6 +76,16 @@ giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, categoryId: 1 }
 giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, subcategoryId: 1 });
 giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, blockers: 1 });
 giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, skuNormalized: 1 });
+giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, skuNormalized: 1, brownstoreProductId: 1 });
+giniFullSyncPreviewResultSchema.index({
+  merchantId: 1,
+  jobId: 1,
+  proposedAction: 1,
+  remoteComplete: 1,
+  stale: 1,
+  skuNormalized: 1,
+  brownstoreProductId: 1,
+});
 giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, localComplete: 1, localEligible: 1 });
 giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, remoteComplete: 1 });
 giniFullSyncPreviewResultSchema.index({ merchantId: 1, jobId: 1, changeType: 1 });

@@ -1,0 +1,88 @@
+import mongoose from "mongoose";
+
+export const GINI_CHANGED_SYNC_CAMPAIGN_STATUSES = [
+  "preparing",
+  "prepared",
+  "confirmed",
+  "queued",
+  "running",
+  "pausing",
+  "paused",
+  "interrupted",
+  "reconciliation_required",
+  "failed",
+  "cancelled",
+  "completed",
+  "completed_with_issues",
+];
+
+const giniChangedSyncCampaignSchema = new mongoose.Schema(
+  {
+    merchantId: { type: String, required: true, index: true },
+    merchantName: { type: String, default: "" },
+    previewJobId: { type: String, required: true, index: true },
+    status: {
+      type: String,
+      enum: GINI_CHANGED_SYNC_CAMPAIGN_STATUSES,
+      default: "preparing",
+      index: true,
+    },
+    approvalScope: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+    manifestFingerprint: { type: String, default: "", index: true },
+    manifestFrozen: { type: Boolean, default: false },
+    mappingRevisionStamp: { type: String, default: "" },
+    commissionRevisionStamp: { type: String, default: "" },
+    mappingDocumentStamp: { type: String, default: "" },
+    batchLimit: { type: Number, default: 5 },
+    frozenConcurrency: { type: Number, default: 1 },
+    approvedCount: { type: Number, default: 0 },
+    approvedCreateCount: { type: Number, default: 0 },
+    approvedUpdateCount: { type: Number, default: 0 },
+    zeroStockCount: { type: Number, default: 0 },
+    zeroCommissionCount: { type: Number, default: 0 },
+    excludedCount: { type: Number, default: 0 },
+    pendingCount: { type: Number, default: 0 },
+    processingCount: { type: Number, default: 0 },
+    createdSuccessCount: { type: Number, default: 0 },
+    updatedSuccessCount: { type: Number, default: 0 },
+    alreadyMatchingCount: { type: Number, default: 0 },
+    cancelledCount: { type: Number, default: 0 },
+    verifiedCount: { type: Number, default: 0 },
+    skippedCount: { type: Number, default: 0 },
+    requiresRevalidationCount: { type: Number, default: 0 },
+    failedCount: { type: Number, default: 0 },
+    reconciliationRequiredCount: { type: Number, default: 0 },
+    remainingCount: { type: Number, default: 0 },
+    scannedEligibleCount: { type: Number, default: 0 },
+    lastSkuNormalized: { type: String, default: "" },
+    lastBrownstoreProductId: { type: String, default: "" },
+    lastError: { type: String, default: "" },
+    pauseReason: { type: String, default: "" },
+    controlAction: { type: String, default: "" },
+    pauseRequested: { type: Boolean, default: false },
+    cancelRequested: { type: Boolean, default: false },
+    heartbeatAt: { type: Date, default: null },
+    lastActivityAt: { type: Date, default: null },
+    administratorId: { type: String, default: "" },
+    administratorEmail: { type: String, default: "" },
+    createdByAdministratorId: { type: String, default: "" },
+    confirmedAt: { type: Date, default: null },
+    confirmationId: { type: String, default: "" },
+    confirmationConsumedAt: { type: Date, default: null },
+    currentBatchJobId: { type: String, default: "" },
+    lastAppliedBatchJobId: { type: String, default: "" },
+    completedBatchCount: { type: Number, default: 0 },
+    rateLimitCooldownUntil: { type: Date, default: null },
+    startedAt: { type: Date, default: null },
+    finishedAt: { type: Date, default: null },
+    preparationStats: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+    executionStats: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+  },
+  { timestamps: true }
+);
+
+giniChangedSyncCampaignSchema.index({ merchantId: 1, createdAt: -1 });
+giniChangedSyncCampaignSchema.index({ merchantId: 1, previewJobId: 1, createdAt: -1 });
+giniChangedSyncCampaignSchema.index({ merchantId: 1, status: 1, createdAt: -1 });
+
+export const GiniChangedSyncCampaign = mongoose.model("GiniChangedSyncCampaign", giniChangedSyncCampaignSchema);

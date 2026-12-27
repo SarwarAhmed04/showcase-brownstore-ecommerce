@@ -18,6 +18,23 @@ import {
   startGiniChangedPreview,
   streamGiniChangedPreviewCsv,
 } from "../services/giniChangedSync.js";
+import {
+  cancelGiniChangedSyncCampaignPreparation,
+  confirmGiniChangedSyncCampaign,
+  getGiniChangedSyncCampaignStatus,
+  listGiniChangedSyncCampaignItems,
+  prepareGiniChangedSyncCampaign,
+  resumeGiniChangedSyncCampaignPreparation,
+  streamGiniChangedSyncCampaignCsv,
+} from "../services/giniChangedSyncCampaign.js";
+import {
+  cancelGiniChangedSyncCampaign,
+  pauseGiniChangedSyncCampaign,
+  reconcileGiniChangedSyncCampaign,
+  recoverGiniChangedSyncCampaign,
+  resumeGiniChangedSyncCampaign,
+  startGiniChangedSyncCampaignExecution,
+} from "../services/giniChangedSyncCampaignExecution.js";
 import { assertNoGiniSecretLeak } from "../utils/giniRedact.js";
 
 export const giniChangedSyncRouter = Router();
@@ -171,5 +188,112 @@ giniChangedSyncRouter.post("/platforms/gini/changed-sync/cancel", async (_req, r
     res.json(assertNoGiniSecretLeak(await cancelGiniChangedSync(), ""));
   } catch (err) {
     fail(res, err, "Failed to cancel Changed Sync");
+  }
+});
+
+giniChangedSyncRouter.get("/platforms/gini/changed-sync/campaign", async (_req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await getGiniChangedSyncCampaignStatus(), ""));
+  } catch (err) {
+    fail(res, err, "Failed to load Changed Sync campaign status");
+  }
+});
+
+giniChangedSyncRouter.get("/platforms/gini/changed-sync/campaign/items", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await listGiniChangedSyncCampaignItems(req.query), ""));
+  } catch (err) {
+    fail(res, err, "Failed to list Changed Sync campaign items");
+  }
+});
+
+giniChangedSyncRouter.get("/platforms/gini/changed-sync/campaign/export", async (req, res) => {
+  try {
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", "attachment; filename=gini-changed-sync-campaign.csv");
+    await streamGiniChangedSyncCampaignCsv(req.query, res);
+    res.end();
+  } catch (err) {
+    fail(res, err, "Failed to export Changed Sync campaign results");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/prepare", async (req, res) => {
+  try {
+    res.status(202).json(assertNoGiniSecretLeak(await prepareGiniChangedSyncCampaign(administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to prepare Changed Sync campaign");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/prepare/resume", async (req, res) => {
+  try {
+    res.status(202).json(assertNoGiniSecretLeak(await resumeGiniChangedSyncCampaignPreparation(administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to resume Changed Sync campaign preparation");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/prepare/cancel", async (_req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await cancelGiniChangedSyncCampaignPreparation(), ""));
+  } catch (err) {
+    fail(res, err, "Failed to cancel Changed Sync campaign preparation");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/confirm", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await confirmGiniChangedSyncCampaign(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to confirm Changed Sync campaign");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/start", async (req, res) => {
+  try {
+    res.status(202).json(assertNoGiniSecretLeak(await startGiniChangedSyncCampaignExecution(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to start Changed Sync campaign");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/pause", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await pauseGiniChangedSyncCampaign(administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to pause Changed Sync campaign");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/resume", async (req, res) => {
+  try {
+    res.status(202).json(assertNoGiniSecretLeak(await resumeGiniChangedSyncCampaign(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to resume Changed Sync campaign");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/cancel", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await cancelGiniChangedSyncCampaign(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to cancel Changed Sync campaign");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/reconcile", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await reconcileGiniChangedSyncCampaign(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to reconcile Changed Sync campaign");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/recover", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await recoverGiniChangedSyncCampaign(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to recover Changed Sync campaign");
   }
 });

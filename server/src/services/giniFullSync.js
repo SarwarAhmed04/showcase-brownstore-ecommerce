@@ -1065,6 +1065,7 @@ export async function confirmGiniFullSync(input = {}, administrator = {}) {
   const job = await GiniFullSyncJob.findById(input.jobId);
   if (!job) fail("Full Sync job was not found.", 404, "missing_job");
   if (job.merchantId !== merchant.merchantId) fail("Merchant isolation check failed.", 409, "merchant_mismatch");
+  if (job.source === "changed_campaign") fail("Campaign batches inherit the original campaign confirmation.", 409, "campaign_confirmation_required");
   if (job.status !== "awaiting_confirmation") fail("This Full Sync job is not awaiting confirmation.", 409, "not_awaiting_confirmation");
   const confirmation = await loadConfirmation(job, input.confirmationToken);
   await assertApprovedValuesUnchanged(job, confirmation);
@@ -1900,6 +1901,17 @@ async function runJob(jobId) {
           await recountJob(jobId);
           return;
         }
+        if (live.source === "changed_campaign") {
+          const finishedItem = await GiniFullSyncItem.findById(next._id).lean();
+          if (
+            finishedItem &&
+            (["reconciliation_required", "partial_failure"].includes(finishedItem.status) ||
+              ["server_error", "timeout", "network_error"].includes(finishedItem.reason))
+          ) {
+            await finishJob(jobId, "interrupted", "Uncertain write requires reconciliation before the campaign can continue.");
+            return;
+          }
+        }
       } catch (err) {
         if (["concurrent_write", "concurrent_create", "concurrent_update"].includes(err?.code)) {
           consecutiveSystemic = 0;
@@ -1925,7 +1937,11 @@ async function runJob(jobId) {
       await sleep(50);
     }
   } catch (err) {
-    await finishJob(jobId, "failed", sanitizeGiniText(err?.message || "Full Sync failed."));
+    if (err?.code === "lost_lock_ownership" || err?.code === "lost_worker_ownership") {
+      await finishJob(jobId, "interrupted", sanitizeGiniText(err.message || "Lock ownership was lost."));
+    } else {
+      await finishJob(jobId, "failed", sanitizeGiniText(err?.message || "Full Sync failed."));
+    }
   } finally {
     if (merchantId) await releaseWorkerLock(merchantId, workerId);
     worker = null;
@@ -1937,6 +1953,53 @@ function startWorker(jobId, merchantId) {
   if (worker) return;
   workerMerchantId = merchantId;
   worker = runJob(jobId);
+}
+
+export async function resumeAuthorizedGiniFullSyncJob(jobId) {
+  const job = await GiniFullSyncJob.findById(jobId);
+  if (!job) fail("Full Sync job was not found.", 404, "missing_job");
+  if (job.source !== "changed_campaign") fail("This job is not a campaign-authorized batch.", 409, "wrong_source");
+  if (!["paused", "interrupted"].includes(job.status)) fail("This campaign batch is not paused.", 409, "not_paused");
+  const uncertain = await GiniFullSyncItem.countDocuments({
+    jobId: String(job._id),
+    status: { $in: ["reconciliation_required", "partial_failure"] },
+  });
+  if (uncertain) fail("Uncertain writes require reconciliation before this batch can resume.", 409, "reconciliation_required");
+  if (worker) fail("Another Full Sync worker already owns this merchant.", 409, "worker_owned");
+  job.status = "queued";
+  job.pauseRequested = false;
+  job.cancelRequested = false;
+  await job.save();
+  startWorker(String(job._id), job.merchantId);
+  return { jobId: String(job._id), started: true };
+}
+
+export async function reconcileAuthorizedGiniFullSyncJob(jobId, merchant) {
+  const job = await GiniFullSyncJob.findById(jobId);
+  if (!job) fail("Full Sync job was not found.", 404, "missing_job");
+  if (job.source !== "changed_campaign") fail("This job is not a campaign-authorized batch.", 409, "wrong_source");
+  await reconcileInterruptedItems(job, merchant);
+  await recountJob(String(job._id));
+  return GiniFullSyncJob.findById(jobId).lean();
+}
+
+export async function startAuthorizedGiniFullSyncJob(jobId) {
+  const job = await GiniFullSyncJob.findById(jobId);
+  if (!job) fail("Full Sync job was not found.", 404, "missing_job");
+  if (job.source !== "changed_campaign") fail("This job is not a campaign-authorized batch.", 409, "wrong_source");
+  if (job.status !== "queued") fail("This campaign batch is not queued for execution.", 409, "not_queued");
+  if (!job.campaignId || !job.approvalEvidence?.campaignConfirmationId) {
+    fail("Campaign batch execution requires the original campaign confirmation.", 409, "confirmation_required");
+  }
+  if (Number(job.frozenConcurrency || 1) !== 1) fail("Write concurrency must remain 1.", 409, "invalid_concurrency");
+  if (Number(job.selectedCount || 0) > HARD_MAX_BATCH_LIMIT || Number(job.selectedCount || 0) > Number(job.batchLimit || 0)) {
+    fail("Internal campaign batches cannot exceed the frozen batch limit.", 409, "batch_limit");
+  }
+  const backup = await evaluateGiniBackupPreflight(job.merchantId);
+  if (!backup.ok) fail(backup.message, 409, backup.blocker);
+  if (worker) fail("Another Full Sync worker already owns this merchant.", 409, "worker_owned");
+  startWorker(String(job._id), job.merchantId);
+  return { jobId: String(job._id), started: true };
 }
 
 export async function markInterruptedGiniFullSyncs() {
@@ -1961,7 +2024,7 @@ export async function getGiniFullSyncStatus(jobId = "") {
   if (!merchant?.merchantId) return publicJob(null, { merchantId: "" });
   const job = jobId
     ? await GiniFullSyncJob.findOne({ _id: jobId, merchantId: merchant.merchantId }).lean()
-    : await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, source: { $ne: "changed" } }).sort({ createdAt: -1 }).lean();
+    : await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, source: { $nin: ["changed", "changed_campaign"] } }).sort({ createdAt: -1 }).lean();
   if (!job) return publicJob(null, { merchantId: merchant.merchantId, merchantName: merchant.merchantName });
   const counts = await computeJobCounts(String(job._id));
   const preflight = await getGiniFullSyncPreflight();
@@ -1979,7 +2042,7 @@ export async function listGiniFullSyncItems(query = {}) {
   const merchant = await currentMerchant();
   const job = query.jobId
     ? await GiniFullSyncJob.findOne({ _id: query.jobId, merchantId: merchant.merchantId }).lean()
-    : await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, source: { $ne: "changed" } }).sort({ createdAt: -1 }).lean();
+    : await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, source: { $nin: ["changed", "changed_campaign"] } }).sort({ createdAt: -1 }).lean();
   const page = Math.max(1, Number(query.page) || 1);
   const limit = Math.min(PAGE_LIMIT_MAX, Math.max(1, Number(query.limit) || 25));
   if (!job) return { items: [], pagination: { page, limit, total: 0, pages: 0 } };
@@ -2000,8 +2063,13 @@ export async function listGiniFullSyncItems(query = {}) {
   };
 }
 
-function syncSourceFilter(source, previewJobId = "") {
-  const filter = source === "changed" ? { source: "changed" } : { source: { $ne: "changed" } };
+function syncSourceFilter(source, previewJobId = "", campaignId = "") {
+  if (source === "changed_campaign") {
+    const filter = { source: "changed_campaign" };
+    if (campaignId) filter.campaignId = String(campaignId);
+    return filter;
+  }
+  const filter = source === "changed" ? { source: "changed" } : { source: { $nin: ["changed", "changed_campaign"] } };
   if (source === "changed" && previewJobId) filter.previewJobId = String(previewJobId);
   return filter;
 }
@@ -2011,12 +2079,12 @@ export async function pauseGiniFullSync(options = {}) {
   const job = await GiniFullSyncJob.findOne({
     merchantId: merchant.merchantId,
     status: { $in: ["queued", "running"] },
-    ...syncSourceFilter(options.source, options.previewJobId),
+    ...syncSourceFilter(options.source, options.previewJobId, options.campaignId),
   });
   if (!job) {
     const latest = await GiniFullSyncJob.findOne({
       merchantId: merchant.merchantId,
-      ...syncSourceFilter(options.source, options.previewJobId),
+      ...syncSourceFilter(options.source, options.previewJobId, options.campaignId),
     })
       .sort({ createdAt: -1 })
       .lean();
@@ -2035,12 +2103,12 @@ export async function cancelGiniFullSync(options = {}) {
   const job = await GiniFullSyncJob.findOne({
     merchantId: merchant.merchantId,
     status: { $in: ["queued", "running", "paused", "interrupted", "awaiting_confirmation"] },
-    ...syncSourceFilter(options.source, options.previewJobId),
+    ...syncSourceFilter(options.source, options.previewJobId, options.campaignId),
   });
   if (!job) {
     const latest = await GiniFullSyncJob.findOne({
       merchantId: merchant.merchantId,
-      ...syncSourceFilter(options.source, options.previewJobId),
+      ...syncSourceFilter(options.source, options.previewJobId, options.campaignId),
     })
       .sort({ createdAt: -1 })
       .lean();
@@ -2074,7 +2142,7 @@ export async function resumeGiniFullSync(administrator = {}, options = {}) {
   const job = await GiniFullSyncJob.findOne({
     merchantId: merchant.merchantId,
     status: { $in: ["paused", "interrupted"] },
-    ...syncSourceFilter(options.source, options.previewJobId),
+    ...syncSourceFilter(options.source, options.previewJobId, options.campaignId),
   });
   if (!job) fail("There is no paused or interrupted Full Sync to resume.", 409, "nothing_to_resume");
   if (isTerminalJobStatus(job.status)) {
@@ -2246,7 +2314,7 @@ export async function listGiniFullSyncHistory(query = {}) {
   const merchant = await currentMerchant();
   const page = Math.max(1, Number(query.page) || 1);
   const limit = Math.min(PAGE_LIMIT_MAX, Math.max(1, Number(query.limit) || 20));
-  const filter = { merchantId: merchant.merchantId, source: { $ne: "changed" } };
+  const filter = { merchantId: merchant.merchantId, source: { $nin: ["changed", "changed_campaign"] } };
   const [total, rows] = await Promise.all([
     GiniFullSyncJob.countDocuments(filter),
     GiniFullSyncJob.find(filter)
@@ -2274,7 +2342,7 @@ export async function streamGiniFullSyncCsv(query = {}, writable) {
   const merchant = await currentMerchant();
   const job = query.jobId
     ? await GiniFullSyncJob.findOne({ _id: query.jobId, merchantId: merchant.merchantId }).lean()
-    : await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, source: { $ne: "changed" } }).sort({ createdAt: -1 }).lean();
+    : await GiniFullSyncJob.findOne({ merchantId: merchant.merchantId, source: { $nin: ["changed", "changed_campaign"] } }).sort({ createdAt: -1 }).lean();
   if (!job) fail("No Full Sync job is available to export.", 404, "missing_job");
   const header = [
     "jobId",

@@ -1,0 +1,1180 @@
+import crypto from "node:crypto";
+import { Product } from "../models/Product.js";
+import { GiniConnection } from "../models/GiniConnection.js";
+import { GiniFullSyncPreviewJob } from "../models/GiniFullSyncPreviewJob.js";
+import { GiniFullSyncPreviewResult } from "../models/GiniFullSyncPreviewResult.js";
+import { GiniFullSyncItem } from "../models/GiniFullSyncItem.js";
+import { GiniFullSyncConfig } from "../models/GiniFullSyncConfig.js";
+import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
+import { GiniVariantSku } from "../models/GiniVariantSku.js";
+import { GiniVendorMapping } from "../models/GiniVendorMapping.js";
+import { GiniCollectionMapping } from "../models/GiniCollectionMapping.js";
+import { GiniColorMapping } from "../models/GiniColorMapping.js";
+import { GiniSizeMapping } from "../models/GiniSizeMapping.js";
+import { GiniCategorySnapshot } from "../models/GiniCategorySnapshot.js";
+import { GiniCatalogAuditJob } from "../models/GiniCatalogAuditJob.js";
+import { GiniCatalogAuditProduct } from "../models/GiniCatalogAuditProduct.js";
+import { GiniChangedSyncCampaign } from "../models/GiniChangedSyncCampaign.js";
+import { GiniChangedSyncCampaignItem } from "../models/GiniChangedSyncCampaignItem.js";
+import { GiniChangedSyncCampaignSku } from "../models/GiniChangedSyncCampaignSku.js";
+import { GiniClientError } from "./giniClient.js";
+import { PRODUCT_SELECT, sourceFingerprint } from "./giniFullSyncReadiness.js";
+import { collectionEligibility, vendorEligibility } from "./giniVariantMapping.js";
+import { inspectCollectionMapping } from "./giniCollectionMapping.js";
+import { CHANGED_ELIGIBLE_ACTIONS } from "../utils/giniChangeDetection.js";
+import { DEFAULT_BATCH_LIMIT, HARD_MAX_BATCH_LIMIT, normalizeBatchLimit } from "../utils/giniBatchLimits.js";
+import { collectProductSkuEntries, effectiveParentSku } from "../utils/giniSkuGroups.js";
+import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
+import { loadGiniCommissionRules } from "../utils/giniPricing.js";
+import { sanitizeGiniText } from "../utils/giniRedact.js";
+
+const PAGE_SIZE = 100;
+const PAGE_LIMIT_MAX = 50;
+const ACTIVE_PREPARE_STATUSES = ["preparing"];
+const OPEN_CAMPAIGN_STATUSES = [
+  "preparing",
+  "prepared",
+  "confirmed",
+  "queued",
+  "running",
+  "pausing",
+  "paused",
+  "interrupted",
+  "reconciliation_required",
+];
+const VERIFIED_ITEM_STATUSES = ["verified_success", "skipped"];
+const VERIFIED_CAMPAIGN_ITEM_STATUSES = ["verified"];
+
+let worker = null;
+let preparationGate = null;
+let preparationStats = emptyPreparationStats();
+
+function emptyPreparationStats() {
+  return {
+    pagesRead: 0,
+    maxPageSize: 0,
+    maxProductsLoaded: 0,
+    maxVerifiedLookupIds: 0,
+    maxIdentityLookupIds: 0,
+    eligibleRowsSeen: 0,
+    itemsInserted: 0,
+    usedNinExclusion: false,
+    loadedFullCatalog: false,
+    loadedFullIdentitySet: false,
+    pageSize: PAGE_SIZE,
+  };
+}
+
+export function setGiniChangedCampaignPreparationGate(fn) {
+  preparationGate = typeof fn === "function" ? fn : null;
+}
+
+export function getGiniChangedCampaignPreparationStats() {
+  return { ...preparationStats };
+}
+
+export function waitForGiniChangedCampaignPreparation() {
+  return worker || Promise.resolve();
+}
+
+function fail(message, status = 400, code = "") {
+  throw new GiniClientError(message, { status, code });
+}
+
+function fingerprintOf(parts) {
+  return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+function commissionRevisionStamp(rules) {
+  return fingerprintOf(
+    (rules || [])
+      .map((rule) => `${rule._id}:${rule.scope}:${rule.targetId}:${rule.percentage}:${rule.isActive !== false}:${rule.updatedAt || ""}`)
+      .sort()
+  );
+}
+
+async function currentMerchant() {
+  const stored = await GiniConnection.findOne({ singletonKey: "default" }).lean();
+  const merchantId = String(stored?.merchantId || "").trim();
+  if (!merchantId) fail("Test the Gini connection before preparing a Changed Sync campaign.", 409, "not_connected");
+  return {
+    merchantId,
+    merchantName: String(stored?.merchantName || ""),
+    connected: stored?.lastStatus === "connected" && stored?.lastAuthOk === true,
+  };
+}
+
+async function loadBatchLimit(merchantId) {
+  const config = await GiniFullSyncConfig.findOne({ merchantId }).lean();
+  return normalizeBatchLimit(config?.maxParentProducts, DEFAULT_BATCH_LIMIT);
+}
+
+function derivedProposedVisibility(row) {
+  if (row?.proposedVisibility != null) return row.proposedVisibility;
+  if (row?.remoteVisibility != null) return row.remoteVisibility;
+  if (String(row?.proposedAction || "").startsWith("READY_TO_CREATE")) return 0;
+  return null;
+}
+
+function eligiblePreviewFilter(merchantId, previewJobId) {
+  return {
+    merchantId,
+    jobId: String(previewJobId),
+    proposedAction: { $in: CHANGED_ELIGIBLE_ACTIONS },
+    remoteComplete: true,
+    stale: { $ne: true },
+    evaluationFailed: { $ne: true },
+  };
+}
+
+function cursorFilter(base, cursor = {}) {
+  const sku = String(cursor.lastSkuNormalized || "");
+  const productId = String(cursor.lastBrownstoreProductId || "");
+  if (!sku && !productId) return base;
+  return {
+    ...base,
+    $or: [{ skuNormalized: { $gt: sku } }, { skuNormalized: sku, brownstoreProductId: { $gt: productId } }],
+  };
+}
+
+function outboundSkus(row) {
+  const parent = String(row.sku || "").trim();
+  const variants = (row.variantPreview?.rows || [])
+    .map((item) => String(item?.approvedSku || item?.sku || "").trim())
+    .filter(Boolean);
+  return { parent, variants, all: [...new Set([parent, ...variants].filter(Boolean))] };
+}
+
+function payloadFingerprint(item) {
+  return fingerprintOf({
+    brownstoreProductId: item.brownstoreProductId,
+    sku: item.sku,
+    requestedAction: item.requestedAction,
+    approvedPrice: item.approvedPrice,
+    approvedStock: item.approvedStock,
+    remoteGiniId: item.remoteGiniId,
+    variantSkus: item.variantSkus,
+    sourceFingerprint: item.sourceFingerprint,
+    outboundFingerprint: item.outboundFingerprint,
+    proposedVisibility: item.proposedVisibility,
+  });
+}
+
+function publicCampaign(campaign, extras = {}) {
+  if (!campaign) {
+    return {
+      status: "idle",
+      manifestFrozen: false,
+      approvedCount: 0,
+      remainingCount: 0,
+      batchLimit: extras.batchLimit || DEFAULT_BATCH_LIMIT,
+      frozenConcurrency: 1,
+      executionStarted: false,
+      ...extras,
+    };
+  }
+  return {
+    id: String(campaign._id),
+    merchantId: campaign.merchantId,
+    merchantName: campaign.merchantName || "",
+    previewJobId: campaign.previewJobId,
+    status: campaign.status,
+    approvalScope: campaign.approvalScope || {},
+    manifestFingerprint: campaign.manifestFingerprint || "",
+    manifestFrozen: Boolean(campaign.manifestFrozen),
+    mappingRevisionStamp: campaign.mappingRevisionStamp || "",
+    commissionRevisionStamp: campaign.commissionRevisionStamp || "",
+    mappingDocumentStamp: campaign.mappingDocumentStamp || "",
+    batchLimit: campaign.batchLimit || DEFAULT_BATCH_LIMIT,
+    frozenConcurrency: 1,
+    approvedCount: campaign.approvedCount || 0,
+    approvedCreateCount: campaign.approvedCreateCount || 0,
+    approvedUpdateCount: campaign.approvedUpdateCount || 0,
+    zeroStockCount: campaign.zeroStockCount || 0,
+    zeroCommissionCount: campaign.zeroCommissionCount || 0,
+    excludedCount: campaign.excludedCount || 0,
+    pendingCount: campaign.pendingCount || 0,
+    processingCount: campaign.processingCount || 0,
+    createdSuccessCount: campaign.createdSuccessCount || 0,
+    updatedSuccessCount: campaign.updatedSuccessCount || 0,
+    alreadyMatchingCount: campaign.alreadyMatchingCount || 0,
+    cancelledCount: campaign.cancelledCount || 0,
+    verifiedCount: campaign.verifiedCount || 0,
+    skippedCount: campaign.skippedCount || 0,
+    requiresRevalidationCount: campaign.requiresRevalidationCount || 0,
+    failedCount: campaign.failedCount || 0,
+    reconciliationRequiredCount: campaign.reconciliationRequiredCount || 0,
+    remainingCount: campaign.remainingCount || 0,
+    scannedEligibleCount: campaign.scannedEligibleCount || 0,
+    lastError: campaign.lastError || "",
+    pauseReason: campaign.pauseReason || "",
+    createdAt: campaign.createdAt,
+    confirmedAt: campaign.confirmedAt,
+    startedAt: campaign.startedAt,
+    finishedAt: campaign.finishedAt,
+    lastActivityAt: campaign.lastActivityAt,
+    executionStarted: Boolean(campaign.startedAt),
+    confirmationId: campaign.confirmationId || "",
+    confirmationConsumedAt: campaign.confirmationConsumedAt,
+    currentBatchJobId: campaign.currentBatchJobId || "",
+    completedBatchCount: campaign.completedBatchCount || 0,
+    rateLimitCooldownUntil: campaign.rateLimitCooldownUntil || null,
+    elapsedMs: campaignElapsedMs(campaign),
+    estimatedRemainingMs: campaignEstimatedRemainingMs(campaign),
+    progressPercentage: campaignProgressPercentage(campaign),
+    preparationStats: campaign.preparationStats || {},
+    executionStats: campaign.executionStats || {},
+    ...extras,
+  };
+}
+
+function campaignElapsedMs(campaign) {
+  if (!campaign?.startedAt) return 0;
+  const start = new Date(campaign.startedAt).getTime();
+  const end = campaign.finishedAt ? new Date(campaign.finishedAt).getTime() : Date.now();
+  return Math.max(0, end - start);
+}
+
+function campaignEstimatedRemainingMs(campaign) {
+  const remaining = Number(campaign?.pendingCount || 0) + Number(campaign?.processingCount || 0);
+  if (!remaining) return 0;
+  const average = Number(campaign?.executionStats?.averageItemDurationMs || 0);
+  if (average > 0) return Math.round(remaining * average);
+  return null;
+}
+
+function campaignProgressPercentage(campaign) {
+  const approved = Number(campaign?.approvedCount || 0);
+  if (!approved) return 0;
+  const done =
+    Number(campaign?.verifiedCount || 0) +
+    Number(campaign?.skippedCount || 0) +
+    Number(campaign?.cancelledCount || 0) +
+    Number(campaign?.failedCount || 0) +
+    Number(campaign?.requiresRevalidationCount || 0) +
+    Number(campaign?.reconciliationRequiredCount || 0);
+  return Math.max(0, Math.min(100, Math.round((done / approved) * 100)));
+}
+
+function campaignResumeBlockedReason(campaign) {
+  if (!campaign) return "";
+  if (campaign.status === "cancelled") return "cancelled";
+  if ((campaign.reconciliationRequiredCount || 0) > 0 || campaign.status === "reconciliation_required") {
+    return "reconciliation_required";
+  }
+  if (campaign.rateLimitCooldownUntil && new Date(campaign.rateLimitCooldownUntil).getTime() > Date.now()) {
+    return "rate_limit_cooldown";
+  }
+  if (/mapping/i.test(campaign.lastError || "")) return "mapping_changed";
+  if (/commission/i.test(campaign.lastError || "")) return "commission_changed";
+  return "";
+}
+
+function publicItem(row) {
+  return {
+    id: String(row._id),
+    campaignId: row.campaignId,
+    brownstoreProductId: row.brownstoreProductId,
+    sku: row.sku,
+    skuNormalized: row.skuNormalized,
+    productType: row.productType,
+    requestedAction: row.requestedAction,
+    approvedPrice: row.approvedPrice,
+    approvedStock: row.approvedStock,
+    remoteGiniId: row.remoteGiniId,
+    expectedRemoteProductId: row.expectedRemoteProductId,
+    expectedVariantIds: row.expectedVariantIds || [],
+    variantSkus: row.variantSkus || [],
+    sourceFingerprint: row.sourceFingerprint,
+    outboundFingerprint: row.outboundFingerprint,
+    payloadFingerprint: row.payloadFingerprint,
+    commissionPercentage: row.commissionPercentage || 0,
+    mappingRevisionStamp: row.mappingRevisionStamp,
+    commissionRevisionStamp: row.commissionRevisionStamp,
+    remoteVisibility: row.remoteVisibility,
+    proposedVisibility: row.proposedVisibility,
+    visibilityPolicy: row.visibilityPolicy,
+    status: row.status,
+    reason: row.reason || "",
+  };
+}
+
+export async function loadBoundedStampContext(merchantId) {
+  const [
+    vendorMappings,
+    collectionMappings,
+    colorMappings,
+    sizeMappings,
+    variantSkuCount,
+    latestVariantSku,
+    categorySnapshot,
+    rules,
+  ] = await Promise.all([
+    GiniVendorMapping.find({ merchantId, platform: "gini" }).select("groupKey revision status selectedProductId updatedAt").lean(),
+    GiniCollectionMapping.find({ merchantId, platform: "gini" }).lean(),
+    GiniColorMapping.find({ merchantId, platform: "gini" }).select("colorKey revision status giniColorValue updatedAt").lean(),
+    GiniSizeMapping.find({ merchantId, platform: "gini" }).select("sizeKey revision status giniSizeValue updatedAt").lean(),
+    GiniVariantSku.countDocuments({ merchantId, platform: "gini" }),
+    GiniVariantSku.findOne({ merchantId, platform: "gini" }).sort({ updatedAt: -1 }).select("updatedAt revision").lean(),
+    GiniCategorySnapshot.findOne({ merchantId }).lean(),
+    loadGiniCommissionRules({ activeOnly: true }),
+  ]);
+  const mappingDocumentStamp = fingerprintOf({
+    vendors: vendorMappings.map((row) => `${row.groupKey}:${row.revision}:${row.status}:${row.selectedProductId}`).sort(),
+    collections: collectionMappings.map((row) => `${row.brownCollectionId}:${row.revision}:${row.status}`).sort(),
+    colors: colorMappings.map((row) => `${row.colorKey}:${row.revision}:${row.status}:${row.giniColorValue}`).sort(),
+    sizes: sizeMappings.map((row) => `${row.sizeKey}:${row.revision}:${row.status}:${row.giniSizeValue}`).sort(),
+    variantSkuCount,
+    variantSkuUpdatedAt: latestVariantSku?.updatedAt || "",
+    variantSkuRevision: latestVariantSku?.revision || 0,
+    taxonomy: categorySnapshot?.refreshedAt || "",
+  });
+  return {
+    merchantId,
+    vendorMappings,
+    collectionMappings,
+    collectionById: new Map(collectionMappings.map((row) => [row.brownCollectionId, row])),
+    vendorByKey: new Map(vendorMappings.map((row) => [row.groupKey, row])),
+    categorySnapshot,
+    mappingDocumentStamp,
+    commissionRevisionStamp: commissionRevisionStamp(rules),
+  };
+}
+
+async function latestChangedPreview(merchantId) {
+  return GiniFullSyncPreviewJob.findOne({ merchantId, strategy: "changed" }).sort({ createdAt: -1 }).lean();
+}
+
+export async function completedChangedPreview(merchantId) {
+  const job = await latestChangedPreview(merchantId);
+  if (!job) fail("Run a completed Changed Preview before preparing a Changed Sync campaign.", 409, "preview_missing");
+  if (job.stale === true) fail("This Changed Preview is stale. Run a fresh Changed Preview before campaign preparation.", 409, "stale_preview");
+  if (!(job.status === "completed" || job.complete === true)) {
+    fail("The Changed Preview is incomplete. Incomplete results cannot prepare a campaign.", 409, "preview_incomplete");
+  }
+  const context = await loadBoundedStampContext(merchantId);
+  if (job.commissionRevisionStamp && job.commissionRevisionStamp !== context.commissionRevisionStamp) {
+    fail("This Changed Preview is stale. Run a fresh Changed Preview before campaign preparation.", 409, "stale_preview");
+  }
+  return { preview: job, context };
+}
+
+export function assertCampaignStampsCurrent(campaign, preview, context) {
+  if (!preview || preview.stale === true) {
+    fail("This Changed Preview is stale. Run a fresh Changed Preview before campaign preparation.", 409, "stale_preview");
+  }
+  if (String(preview._id) !== String(campaign.previewJobId)) {
+    fail("This campaign belongs to a previous Changed Preview.", 409, "stale_preview");
+  }
+  if (
+    campaign.commissionRevisionStamp !== context.commissionRevisionStamp ||
+    (preview.commissionRevisionStamp && preview.commissionRevisionStamp !== context.commissionRevisionStamp)
+  ) {
+    fail("Commission changed during campaign preparation.", 409, "stale_preview");
+  }
+  if (campaign.mappingDocumentStamp && campaign.mappingDocumentStamp !== context.mappingDocumentStamp) {
+    fail("Mapping changed during campaign preparation.", 409, "stale_preview");
+  }
+  if (campaign.mappingRevisionStamp && preview.mappingRevisionStamp && campaign.mappingRevisionStamp !== preview.mappingRevisionStamp) {
+    fail("Mapping changed during campaign preparation.", 409, "stale_preview");
+  }
+}
+
+async function latestCampaign(merchantId) {
+  return GiniChangedSyncCampaign.findOne({ merchantId }).sort({ createdAt: -1 }).lean();
+}
+
+async function touchCampaign(campaignId, patch = {}) {
+  const now = new Date();
+  await GiniChangedSyncCampaign.updateOne(
+    { _id: campaignId },
+    { $set: { heartbeatAt: now, lastActivityAt: now, ...patch } }
+  );
+}
+
+export async function recountCampaign(campaignId) {
+  const campaign = await GiniChangedSyncCampaign.findById(campaignId).lean();
+  if (!campaign) return null;
+  const match = { campaignId: String(campaignId), merchantId: campaign.merchantId };
+  const [
+    approvedCount,
+    approvedCreateCount,
+    approvedUpdateCount,
+    zeroStockCount,
+    zeroCommissionCount,
+    pendingCount,
+    processingCount,
+    createdSuccessCount,
+    updatedSuccessCount,
+    alreadyMatchingCount,
+    cancelledCount,
+    verifiedCount,
+    skippedCount,
+    requiresRevalidationCount,
+    failedCount,
+    reconciliationRequiredCount,
+  ] = await Promise.all([
+    GiniChangedSyncCampaignItem.countDocuments(match),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, requestedAction: { $regex: "^READY_TO_CREATE" } }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, requestedAction: { $regex: "^READY_TO_UPDATE" } }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, approvedStock: 0 }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, commissionPercentage: 0 }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "pending" }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "processing" }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "verified", requestedAction: { $regex: "^READY_TO_CREATE" } }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "verified", requestedAction: { $regex: "^READY_TO_UPDATE" } }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "skipped", reason: "already_up_to_date" }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "cancelled" }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "verified" }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "skipped" }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "requires_revalidation" }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "failed" }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "reconciliation_required" }),
+  ]);
+  const remainingCount = pendingCount + processingCount + requiresRevalidationCount;
+  const patch = {
+    approvedCount,
+    approvedCreateCount,
+    approvedUpdateCount,
+    zeroStockCount,
+    zeroCommissionCount,
+    pendingCount,
+    processingCount,
+    createdSuccessCount,
+    updatedSuccessCount,
+    alreadyMatchingCount,
+    cancelledCount,
+    verifiedCount,
+    skippedCount,
+    requiresRevalidationCount,
+    failedCount,
+    reconciliationRequiredCount,
+    remainingCount,
+  };
+  await GiniChangedSyncCampaign.updateOne({ _id: campaignId }, { $set: patch });
+  return patch;
+}
+
+export async function freezeManifest(campaignId) {
+  const cursor = GiniChangedSyncCampaignItem.find({ campaignId: String(campaignId) })
+    .select("payloadFingerprint skuNormalized brownstoreProductId")
+    .sort({ skuNormalized: 1, brownstoreProductId: 1 })
+    .lean()
+    .cursor();
+  const hash = crypto.createHash("sha256");
+  let count = 0;
+  for await (const row of cursor) {
+    hash.update(String(row.payloadFingerprint || ""));
+    hash.update("|");
+    count += 1;
+  }
+  return { fingerprint: hash.digest("hex"), count };
+}
+
+async function verifiedIdsForPage(merchantId, previewJobId, productIds) {
+  preparationStats.maxVerifiedLookupIds = Math.max(preparationStats.maxVerifiedLookupIds, productIds.length);
+  if (!productIds.length) return new Set();
+  const [syncItems, campaignItems] = await Promise.all([
+    GiniFullSyncItem.find({
+      merchantId,
+      previewJobId: String(previewJobId),
+      brownstoreProductId: { $in: productIds },
+      status: { $in: VERIFIED_ITEM_STATUSES },
+    })
+      .select("brownstoreProductId")
+      .lean(),
+    GiniChangedSyncCampaignItem.find({
+      merchantId,
+      previewJobId: String(previewJobId),
+      brownstoreProductId: { $in: productIds },
+      status: { $in: VERIFIED_CAMPAIGN_ITEM_STATUSES },
+    })
+      .select("brownstoreProductId")
+      .lean(),
+  ]);
+  return new Set([...syncItems, ...campaignItems].map((row) => String(row.brownstoreProductId)));
+}
+
+async function identitiesForPage(merchantId, productIds, rawSkus) {
+  preparationStats.maxIdentityLookupIds = Math.max(preparationStats.maxIdentityLookupIds, productIds.length);
+  if (!productIds.length) return [];
+  return GiniProductIdentity.find({
+    merchantId,
+    $or: [{ brownstoreProductId: { $in: productIds } }, { sku: { $in: rawSkus } }],
+  })
+    .select("brownstoreProductId giniProductId sku variants")
+    .lean();
+}
+
+async function productsForPage(productIds) {
+  if (!productIds.length) return [];
+  return Product.find({ _id: { $in: productIds } }).select(PRODUCT_SELECT).lean();
+}
+
+async function duplicateOwnersForPage(pageProducts) {
+  const rawSkus = [];
+  const itemCodes = [];
+  for (const product of pageProducts) {
+    if (product.itemCode) itemCodes.push(String(product.itemCode));
+    if (product.sku) itemCodes.push(String(product.sku));
+    for (const entry of collectProductSkuEntries(product)) rawSkus.push(entry.raw);
+  }
+  const uniqueRaw = [...new Set(rawSkus.filter(Boolean))];
+  const uniqueCodes = [...new Set(itemCodes.filter(Boolean))];
+  if (!uniqueCodes.length) {
+    preparationStats.maxProductsLoaded = Math.max(preparationStats.maxProductsLoaded, pageProducts.length);
+    return { products: pageProducts, rawSkus: uniqueRaw };
+  }
+  const extras = await Product.find({ itemCode: { $in: uniqueCodes } }).select(PRODUCT_SELECT).lean();
+  const byId = new Map(pageProducts.map((row) => [String(row._id), row]));
+  for (const row of extras) byId.set(String(row._id), row);
+  const products = [...byId.values()];
+  preparationStats.maxProductsLoaded = Math.max(preparationStats.maxProductsLoaded, products.length);
+  return { products, rawSkus: uniqueRaw };
+}
+
+function groupsByKeyFromProducts(products) {
+  const owners = new Map();
+  for (const product of products) {
+    const productId = String(product._id);
+    for (const entry of collectProductSkuEntries(product)) {
+      const list = owners.get(entry.key) || [];
+      if (!list.includes(productId)) list.push(productId);
+      owners.set(entry.key, list);
+    }
+  }
+  const groupsByKey = new Map();
+  for (const [key, ids] of owners.entries()) {
+    if (ids.length > 1) groupsByKey.set(key, { groupKey: key, productIds: ids, candidateCount: ids.length });
+  }
+  return groupsByKey;
+}
+
+async function pageProtectionContext(merchantId, pageProducts, stampContext) {
+  const { products, rawSkus } = await duplicateOwnersForPage(pageProducts);
+  const keys = [...new Set(products.flatMap((product) => collectProductSkuEntries(product).map((entry) => entry.key)))];
+  const productIds = pageProducts.map((row) => String(row._id));
+  const [identities, variantSkus, auditJob] = await Promise.all([
+    identitiesForPage(merchantId, productIds, rawSkus),
+    rawSkus.length
+      ? GiniVariantSku.find({
+          merchantId,
+          platform: "gini",
+          $or: [{ productId: { $in: productIds } }, { approvedSku: { $in: rawSkus } }],
+        })
+          .select("productId approvedSku candidateSku")
+          .lean()
+      : [],
+    GiniCatalogAuditJob.findOne({ merchantId }).sort({ createdAt: -1 }).select("_id").lean(),
+  ]);
+  const auditRows =
+    auditJob?._id && keys.length
+      ? await GiniCatalogAuditProduct.find({
+          merchantId,
+          auditId: String(auditJob._id),
+          skuNormalized: { $in: keys },
+        })
+          .select("sku skuNormalized variantSkus brownstoreProductId variantStatus")
+          .lean()
+      : [];
+  return {
+    productsById: new Map(pageProducts.map((row) => [String(row._id), row])),
+    identitiesByProduct: new Map(identities.map((row) => [String(row.brownstoreProductId), row])),
+    identityBySku: new Map(identities.map((row) => [normalizeGiniSku(row.sku), row])),
+    variantSkus,
+    auditRows,
+    groupsByKey: groupsByKeyFromProducts(products),
+    vendorByKey: stampContext.vendorByKey,
+    collectionById: stampContext.collectionById,
+    categorySnapshot: stampContext.categorySnapshot,
+  };
+}
+
+function collectionStillValid(product, context) {
+  const stored = collectionEligibility(product, context);
+  if (!stored.eligible) return stored;
+  const collectionId = String(product?.collectionName?._id || "").trim();
+  const mapping = context.collectionById.get(collectionId);
+  const source = {
+    collectionId,
+    categoryId: String(product?.category?._id || mapping?.brownCategoryId || ""),
+    subcategoryId: String(product?.subCategory?._id || mapping?.brownSubcategoryId || ""),
+    mixedHierarchy: false,
+  };
+  const inspected = inspectCollectionMapping(mapping, source, context.categorySnapshot);
+  if (!inspected.eligible) {
+    return { eligible: false, reason: inspected.reasons[0] || "stale_collection_mapping" };
+  }
+  return stored;
+}
+
+function outboundSkuConflict(row, product, context) {
+  const productId = String(product._id);
+  const skus = outboundSkus(row);
+  for (const raw of skus.all) {
+    const key = normalizeGiniSku(raw);
+    const identity = context.identityBySku.get(key);
+    if (identity && String(identity.brownstoreProductId) !== productId) return "local_identity_sku";
+    const variantOwner = context.variantSkus.find(
+      (item) =>
+        String(item.productId) !== productId &&
+        (normalizeGiniSku(item.approvedSku) === key || normalizeGiniSku(item.candidateSku) === key)
+    );
+    if (variantOwner) return "local_variant_sku";
+    const auditOwners = context.auditRows.filter((item) => normalizeGiniSku(item.skuNormalized || item.sku) === key);
+    if (auditOwners.some((item) => item.brownstoreProductId && String(item.brownstoreProductId) !== productId)) {
+      return "audit_sku";
+    }
+  }
+  return "";
+}
+
+function skuRowsForItem(campaign, item) {
+  const skuRows = [];
+  const parentKey = normalizeGiniSku(item.sku);
+  if (parentKey) {
+    skuRows.push({
+      merchantId: campaign.merchantId,
+      campaignId: String(campaign._id),
+      skuNormalized: parentKey,
+      rawSku: item.sku,
+      brownstoreProductId: item.brownstoreProductId,
+      kind: "parent",
+    });
+  }
+  for (const raw of item.variantSkus || []) {
+    const key = normalizeGiniSku(raw);
+    if (!key) continue;
+    skuRows.push({
+      merchantId: campaign.merchantId,
+      campaignId: String(campaign._id),
+      skuNormalized: key,
+      rawSku: raw,
+      brownstoreProductId: item.brownstoreProductId,
+      kind: "variant",
+    });
+  }
+  if (!skuRows.length) fail("A campaign item is missing an outbound SKU.", 409, "missing_sku");
+  return skuRows;
+}
+
+async function reserveSkusForPage(campaign, items) {
+  const skuRows = items.flatMap((item) => skuRowsForItem(campaign, item));
+  const seen = new Set();
+  for (const row of skuRows) {
+    if (seen.has(row.skuNormalized)) {
+      fail("This campaign contains conflicting outbound SKUs. Conflicting candidates were blocked before confirmation.", 409, "duplicate_campaign_sku");
+    }
+    seen.add(row.skuNormalized);
+  }
+  try {
+    await GiniChangedSyncCampaignSku.insertMany(skuRows, { ordered: true });
+  } catch (err) {
+    if (err?.code === 11000) {
+      fail("This campaign contains conflicting outbound SKUs. Conflicting candidates were blocked before confirmation.", 409, "duplicate_campaign_sku");
+    }
+    throw err;
+  }
+}
+
+function evaluateCandidate(row, { product, identity, verified, context, campaign }) {
+  if (verified) return { include: false, reason: "already_verified_for_preview" };
+  if (!product) return { include: false, reason: "missing_source_product" };
+  const liveFingerprint = sourceFingerprint(product);
+  const previousSku = String(row.freshness?.effectiveSku || row.sku || "");
+  if (
+    (row.sourceFingerprint && row.sourceFingerprint !== liveFingerprint) ||
+    (previousSku && previousSku !== effectiveParentSku(product))
+  ) {
+    return { include: false, reason: "source_changed" };
+  }
+  if (row.proposedPrice == null || row.proposedStock == null || !Number.isFinite(Number(row.proposedPrice)) || !Number.isFinite(Number(row.proposedStock))) {
+    return { include: false, reason: "invalid_approved_values" };
+  }
+  const vendor = vendorEligibility(product, context);
+  if (!vendor.eligible) return { include: false, reason: vendor.reason || "vendor_blocked" };
+  const collection = collectionStillValid(product, context);
+  if (!collection.eligible) return { include: false, reason: collection.reason || "unmapped_collection" };
+  const skuConflict = outboundSkuConflict(row, product, context);
+  if (skuConflict) return { include: false, reason: skuConflict };
+  const action = String(row.proposedAction || "");
+  if (action.startsWith("READY_TO_CREATE") && identity) {
+    return { include: false, reason: "stale_create_identity" };
+  }
+  if (action.startsWith("READY_TO_UPDATE") && identity && row.remoteGiniId && String(identity.giniProductId) !== String(row.remoteGiniId)) {
+    return { include: false, reason: "identity_mismatch" };
+  }
+  const skus = outboundSkus(row);
+  const item = {
+    brownstoreProductId: String(row.brownstoreProductId),
+    previewResultId: String(row._id),
+    sku: String(row.sku || ""),
+    skuNormalized: normalizeGiniSku(row.sku),
+    productType: row.productType || "simple",
+    requestedAction: action,
+    approvedPrice: row.proposedPrice,
+    approvedStock: row.proposedStock,
+    remoteGiniId: row.remoteGiniId || identity?.giniProductId || "",
+    expectedRemoteProductId: row.remoteGiniId || identity?.giniProductId || "",
+    expectedVariantIds: (identity?.variants || []).map((entry) => String(entry.giniVariantId || "")).filter(Boolean),
+    variantSkus: skus.variants,
+    sourceFingerprint: liveFingerprint,
+    outboundFingerprint: row.outboundFingerprint || "",
+    commissionPercentage: Number(row.commissionPercentage || 0),
+    commissionRevisionStamp: campaign.commissionRevisionStamp,
+    mappingRevisionStamp: campaign.mappingRevisionStamp,
+    commissionRule: row.commissionRule || null,
+    remoteVisibility: row.remoteVisibility,
+    proposedVisibility: derivedProposedVisibility(row),
+    visibilityPolicy: action.startsWith("READY_TO_CREATE") ? "create_hidden" : "preserve_existing",
+    status: "pending",
+  };
+  item.payloadFingerprint = payloadFingerprint(item);
+  return { include: true, item };
+}
+
+async function runPreparation(campaignId) {
+  const campaign = await GiniChangedSyncCampaign.findById(campaignId);
+  if (!campaign) return;
+  preparationStats = emptyPreparationStats();
+  try {
+    await touchCampaign(campaignId, { status: "preparing", lastError: "" });
+    while (true) {
+      const live = await GiniChangedSyncCampaign.findById(campaignId).lean();
+      if (!live) return;
+      if (live.cancelRequested) {
+        await touchCampaign(campaignId, {
+          status: "cancelled",
+          manifestFrozen: false,
+          finishedAt: new Date(),
+          lastError: "Campaign preparation was cancelled.",
+        });
+        return;
+      }
+      if (typeof preparationGate === "function") {
+        const gate = await preparationGate(live);
+        if (gate === "interrupt") {
+          await touchCampaign(campaignId, {
+            status: "interrupted",
+            lastError: "Campaign preparation was interrupted.",
+            manifestFrozen: false,
+          });
+          return;
+        }
+      }
+      const preview = await GiniFullSyncPreviewJob.findById(live.previewJobId).lean();
+      const context = await loadBoundedStampContext(live.merchantId);
+      assertCampaignStampsCurrent(live, preview, context);
+
+      const rows = await GiniFullSyncPreviewResult.find(
+        cursorFilter(eligiblePreviewFilter(live.merchantId, live.previewJobId), live)
+      )
+        .sort({ skuNormalized: 1, brownstoreProductId: 1 })
+        .limit(PAGE_SIZE)
+        .lean();
+      preparationStats.pagesRead += 1;
+      preparationStats.maxPageSize = Math.max(preparationStats.maxPageSize, rows.length);
+      if (!rows.length) break;
+
+      const productIds = rows.map((row) => String(row.brownstoreProductId));
+      preparationStats.eligibleRowsSeen += rows.length;
+      const pageProducts = await productsForPage(productIds);
+      const protection = await pageProtectionContext(live.merchantId, pageProducts, context);
+      const verified = await verifiedIdsForPage(live.merchantId, live.previewJobId, productIds);
+
+      let excluded = 0;
+      const pendingItems = [];
+      for (const row of rows) {
+        const productId = String(row.brownstoreProductId);
+        const product = protection.productsById.get(productId) || null;
+        const decision = evaluateCandidate(row, {
+          product,
+          identity: protection.identitiesByProduct.get(productId) || null,
+          verified: verified.has(productId),
+          context: protection,
+          campaign: live,
+        });
+        if (!decision.include) {
+          excluded += 1;
+          continue;
+        }
+        pendingItems.push({
+          merchantId: live.merchantId,
+          campaignId: String(live._id),
+          previewJobId: live.previewJobId,
+          ...decision.item,
+        });
+      }
+      if (pendingItems.length) {
+        try {
+          await GiniChangedSyncCampaignItem.insertMany(pendingItems, { ordered: false });
+        } catch (err) {
+          if (err?.code !== 11000 && err?.writeErrors?.every((entry) => entry.code === 11000) !== true) throw err;
+        }
+        await reserveSkusForPage(live, pendingItems);
+        preparationStats.itemsInserted += pendingItems.length;
+      }
+
+      const last = rows[rows.length - 1];
+      const created = pendingItems.filter((item) => String(item.requestedAction || "").startsWith("READY_TO_CREATE")).length;
+      const updated = pendingItems.filter((item) => String(item.requestedAction || "").startsWith("READY_TO_UPDATE")).length;
+      const zeroStock = pendingItems.filter((item) => Number(item.approvedStock) === 0).length;
+      const zeroCommission = pendingItems.filter((item) => Number(item.commissionPercentage || 0) === 0).length;
+      await GiniChangedSyncCampaign.updateOne(
+        { _id: campaignId },
+        {
+          $set: {
+            heartbeatAt: new Date(),
+            lastActivityAt: new Date(),
+            lastSkuNormalized: last.skuNormalized || "",
+            lastBrownstoreProductId: String(last.brownstoreProductId),
+          },
+          $inc: {
+            scannedEligibleCount: rows.length,
+            excludedCount: excluded,
+            approvedCount: pendingItems.length,
+            approvedCreateCount: created,
+            approvedUpdateCount: updated,
+            zeroStockCount: zeroStock,
+            zeroCommissionCount: zeroCommission,
+            pendingCount: pendingItems.length,
+            remainingCount: pendingItems.length,
+          },
+        }
+      );
+    }
+
+    const frozen = await freezeManifest(campaignId);
+    const counts = await recountCampaign(campaignId);
+    if (!counts?.approvedCount) {
+      fail("The current Changed Preview has no eligible changed products.", 409, "no_eligible_products");
+    }
+    if (frozen.count !== counts.approvedCount) {
+      fail("The campaign manifest is incomplete and cannot be frozen.", 409, "partial_manifest");
+    }
+    await touchCampaign(campaignId, {
+      status: "prepared",
+      manifestFrozen: true,
+      manifestFingerprint: frozen.fingerprint,
+      finishedAt: new Date(),
+      lastError: "",
+      preparationStats: { ...preparationStats, pageSize: PAGE_SIZE, hardMaxBatchLimit: HARD_MAX_BATCH_LIMIT },
+    });
+  } catch (err) {
+    await touchCampaign(campaignId, {
+      status: "failed",
+      manifestFrozen: false,
+      lastError: sanitizeGiniText(err?.message || "Campaign preparation failed."),
+      finishedAt: new Date(),
+      preparationStats: { ...preparationStats, pageSize: PAGE_SIZE },
+    });
+  } finally {
+    worker = null;
+  }
+}
+
+function startPreparation(campaignId) {
+  if (worker) fail("A Changed Sync campaign is already being prepared.", 409, "campaign_preparing");
+  worker = runPreparation(campaignId);
+}
+
+export async function markInterruptedGiniChangedSyncCampaigns() {
+  const { recoverGiniChangedSyncCampaignOutcomes } = await import("./giniChangedSyncCampaignExecution.js");
+  await recoverGiniChangedSyncCampaignOutcomes();
+  await GiniChangedSyncCampaign.updateMany(
+    { status: { $in: ACTIVE_PREPARE_STATUSES } },
+    {
+      $set: {
+        status: "interrupted",
+        lastError: "Campaign preparation interrupted before completion.",
+        manifestFrozen: false,
+      },
+    }
+  );
+  await GiniChangedSyncCampaignItem.updateMany(
+    { status: "processing" },
+    { $set: { status: "reconciliation_required", reason: "interrupted_before_verification" } }
+  );
+  const active = await GiniChangedSyncCampaign.find({
+    status: { $in: ["queued", "running", "pausing"] },
+  }).lean();
+  for (const campaign of active) {
+    await recountCampaign(campaign._id);
+    const uncertain = await GiniChangedSyncCampaignItem.countDocuments({
+      campaignId: String(campaign._id),
+      status: "reconciliation_required",
+    });
+    await GiniChangedSyncCampaign.updateOne(
+      { _id: campaign._id },
+      {
+        $set: {
+          status: uncertain ? "reconciliation_required" : "interrupted",
+          lastError: uncertain
+            ? "Campaign execution interrupted with uncertain writes that require reconciliation."
+            : "Campaign execution interrupted before completion.",
+          pauseRequested: false,
+          controlAction: "",
+        },
+      }
+    );
+  }
+}
+
+async function confirmationSummary(campaign, preview) {
+  const counts = preview?.actionCounts || {};
+  return {
+    totalApproved: campaign?.approvedCount || 0,
+    productsToCreate: campaign?.approvedCreateCount || 0,
+    productsToUpdate: campaign?.approvedUpdateCount || 0,
+    blockedAndUnsupported: Number(counts.BLOCKED || 0) + Number(counts.UNSUPPORTED_OPERATION || 0),
+    alreadyUpToDate: Number(preview?.upToDateCount || counts.UP_TO_DATE || 0),
+    zeroStockProducts: campaign?.zeroStockCount || 0,
+    zeroCommissionProducts: campaign?.zeroCommissionCount || 0,
+    previouslyVerifiedExclusions: campaign?.excludedCount || 0,
+    batchLimit: campaign?.batchLimit || DEFAULT_BATCH_LIMIT,
+    writeConcurrency: 1,
+  };
+}
+
+export async function getGiniChangedSyncCampaignStatus() {
+  const { isGiniChangedCampaignExecutionEnabled } = await import("./giniChangedSyncCampaignExecution.js");
+  const merchant = await currentMerchant().catch(() => null);
+  if (!merchant?.merchantId) {
+    return {
+      campaign: publicCampaign(null),
+      executionStarted: false,
+      executionEnabled: isGiniChangedCampaignExecutionEnabled(),
+    };
+  }
+  const campaign = await latestCampaign(merchant.merchantId);
+  const batchLimit = await loadBatchLimit(merchant.merchantId);
+  const preview = campaign?.previewJobId
+    ? await GiniFullSyncPreviewJob.findOne({ _id: campaign.previewJobId, merchantId: merchant.merchantId }).lean()
+    : null;
+  return {
+    campaign: publicCampaign(campaign, {
+      batchLimit,
+      merchantId: merchant.merchantId,
+      resumeBlockedReason: campaignResumeBlockedReason(campaign),
+    }),
+    confirmationSummary: await confirmationSummary(campaign, preview),
+    executionStarted: Boolean(campaign?.startedAt),
+    executionEnabled: isGiniChangedCampaignExecutionEnabled(),
+    batchLimit,
+    concurrency: 1,
+  };
+}
+
+export async function listGiniChangedSyncCampaignItems(query = {}) {
+  const merchant = await currentMerchant();
+  const campaign = query.campaignId
+    ? await GiniChangedSyncCampaign.findOne({ _id: query.campaignId, merchantId: merchant.merchantId }).lean()
+    : await latestCampaign(merchant.merchantId);
+  if (!campaign) return { items: [], pagination: { page: 1, limit: 25, total: 0, pages: 0 } };
+  const page = Math.max(1, Number(query.page) || 1);
+  const limit = Math.min(PAGE_LIMIT_MAX, Math.max(1, Number(query.limit) || 25));
+  const filter = { merchantId: merchant.merchantId, campaignId: String(campaign._id) };
+  if (query.status) filter.status = String(query.status);
+  const [total, rows] = await Promise.all([
+    GiniChangedSyncCampaignItem.countDocuments(filter),
+    GiniChangedSyncCampaignItem.find(filter)
+      .sort({ skuNormalized: 1, brownstoreProductId: 1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
+  ]);
+  return {
+    items: rows.map(publicItem),
+    pagination: { page, limit, total, pages: Math.ceil(total / limit) || 0 },
+    campaign: publicCampaign(campaign),
+  };
+}
+
+export async function streamGiniChangedSyncCampaignCsv(query = {}, writable) {
+  const merchant = await currentMerchant();
+  const campaign = query.campaignId
+    ? await GiniChangedSyncCampaign.findOne({ _id: query.campaignId, merchantId: merchant.merchantId }).lean()
+    : await latestCampaign(merchant.merchantId);
+  if (!campaign) fail("No Changed Sync campaign results are available to export.", 404, "missing_campaign");
+  const header = [
+    "sku",
+    "brownstoreProductId",
+    "requestedAction",
+    "status",
+    "approvedPrice",
+    "approvedStock",
+    "verifiedRemoteId",
+    "reason",
+  ];
+  writable.write(`${header.join(",")}\n`);
+  const cursor = GiniChangedSyncCampaignItem.find({
+    merchantId: merchant.merchantId,
+    campaignId: String(campaign._id),
+  })
+    .sort({ skuNormalized: 1, brownstoreProductId: 1 })
+    .lean()
+    .cursor();
+  for await (const row of cursor) {
+    const values = [
+      row.sku,
+      row.brownstoreProductId,
+      row.requestedAction,
+      row.status,
+      row.approvedPrice,
+      row.approvedStock,
+      row.verifiedRemoteId,
+      row.reason,
+    ].map((value) => `"${String(value ?? "").replace(/"/g, '""')}"`);
+    writable.write(`${values.join(",")}\n`);
+  }
+}
+
+async function assertNoLegacyChangedSync(merchantId) {
+  const { GiniFullSyncJob } = await import("../models/GiniFullSyncJob.js");
+  const active = await GiniFullSyncJob.findOne({
+    merchantId,
+    source: "changed",
+    status: { $in: ["awaiting_confirmation", "queued", "running", "paused", "cancel_requested", "interrupted"] },
+  }).lean();
+  if (active) fail("A legacy Changed Sync batch is already active for this merchant.", 409, "legacy_sync_running");
+}
+
+export async function prepareGiniChangedSyncCampaign(administrator = {}) {
+  const merchant = await currentMerchant();
+  if (!merchant.connected) fail("Reconnect and test the Gini merchant connection before campaign preparation.", 409, "not_connected");
+  await assertNoLegacyChangedSync(merchant.merchantId);
+  const active = await GiniChangedSyncCampaign.findOne({
+    merchantId: merchant.merchantId,
+    status: { $in: OPEN_CAMPAIGN_STATUSES },
+  }).lean();
+  if (active) fail("A Changed Sync campaign is already open for this merchant.", 409, "campaign_exists");
+  const { preview, context } = await completedChangedPreview(merchant.merchantId);
+  const batchLimit = await loadBatchLimit(merchant.merchantId);
+  const campaign = await GiniChangedSyncCampaign.create({
+    merchantId: merchant.merchantId,
+    merchantName: merchant.merchantName,
+    previewJobId: String(preview._id),
+    status: "preparing",
+    approvalScope: {
+      previewJobId: String(preview._id),
+      eligibleActions: CHANGED_ELIGIBLE_ACTIONS,
+      excludeBlocked: true,
+      excludeUnsupported: true,
+      excludeStale: true,
+      excludeUnchanged: true,
+      excludeVerifiedForPreview: true,
+      zeroStockEligible: true,
+      visibilityPolicy: "Existing Hidden products remain Hidden. Existing Visible products remain Visible. New products are created Hidden.",
+    },
+    mappingRevisionStamp: preview.mappingRevisionStamp || "",
+    commissionRevisionStamp: preview.commissionRevisionStamp || context.commissionRevisionStamp,
+    mappingDocumentStamp: context.mappingDocumentStamp,
+    batchLimit,
+    frozenConcurrency: 1,
+    administratorId: String(administrator.id || ""),
+    administratorEmail: String(administrator.email || ""),
+    createdByAdministratorId: String(administrator.id || ""),
+    heartbeatAt: new Date(),
+    lastActivityAt: new Date(),
+  });
+  startPreparation(String(campaign._id));
+  return getGiniChangedSyncCampaignStatus();
+}
+
+export async function resumeGiniChangedSyncCampaignPreparation(administrator = {}) {
+  const merchant = await currentMerchant();
+  const campaign = await GiniChangedSyncCampaign.findOne({
+    merchantId: merchant.merchantId,
+    status: "interrupted",
+  }).sort({ createdAt: -1 });
+  if (!campaign) fail("There is no interrupted campaign preparation to resume.", 409, "nothing_to_resume");
+  if (campaign.manifestFrozen) fail("A frozen campaign manifest cannot be resumed for preparation.", 409, "manifest_frozen");
+  const { preview, context } = await completedChangedPreview(merchant.merchantId);
+  assertCampaignStampsCurrent(campaign, preview, context);
+  campaign.status = "preparing";
+  campaign.cancelRequested = false;
+  campaign.lastError = "";
+  campaign.administratorId = String(administrator.id || campaign.administratorId || "");
+  campaign.administratorEmail = String(administrator.email || campaign.administratorEmail || "");
+  campaign.heartbeatAt = new Date();
+  campaign.lastActivityAt = new Date();
+  await campaign.save();
+  startPreparation(String(campaign._id));
+  return getGiniChangedSyncCampaignStatus();
+}
+
+export async function cancelGiniChangedSyncCampaignPreparation() {
+  const merchant = await currentMerchant();
+  const campaign = await GiniChangedSyncCampaign.findOne({
+    merchantId: merchant.merchantId,
+    status: { $in: ["preparing", "interrupted", "prepared"] },
+  }).sort({ createdAt: -1 });
+  if (!campaign) fail("There is no campaign preparation to cancel.", 409, "nothing_to_cancel");
+  if (campaign.status === "prepared") {
+    campaign.status = "cancelled";
+    campaign.finishedAt = new Date();
+    campaign.lastError = "Prepared campaign was cancelled before confirmation.";
+    await campaign.save();
+    return getGiniChangedSyncCampaignStatus();
+  }
+  campaign.cancelRequested = true;
+  if (campaign.status === "interrupted") {
+    campaign.status = "cancelled";
+    campaign.finishedAt = new Date();
+  }
+  await campaign.save();
+  return getGiniChangedSyncCampaignStatus();
+}
+
+export async function confirmGiniChangedSyncCampaign(input = {}, administrator = {}) {
+  if (input.confirm !== true) fail("Explicit administrator confirmation is required.", 400, "confirmation_required");
+  if (input.acknowledgeVisibility !== true) {
+    fail("Visibility acknowledgement is required before campaign confirmation.", 400, "visibility_ack_required");
+  }
+  if (input.acknowledgeUnsupported !== true) {
+    fail("Unsupported-operation acknowledgement is required before campaign confirmation.", 400, "unsupported_ack_required");
+  }
+  const merchant = await currentMerchant();
+  const campaign = await GiniChangedSyncCampaign.findOne({
+    _id: input.campaignId,
+    merchantId: merchant.merchantId,
+  });
+  if (!campaign) fail("Changed Sync campaign was not found.", 404, "missing_campaign");
+  if (campaign.status !== "prepared" || campaign.manifestFrozen !== true) {
+    fail("A partial campaign manifest cannot be confirmed.", 409, "partial_manifest");
+  }
+  if (Number(campaign.zeroCommissionCount || 0) > 0 && input.acknowledgeZeroCommission !== true) {
+    fail("Zero-commission acknowledgement is required before campaign confirmation.", 400, "zero_commission_ack_required");
+  }
+  const { preview, context } = await completedChangedPreview(merchant.merchantId);
+  assertCampaignStampsCurrent(campaign, preview, context);
+  const frozen = await freezeManifest(campaign._id);
+  if (frozen.fingerprint !== campaign.manifestFingerprint || frozen.count !== campaign.approvedCount) {
+    fail("The frozen campaign manifest changed after preparation.", 409, "manifest_changed");
+  }
+  const { GiniChangedSyncCampaignConfirmation } = await import("../models/GiniChangedSyncCampaignConfirmation.js");
+  const confirmation = await GiniChangedSyncCampaignConfirmation.create({
+    merchantId: merchant.merchantId,
+    campaignId: String(campaign._id),
+    previewJobId: campaign.previewJobId,
+    manifestFingerprint: campaign.manifestFingerprint,
+    approvedCount: campaign.approvedCount,
+    approvedValuesFingerprint: campaign.manifestFingerprint,
+    expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+    administratorId: String(administrator.id || campaign.administratorId || ""),
+    administratorEmail: String(administrator.email || campaign.administratorEmail || ""),
+  });
+  campaign.status = "confirmed";
+  campaign.confirmedAt = new Date();
+  campaign.startedAt = null;
+  campaign.confirmationId = String(confirmation._id);
+  campaign.confirmationConsumedAt = null;
+  campaign.administratorId = String(administrator.id || campaign.administratorId || "");
+  campaign.administratorEmail = String(administrator.email || campaign.administratorEmail || "");
+  campaign.lastActivityAt = new Date();
+  await campaign.save();
+  return {
+    ...(await getGiniChangedSyncCampaignStatus()),
+    executionStarted: false,
+  };
+}

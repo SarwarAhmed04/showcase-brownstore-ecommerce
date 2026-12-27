@@ -1579,6 +1579,12 @@ export async function prepareGiniChangedSync(administrator = {}) {
     status: { $in: ["awaiting_confirmation", "queued", "running", "paused", "cancel_requested", "interrupted"] },
   }).lean();
   if (active) fail("A Changed Sync job is already active for this merchant.", 409, "sync_running");
+  const { GiniChangedSyncCampaign } = await import("../models/GiniChangedSyncCampaign.js");
+  const openCampaign = await GiniChangedSyncCampaign.findOne({
+    merchantId: merchant.merchantId,
+    status: { $in: ["preparing", "prepared", "confirmed", "queued", "running", "pausing", "paused", "interrupted", "reconciliation_required"] },
+  }).lean();
+  if (openCampaign) fail("A bulk Changed Sync campaign is already open for this merchant.", 409, "campaign_exists");
   const previewJob = await completedChangedPreview(merchant.merchantId);
   const batchLimit = await loadBatchLimit(merchant.merchantId);
   const jobFilter = { merchantId: merchant.merchantId, jobId: String(previewJob._id) };

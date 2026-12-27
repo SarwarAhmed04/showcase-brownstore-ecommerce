@@ -168,6 +168,8 @@ async function start() {
       await markInterruptedGiniFullSyncPreviews();
       const { markInterruptedGiniFullSyncs } = await import("./services/giniFullSync.js");
       await markInterruptedGiniFullSyncs();
+      const { markInterruptedGiniChangedSyncCampaigns } = await import("./services/giniChangedSyncCampaign.js");
+      await markInterruptedGiniChangedSyncCampaigns();
     },
     resumeProductionSendAll: async () => {
       const { resumeElryanProductionSendAll } = await import("./services/elryanSyncAll.js");

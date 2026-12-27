@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../../api";
+import { codeLabel, visibilityTransition } from "../../../lib/giniFullSyncDisplay";
 import {
-  codeLabel,
-  completedResultLabel,
-  confirmationActionVisible,
-  jobStatusLabel,
-  visibilityTransition,
-} from "../../../lib/giniFullSyncDisplay";
+  campaignConfirmVisible,
+  campaignControls,
+  campaignEtaLabel,
+  campaignProgressPercentage,
+  campaignStatusLabel,
+  resumeBlockedMessage,
+} from "../../../lib/giniChangedSyncDisplay";
 
 const BUTTON =
   "rounded-full bg-brown px-4 py-2.5 text-sm font-semibold text-cream disabled:opacity-50";
@@ -72,73 +74,61 @@ function Stat({ label, value }) {
 
 export default function GiniChangedSync({ t }) {
   const [status, setStatus] = useState(null);
+  const [campaignStatus, setCampaignStatus] = useState(null);
   const [products, setProducts] = useState([]);
   const [pagination, setPagination] = useState({ page: 1, pages: 0, total: 0 });
-  const [items, setItems] = useState([]);
-  const [prepared, setPrepared] = useState(null);
+  const [campaignItems, setCampaignItems] = useState([]);
+  const [campaignPagination, setCampaignPagination] = useState({ page: 1, pages: 0, total: 0 });
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState("");
   const [q, setQ] = useState("");
   const [proposedAction, setProposedAction] = useState("");
   const [productType, setProductType] = useState("");
   const [ackVisibility, setAckVisibility] = useState(false);
   const [ackUnsupported, setAckUnsupported] = useState(false);
-  const preparedRef = useRef(null);
+  const [ackZeroCommission, setAckZeroCommission] = useState(false);
+  const actionLock = useRef(false);
 
   const preview = status?.preview || {};
-  const job = status?.job || {};
+  const campaign = campaignStatus?.campaign || {};
+  const summary = campaignStatus?.confirmationSummary || {};
   const previewRunning = ["preparing", "running"].includes(preview.status);
   const previewResumable = ["paused", "interrupted", "failed"].includes(preview.status) && preview.complete !== true;
-  const syncRunning = ["queued", "running", "cancel_requested"].includes(job.status);
   const previewReady = preview.status === "completed" && preview.complete === true && preview.stale !== true;
+  const campaignPreparing = campaign.status === "preparing";
+  const campaignActive = ["queued", "running", "pausing"].includes(campaign.status);
   const counts = preview.actionCounts || {};
-  const batchProgress = status?.batchProgress || {};
-  const jobActive = ["awaiting_confirmation", "queued", "running", "paused", "cancel_requested", "interrupted"].includes(job.status);
-  const canStartFirstBatch = previewReady && !jobActive && !(batchProgress.completedBatches > 0);
-  const canStartNextBatch = previewReady && Boolean(batchProgress.canStartNextBatch) && !busy;
-  const confirmationJob = prepared?.job?.status === "awaiting_confirmation" ? prepared.job : job;
-  const previewRows = prepared?.preview?.products || job.manifest || [];
-  const confirmationConsumed = Boolean(confirmationJob?.confirmationConsumed || prepared?.confirmationConsumed);
+  const executionEnabled = campaignStatus?.executionEnabled === true;
+  const controls = campaignControls(campaign, executionEnabled);
+  const showConfirm = campaignConfirmVisible(campaign) && !confirming;
+  const zeroCommissionRequired = Number(summary.zeroCommissionProducts || campaign.zeroCommissionCount || 0) > 0;
+  const canStartCampaign =
+    previewReady &&
+    !previewRunning &&
+    !campaignPreparing &&
+    !campaignActive &&
+    !["prepared", "confirmed", "paused", "interrupted", "reconciliation_required"].includes(campaign.status);
 
-  function rememberPrepared(next) {
-    preparedRef.current = next;
-    setPrepared(next);
-  }
-
-  async function restorePendingConfirmation(nextStatus) {
-    if (!nextStatus?.pendingConfirmation?.active) return nextStatus;
-    if (preparedRef.current?.confirmationToken && preparedRef.current?.job?.id === nextStatus.job?.id) {
-      return nextStatus;
-    }
-    const restored = await api.restoreGiniChangedSync();
-    rememberPrepared(restored);
-    setAckVisibility(false);
-    setAckUnsupported(false);
-    return nextStatus;
-  }
-
-  async function load(page = pagination.page || 1) {
-    const [nextStatus, listed] = await Promise.all([
+  async function load(page = pagination.page || 1, campaignPage = campaignPagination.page || 1) {
+    const [nextStatus, listed, nextCampaign, listedCampaign] = await Promise.all([
       api.giniChangedSync(),
       api.giniChangedPreviewProducts({ page, limit: 25, q, proposedAction, productType }),
+      api.giniChangedSyncCampaign(),
+      api.giniChangedSyncCampaignItems({ page: campaignPage, limit: 25 }),
     ]);
     setStatus(nextStatus);
-    setItems(nextStatus.items || []);
     setProducts(listed.products || []);
     setPagination(listed.pagination || { page: 1, pages: 0, total: 0 });
-    await restorePendingConfirmation(nextStatus);
-    if (nextStatus.job?.status !== "awaiting_confirmation" && preparedRef.current && !preparedRef.current.confirmationConsumed) {
-      rememberPrepared({
-        ...preparedRef.current,
-        confirmationConsumed: Boolean(nextStatus.job?.confirmationConsumed),
-        confirmationToken: nextStatus.job?.confirmationConsumed ? "" : preparedRef.current.confirmationToken,
-        job: nextStatus.job || preparedRef.current.job,
-      });
-    }
+    setCampaignStatus(nextCampaign);
+    setCampaignItems(listedCampaign.items || []);
+    setCampaignPagination(listedCampaign.pagination || { page: 1, pages: 0, total: 0 });
   }
 
   async function run(action) {
+    if (actionLock.current || busy) return;
+    actionLock.current = true;
     setBusy(true);
     setError("");
     try {
@@ -146,36 +136,37 @@ export default function GiniChangedSync({ t }) {
     } catch (err) {
       setError(err.message);
     } finally {
+      actionLock.current = false;
       setBusy(false);
     }
-    load(1).catch((err) => setError(err.message));
+    load(1, 1).catch((err) => setError(err.message));
   }
 
   useEffect(() => {
-    load(1).catch((err) => setError(err.message));
+    load(1, 1).catch((err) => setError(err.message));
   }, []);
 
   useEffect(() => {
-    if (!previewRunning && !syncRunning && job.status !== "awaiting_confirmation") return undefined;
+    if (!previewRunning && !campaignPreparing && !campaignActive) return undefined;
     const id = setInterval(() => {
-      load(pagination.page || 1).catch(() => {});
+      load(pagination.page || 1, campaignPagination.page || 1).catch(() => {});
     }, 2500);
     return () => clearInterval(id);
-  }, [previewRunning, syncRunning, job.status, pagination.page, q, proposedAction, productType]);
+  }, [previewRunning, campaignPreparing, campaignActive, pagination.page, campaignPagination.page, q, proposedAction, productType]);
 
-  const showConfirm = confirmationActionVisible({ prepared, job: confirmationJob, confirming });
-  const summary = prepared?.summary || status?.summary;
-  const showExecutionPreview = Boolean(prepared || previewRows.length);
-  const summaryCards = [
-    [t.giniSelectedProducts, job.selectedCount || 0],
-    [t.giniPendingProducts, job.pendingCount || 0],
-    [t.giniProcessing, job.processingCount || 0],
-    [t.giniCreatedSuccessfully, job.createdSuccessCount || 0],
-    [t.giniUpdatedSuccessfully, job.updatedSuccessCount || 0],
-    [t.giniSkippedProducts, job.skippedCount || 0],
-    [t.giniCurrentlyFailedProducts, job.failedCount || 0],
-    [t.giniReconciliationRequired, job.reconciliationRequiredCount || 0],
-    [t.giniHistoricalFailedRequests, job.failedRequests || 0],
+  const progressCards = [
+    [t.giniTotalApproved, campaign.approvedCount || 0],
+    [t.giniCreatedSuccessfully, campaign.createdSuccessCount || 0],
+    [t.giniUpdatedSuccessfully, campaign.updatedSuccessCount || 0],
+    [t.giniVerifiedChangedProducts, campaign.verifiedCount || 0],
+    [t.giniAlreadyMatching, campaign.alreadyMatchingCount || 0],
+    [t.giniPendingProducts, campaign.pendingCount || 0],
+    [t.giniProcessing, campaign.processingCount || 0],
+    [t.giniSkippedProducts, campaign.skippedCount || 0],
+    [t.giniCurrentlyFailedProducts, campaign.failedCount || 0],
+    [t.giniCancelledProducts, campaign.cancelledCount || 0],
+    [t.giniRequiresRevalidation, campaign.requiresRevalidationCount || 0],
+    [t.giniReconciliationRequired, campaign.reconciliationRequiredCount || 0],
   ];
 
   return (
@@ -188,7 +179,7 @@ export default function GiniChangedSync({ t }) {
           <button
             type="button"
             className={BUTTON}
-            disabled={busy || previewRunning || syncRunning}
+            disabled={busy || previewRunning || campaignActive}
             onClick={() => run(() => api.startGiniChangedPreview())}
           >
             {t.giniRunChangedPreview}
@@ -196,46 +187,17 @@ export default function GiniChangedSync({ t }) {
           <button
             type="button"
             className={BUTTON}
-            disabled={
-              busy ||
-              !canStartFirstBatch ||
-              previewRunning ||
-              syncRunning ||
-              job.status === "awaiting_confirmation" ||
-              prepared?.job?.status === "awaiting_confirmation"
-            }
+            disabled={busy || !canStartCampaign}
             onClick={() =>
               run(async () => {
-                const result = await api.prepareGiniChangedSync();
-                rememberPrepared(result);
+                await api.prepareGiniChangedSyncCampaign();
                 setAckVisibility(false);
                 setAckUnsupported(false);
+                setAckZeroCommission(false);
               })
             }
           >
             {t.giniStartChangedSync}
-          </button>
-          <button
-            type="button"
-            className={BUTTON}
-            disabled={
-              busy ||
-              !canStartNextBatch ||
-              previewRunning ||
-              syncRunning ||
-              job.status === "awaiting_confirmation" ||
-              prepared?.job?.status === "awaiting_confirmation"
-            }
-            onClick={() =>
-              run(async () => {
-                const result = await api.prepareNextGiniChangedSync();
-                rememberPrepared(result);
-                setAckVisibility(false);
-                setAckUnsupported(false);
-              })
-            }
-          >
-            {t.giniStartNextBatch}
           </button>
           <button type="button" className={GHOST} disabled={busy || !previewRunning} onClick={() => run(() => api.pauseGiniChangedPreview())}>
             {t.giniPausePreview}
@@ -261,6 +223,7 @@ export default function GiniChangedSync({ t }) {
           </button>
         </div>
         {error ? <p className="mt-3 text-sm text-red-700">{error}</p> : null}
+        {!executionEnabled ? <p className="mt-3 text-sm text-brown/55">{t.giniCampaignExecutionDisabled}</p> : null}
         <p className="mt-4 text-sm font-semibold text-brown">
           {t.giniPreviewStage}: {previewStageLabel(t, preview)}
         </p>
@@ -269,97 +232,43 @@ export default function GiniChangedSync({ t }) {
           {preview.catalogUniqueCount || 0} / {preview.catalogRemoteTotal || 0}
           {preview.catalogComplete ? ` · ${t.giniCatalogComplete}` : preview.catalogSnapshotId ? ` · ${t.giniCatalogIncomplete}` : ""}
         </p>
-        {preview.catalogFailedPage || (preview.catalogFailedPages || []).length ? (
-          <p className="mt-1 text-sm text-red-700">
-            {t.giniCatalogFailedPage}: {preview.catalogFailedPage || (preview.catalogFailedPages || []).join(", ")}
-            {preview.catalogErrorClassification ? ` · ${preview.catalogErrorClassification}` : ""}
-            {preview.catalogFailedPage || preview.catalogHttpStatus ? ` · HTTP ${preview.catalogHttpStatus || 0}` : ""}
-            {preview.catalogRetryCount ? ` · ${t.giniCatalogRetryCount}: ${preview.catalogRetryCount}` : ""}
-            {preview.lastError ? ` · ${preview.lastError}` : ""}
-          </p>
-        ) : preview.lastError ? (
-          <p className="mt-1 text-sm text-red-700">{preview.lastError}</p>
-        ) : null}
-        {preview.catalogNeedsFreshFetch ? <p className="mt-1 text-sm text-red-700">{t.giniCatalogFreshFetchRequired}</p> : null}
+        {preview.lastError ? <p className="mt-1 text-sm text-red-700">{preview.lastError}</p> : null}
         <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Stat label={t.giniProcessedProducts} value={`${preview.processedCount || 0} / ${preview.totalCount || 0}`} />
           <Stat label={t.giniElapsedTime} value={formatElapsed(preview.elapsedMs)} />
-          <Stat label={t.giniEstimatedRemaining} value={formatElapsed(preview.estimatedRemainingMs)} />
+          <Stat label={t.giniEstimatedRemaining} value={preview.estimatedRemainingMs ? formatElapsed(preview.estimatedRemainingMs) : "—"} />
           <Stat label={t.giniChangedProducts} value={preview.changedCount || 0} />
           <Stat label={t.giniReadyCreateSimple} value={counts.READY_TO_CREATE_SIMPLE || 0} />
           <Stat label={t.giniReadyUpdateSimple} value={counts.READY_TO_UPDATE_SIMPLE || 0} />
-          <Stat label={t.giniReadyCreateColor} value={counts.READY_TO_CREATE_COLOR_VARIANTS || 0} />
-          <Stat label={t.giniReadyUpdateColor} value={counts.READY_TO_UPDATE_COLOR_VARIANTS || 0} />
-          <Stat label={t.giniReadyCreateSize} value={counts.READY_TO_CREATE_SIZE_VARIANTS || 0} />
-          <Stat label={t.giniReadyUpdateSize} value={counts.READY_TO_UPDATE_SIZE_VARIANTS || 0} />
-          <Stat label={t.giniReadyCreateColorSize} value={counts.READY_TO_CREATE_COLOR_SIZE_VARIANTS || 0} />
-          <Stat label={t.giniReadyUpdateColorSize} value={counts.READY_TO_UPDATE_COLOR_SIZE_VARIANTS || 0} />
           <Stat label={t.giniZeroStockCount} value={preview.zeroStockCount || 0} />
           <Stat label={t.giniBlocked} value={counts.BLOCKED || 0} />
-          <Stat label={t.giniRemoteRequired} value={counts.REMOTE_VERIFICATION_REQUIRED || 0} />
           <Stat label={t.giniUpToDate} value={counts.UP_TO_DATE || 0} />
-          <Stat label={t.giniLocallyUnchanged} value={counts.LOCALLY_UNCHANGED || 0} />
           <Stat label={t.giniUnsupportedOps} value={counts.UNSUPPORTED_OPERATION || 0} />
-          <Stat label={t.giniFailedEvaluations} value={preview.failedEvaluations || 0} />
         </div>
         <p className="mt-3 text-sm text-brown/55">
-          {t.giniMissingCollectionMappings}: {preview.blockerCounts?.missing_collection_mapping || 0} · {t.giniUnapprovedVariantSkus}:{" "}
-          {preview.blockerCounts?.unapproved_variant_sku || 0}
+          {t.giniBatchLimit}: {campaignStatus?.batchLimit ?? status?.batchLimit ?? "—"} · {t.giniWriteConcurrency}: {campaignStatus?.concurrency || 1}
         </p>
-        <p className="mt-1 text-sm text-brown/55">
-          {t.giniBatchLimit}: {status?.batchLimit ?? "—"} · {t.giniChangedSyncBatchHint}
-        </p>
-        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <Stat label={t.giniRemainingEligible} value={batchProgress.remainingEligible || 0} />
-          <Stat label={t.giniVerifiedChangedProducts} value={batchProgress.verifiedCount || 0} />
-          <Stat label={t.giniCompletedBatches} value={batchProgress.completedBatches || 0} />
-          <Stat label={t.giniDeferredByBatchLimit} value={Math.max(0, (batchProgress.remainingEligible || 0) - (batchProgress.nextBatchSize || 0))} />
-        </div>
       </section>
 
-      {showExecutionPreview ? (
+      {campaign.id ? (
         <section className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5">
           <p className="text-[11px] font-semibold tracking-[0.2em] text-tan uppercase">{t.giniChangedSyncSummary}</p>
-          {confirmationConsumed ? <p className="mt-2 text-sm font-semibold text-brown">{t.giniConfirmationConsumed}</p> : null}
+          <p className="mt-2 text-sm font-semibold text-brown">
+            {t.giniChangedSync}: {campaignStatusLabel(t, campaign.status)}
+          </p>
           <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <Stat label={t.giniProductsToCreate} value={summary?.productsToCreate ?? job.createCount} />
-            <Stat label={t.giniProductsToUpdate} value={summary?.productsToUpdate ?? job.updateCount} />
-            <Stat label={t.giniVariantParents} value={summary?.variantParents ?? job.variantParentCount} />
-            <Stat label={t.giniChangedChildVariants} value={summary?.changedChildVariants ?? job.variantChildCount} />
-            <Stat label={t.giniZeroStockCount} value={summary?.zeroStockProducts} />
-            <Stat label={t.giniZeroCommission} value={summary?.productsWithoutPricingRules ?? job.zeroCommissionCount} />
-            <Stat label={t.giniBlocked} value={summary?.blockedProducts ?? job.blockedCount} />
-            <Stat label={t.giniDeferredByBatchLimit} value={summary?.deferredByBatchLimit} />
+            <Stat label={t.giniTotalApproved} value={summary.totalApproved ?? campaign.approvedCount} />
+            <Stat label={t.giniProductsToCreate} value={summary.productsToCreate ?? campaign.approvedCreateCount} />
+            <Stat label={t.giniProductsToUpdate} value={summary.productsToUpdate ?? campaign.approvedUpdateCount} />
+            <Stat label={t.giniBlockedUnsupported} value={summary.blockedAndUnsupported || 0} />
+            <Stat label={t.giniUpToDate} value={summary.alreadyUpToDate || 0} />
+            <Stat label={t.giniZeroStockCount} value={summary.zeroStockProducts ?? campaign.zeroStockCount} />
+            <Stat label={t.giniZeroCommission} value={summary.zeroCommissionProducts ?? campaign.zeroCommissionCount} />
+            <Stat label={t.giniPreviouslyVerifiedExclusions} value={summary.previouslyVerifiedExclusions ?? campaign.excludedCount} />
+            <Stat label={t.giniBatchLimit} value={summary.batchLimit ?? campaign.batchLimit} />
+            <Stat label={t.giniWriteConcurrency} value={summary.writeConcurrency || 1} />
           </div>
           <p className="mt-3 text-sm text-brown/55">{t.giniNoLiveWritesUntilConfirm}</p>
-          <div className="mt-4 overflow-x-auto">
-            <table className="min-w-full text-left text-sm text-brown">
-              <thead>
-                <tr className="text-[11px] uppercase tracking-wide text-brown/45">
-                  <th className="px-3 py-2">SKU</th>
-                  <th className="px-3 py-2">{t.giniColAction || t.giniAllActions}</th>
-                  <th className="px-3 py-2">{t.giniBeforeAfterPrice}</th>
-                  <th className="px-3 py-2">{t.giniBeforeAfterStock}</th>
-                  <th className="px-3 py-2">{t.giniVisibilityPolicy || "Visibility"}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {previewRows.map((row) => (
-                  <tr key={row.brownstoreProductId || row.sku} className="border-t border-brown/5">
-                    <td className="px-3 py-2">{row.sku || "—"}</td>
-                    <td className="px-3 py-2">{actionLabel(t, row.requestedAction || row.proposedAction)}</td>
-                    <td className="px-3 py-2">
-                      {row.currentPrice ?? "—"} → {row.approvedPrice ?? row.proposedPrice ?? "—"}
-                    </td>
-                    <td className="px-3 py-2">
-                      {row.currentStock ?? "—"} → {row.approvedStock ?? row.proposedStock ?? "—"}
-                    </td>
-                    <td className="px-3 py-2">{visibilityTransition(t, row)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
           {showConfirm ? (
             <>
               <label className="mt-4 flex items-start gap-2 text-sm text-brown">
@@ -370,22 +279,30 @@ export default function GiniChangedSync({ t }) {
                 <input type="checkbox" checked={ackUnsupported} onChange={(event) => setAckUnsupported(event.target.checked)} />
                 {t.giniAcknowledgeUnsupported}
               </label>
+              {zeroCommissionRequired ? (
+                <label className="mt-2 flex items-start gap-2 text-sm text-brown">
+                  <input type="checkbox" checked={ackZeroCommission} onChange={(event) => setAckZeroCommission(event.target.checked)} />
+                  {t.giniAcknowledgeZeroCommission}
+                </label>
+              ) : null}
               <button
                 type="button"
                 className={`${BUTTON} mt-4`}
-                disabled={busy || confirming || !ackVisibility || !ackUnsupported || prepared.backup?.ok === false}
+                disabled={busy || confirming || !ackVisibility || !ackUnsupported || (zeroCommissionRequired && !ackZeroCommission)}
                 onClick={() => {
-                  if (busy || confirming || !prepared?.confirmationToken) return;
+                  if (busy || confirming) return;
                   setConfirming(true);
                   run(async () => {
-                    await api.confirmGiniChangedSync({
-                      jobId: prepared.job.id,
-                      confirmationToken: prepared.confirmationToken,
+                    await api.confirmGiniChangedSyncCampaign({
+                      campaignId: campaign.id,
                       confirm: true,
                       acknowledgeVisibility: true,
-                      acknowledgeNoUnsupported: true,
+                      acknowledgeUnsupported: true,
+                      acknowledgeZeroCommission: zeroCommissionRequired,
                     });
-                    rememberPrepared(prepared ? { ...prepared, confirmationConsumed: true, confirmationToken: "" } : prepared);
+                    if (executionEnabled) {
+                      await api.startGiniChangedSyncCampaign({ campaignId: campaign.id });
+                    }
                   }).finally(() => setConfirming(false));
                 }}
               >
@@ -393,72 +310,165 @@ export default function GiniChangedSync({ t }) {
               </button>
             </>
           ) : null}
+          {campaign.status === "confirmed" && !executionEnabled ? (
+            <p className="mt-3 text-sm text-brown/55">{t.giniCampaignConfirmedAwaitingApproval}</p>
+          ) : null}
+          {controls.start ? (
+            <button
+              type="button"
+              className={`${BUTTON} mt-4`}
+              disabled={busy}
+              onClick={() => run(() => api.startGiniChangedSyncCampaign({ campaignId: campaign.id }))}
+            >
+              {t.giniStartChangedSync}
+            </button>
+          ) : null}
         </section>
       ) : null}
 
-      {job?.id ? (
+      {campaign.id ? (
         <section className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5">
           <p className="text-sm font-semibold text-brown">
-            {t.giniChangedSync}: {jobStatusLabel(t, job.status)}
+            {t.giniChangedSync}: {campaignStatusLabel(t, campaign.status)}
           </p>
           <p className="mt-2 text-sm text-brown/55">
-            {job.currentSku || "—"} · {t.giniProgress}: {job.percentage || 0}% · {t.giniElapsedTime}: {formatElapsed(job.totalDurationMs ?? job.elapsedMs)} · {t.giniLastActivity}: {formatWhen(job.lastActivityAt)}
+            {t.giniProgress}: {campaignProgressPercentage(campaign)}% · {t.giniCurrentInternalBatch}: {campaign.currentBatchJobId || "—"} ·{" "}
+            {t.giniElapsedTime}: {formatElapsed(campaign.elapsedMs)} · {t.giniEstimatedRemaining}: {campaignEtaLabel(campaign, formatElapsed)} ·{" "}
+            {t.giniLastActivity}: {formatWhen(campaign.lastActivityAt)}
           </p>
+          {campaign.lastError ? <p className="mt-2 text-sm text-red-700">{campaign.lastError}</p> : null}
+          {campaign.pauseReason ? <p className="mt-1 text-sm text-brown/55">{t.giniPauseReason}: {campaign.pauseReason}</p> : null}
+          {resumeBlockedMessage(t, campaign.resumeBlockedReason) ? (
+            <p className="mt-1 text-sm text-red-700">{resumeBlockedMessage(t, campaign.resumeBlockedReason)}</p>
+          ) : null}
           <div className="mt-3 flex flex-wrap gap-2">
-            <button type="button" className={GHOST} disabled={busy || !syncRunning} onClick={() => run(() => api.pauseGiniChangedSync())}>
+            <button type="button" className={GHOST} disabled={busy || !controls.pause} onClick={() => run(() => api.pauseGiniChangedSyncCampaign())}>
               {t.giniPauseSync}
             </button>
             <button
               type="button"
               className={GHOST}
-              disabled={busy || !["paused", "interrupted"].includes(job.status)}
-              onClick={() => run(() => api.resumeGiniChangedSync())}
+              disabled={busy || !controls.resume}
+              onClick={() => run(() => api.resumeGiniChangedSyncCampaign({ campaignId: campaign.id }))}
             >
               {t.giniResumeSync}
             </button>
             <button
               type="button"
               className={GHOST}
-              disabled={busy || ["completed", "cancelled", "idle"].includes(job.status)}
-              onClick={() => run(() => api.cancelGiniChangedSync())}
+              disabled={busy || !controls.cancel}
+              onClick={() => setCancelling(true)}
             >
               {t.giniCancelSync}
             </button>
+            <button
+              type="button"
+              className={GHOST}
+              disabled={busy || !controls.recover}
+              onClick={() =>
+                run(() => api.recoverGiniChangedSyncCampaign({ campaignId: campaign.id, confirm: true, approveRecovery: true }))
+              }
+            >
+              {t.giniRecoverCampaign}
+            </button>
+            <button
+              type="button"
+              className={GHOST}
+              disabled={busy || !controls.reconcile}
+              onClick={() => run(() => api.reconcileGiniChangedSyncCampaign({ campaignId: campaign.id, confirm: true }))}
+            >
+              {t.giniReconcileReads}
+            </button>
+            <button
+              type="button"
+              className={GHOST}
+              disabled={busy || !campaign.id}
+              onClick={() => run(() => api.downloadGiniChangedSyncCampaignCsv({ campaignId: campaign.id }))}
+            >
+              {t.giniExportCampaign}
+            </button>
           </div>
+          {cancelling ? (
+            <div className="mt-4 rounded-2xl bg-cream p-4">
+              <p className="text-sm text-brown">{t.giniCancelCampaignConfirm}</p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className={BUTTON}
+                  disabled={busy}
+                  onClick={() =>
+                    run(async () => {
+                      if (["preparing", "prepared"].includes(campaign.status)) {
+                        await api.cancelGiniChangedSyncCampaignPreparation();
+                      } else {
+                        await api.cancelGiniChangedSyncCampaign({ campaignId: campaign.id });
+                      }
+                      setCancelling(false);
+                    })
+                  }
+                >
+                  {t.giniConfirmCancelCampaign}
+                </button>
+                <button type="button" className={GHOST} disabled={busy} onClick={() => setCancelling(false)}>
+                  {t.giniKeepCampaign}
+                </button>
+              </div>
+            </div>
+          ) : null}
           <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            {summaryCards.map(([label, value]) => (
+            {progressCards.map(([label, value]) => (
               <Stat key={label} label={label} value={value} />
             ))}
           </div>
           <div className="mt-5 overflow-x-auto">
-            <table className="min-w-full text-left text-sm text-brown">
+            <table className="min-w-full text-start text-sm text-brown">
               <thead>
                 <tr className="text-[11px] uppercase tracking-wide text-brown/45">
                   <th className="px-3 py-2">SKU</th>
                   <th className="px-3 py-2">{t.giniApprovedOperation}</th>
                   <th className="px-3 py-2">{t.giniCompletedResult}</th>
                   <th className="px-3 py-2">{t.giniPrimaryBlocker}</th>
+                  <th className="px-3 py-2">{t.giniVisibilityPolicy}</th>
                 </tr>
               </thead>
               <tbody>
-                {items.length ? (
-                  items.map((row) => (
+                {campaignItems.length ? (
+                  campaignItems.map((row) => (
                     <tr key={row.id} className="border-t border-brown/5">
                       <td className="px-3 py-2">{row.sku || "—"}</td>
                       <td className="px-3 py-2">{actionLabel(t, row.requestedAction)}</td>
-                      <td className="px-3 py-2">{completedResultLabel(t, row)}</td>
-                      <td className="px-3 py-2">{codeLabel(t, row.reason || row.errorMessage) || "—"}</td>
+                      <td className="px-3 py-2">{row.status}</td>
+                      <td className="px-3 py-2">{codeLabel(t, row.reason) || "—"}</td>
+                      <td className="px-3 py-2">{visibilityTransition(t, row)}</td>
                     </tr>
                   ))
                 ) : (
                   <tr>
-                    <td className="px-3 py-4 text-brown/55" colSpan={4}>
+                    <td className="px-3 py-4 text-brown/55" colSpan={5}>
                       {t.giniPreviewEmpty}
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
+          </div>
+          <div className="mt-3 flex gap-2">
+            <button
+              type="button"
+              className={GHOST}
+              disabled={busy || campaignPagination.page <= 1}
+              onClick={() => run(() => load(pagination.page || 1, campaignPagination.page - 1))}
+            >
+              ‹
+            </button>
+            <button
+              type="button"
+              className={GHOST}
+              disabled={busy || campaignPagination.page >= campaignPagination.pages}
+              onClick={() => run(() => load(pagination.page || 1, campaignPagination.page + 1))}
+            >
+              ›
+            </button>
           </div>
         </section>
       ) : null}
@@ -490,11 +500,11 @@ export default function GiniChangedSync({ t }) {
             <option value="color_size">{t.giniTypeColorSize}</option>
           </select>
         </div>
-        <button type="button" className={`${GHOST} mt-3`} disabled={busy} onClick={() => run(() => load(1))}>
+        <button type="button" className={`${GHOST} mt-3`} disabled={busy} onClick={() => run(() => load(1, campaignPagination.page || 1))}>
           {t.giniRefreshPreview}
         </button>
         <div className="mt-4 overflow-x-auto">
-          <table className="min-w-full text-left text-sm text-brown">
+          <table className="min-w-full text-start text-sm text-brown">
             <thead>
               <tr className="text-[11px] uppercase tracking-wide text-brown/45">
                 <th className="px-3 py-2">SKU</th>
@@ -549,7 +559,7 @@ export default function GiniChangedSync({ t }) {
             type="button"
             className={GHOST}
             disabled={busy || pagination.page <= 1}
-            onClick={() => run(() => load(pagination.page - 1))}
+            onClick={() => run(() => load(pagination.page - 1, campaignPagination.page || 1))}
           >
             ‹
           </button>
@@ -557,7 +567,7 @@ export default function GiniChangedSync({ t }) {
             type="button"
             className={GHOST}
             disabled={busy || pagination.page >= pagination.pages}
-            onClick={() => run(() => load(pagination.page + 1))}
+            onClick={() => run(() => load(pagination.page + 1, campaignPagination.page || 1))}
           >
             ›
           </button>

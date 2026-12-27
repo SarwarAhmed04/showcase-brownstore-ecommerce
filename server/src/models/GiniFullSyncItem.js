@@ -21,6 +21,8 @@ const giniFullSyncItemSchema = new mongoose.Schema(
     merchantId: { type: String, required: true, index: true },
     jobId: { type: String, required: true, index: true },
     previewJobId: { type: String, default: "" },
+    campaignId: { type: String, default: "", index: true },
+    campaignItemId: { type: String, default: "" },
     previewResultId: { type: String, default: "" },
     brownstoreProductId: { type: String, required: true },
     ibsherId: { type: String, default: "" },
@@ -71,5 +73,6 @@ giniFullSyncItemSchema.index({ merchantId: 1, jobId: 1, brownstoreProductId: 1 }
 giniFullSyncItemSchema.index({ merchantId: 1, jobId: 1, status: 1 });
 giniFullSyncItemSchema.index({ merchantId: 1, jobId: 1, skuNormalized: 1 });
 giniFullSyncItemSchema.index({ merchantId: 1, brownstoreProductId: 1, status: 1 });
+giniFullSyncItemSchema.index({ merchantId: 1, previewJobId: 1, brownstoreProductId: 1, status: 1 });
 
 export const GiniFullSyncItem = mongoose.model("GiniFullSyncItem", giniFullSyncItemSchema);
