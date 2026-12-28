@@ -14,6 +14,10 @@ export function isGiniProductionExecutionFlagEnabled() {
   return process.env.GINI_CAMPAIGN_EXECUTION_ENABLED === "1";
 }
 
+export function isGiniCreatePilotFlagEnabled() {
+  return process.env.GINI_CAMPAIGN_CREATE_PILOT_ENABLED === "1";
+}
+
 export function isIsolatedGiniTestHarness() {
   return process.env.NODE_TEST_CONTEXT != null;
 }
@@ -53,12 +57,33 @@ export function isLegacyGiniBulkWriteAllowed() {
   return isIsolatedGiniTestExecutionEnabled() && !isGiniRealBulkExecutionEnabled();
 }
 
+export function isGiniCreatePilotAuthorized() {
+  if (isProductionRuntime()) {
+    return isGiniRealBulkExecutionEnabled() && isGiniCreatePilotFlagEnabled();
+  }
+  if (isIsolatedGiniTestExecutionEnabled()) return true;
+  return isGiniRealBulkExecutionEnabled() && isGiniCreatePilotFlagEnabled();
+}
+
+export function assertGiniCreatePilotAllowed() {
+  if (!isGiniCreatePilotAuthorized()) {
+    fail(
+      "The single-product create pilot stays disabled until GINI_CAMPAIGN_CREATE_PILOT_ENABLED is explicitly approved. Editing an environment file does not change a running process.",
+      403,
+      "create_pilot_not_authorized"
+    );
+  }
+}
+
 export function giniBulkExecutionGateStatus() {
   const productionFlagEnabled = isGiniProductionExecutionFlagEnabled();
   const isolatedTestEnabled = isIsolatedGiniTestExecutionEnabled();
+  const createPilotFlagEnabled = isGiniCreatePilotFlagEnabled();
   return {
     executionEnabled: isGiniBulkExecutionEnabled(),
     productionFlagEnabled,
+    createPilotFlagEnabled,
+    createPilotAuthorized: isGiniCreatePilotAuthorized(),
     isolatedTestEnabled,
     realBulkExecutionEnabled: isGiniRealBulkExecutionEnabled(),
     legacyBulkWritesAllowed: isLegacyGiniBulkWriteAllowed(),

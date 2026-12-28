@@ -91,6 +91,8 @@ export default function GiniChangedSync({ t }) {
   const [ackZeroCommission, setAckZeroCommission] = useState(false);
   const [pilotProductIds, setPilotProductIds] = useState("");
   const [pilotSkus, setPilotSkus] = useState("");
+  const [createPilot, setCreatePilot] = useState(false);
+  const [ackCreatePilot, setAckCreatePilot] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const actionLock = useRef(false);
 
@@ -105,6 +107,7 @@ export default function GiniChangedSync({ t }) {
   const counts = preview.actionCounts || {};
   const executionEnabled = campaignStatus?.executionEnabled === true;
   const productionGateEnabled = campaignStatus?.gate?.productionFlagEnabled === true;
+  const createPilotFlagEnabled = campaignStatus?.gate?.createPilotFlagEnabled === true;
   const controls = campaignControls(campaign, executionEnabled);
   const showConfirm = campaignConfirmVisible(campaign) && !confirming;
   const zeroCommissionRequired = Number(summary.zeroCommissionProducts || campaign.zeroCommissionCount || 0) > 0;
@@ -116,8 +119,9 @@ export default function GiniChangedSync({ t }) {
     !campaignPreparing &&
     !campaignActive &&
     parsedPilotProductIds.length > 0 &&
-    parsedPilotProductIds.length <= 5 &&
+    parsedPilotProductIds.length <= (createPilot ? 1 : 5) &&
     parsedPilotProductIds.length === parsedPilotSkus.length &&
+    (!createPilot || (parsedPilotProductIds.length === 1 && ackCreatePilot)) &&
     !["prepared", "confirmed", "paused", "interrupted", "reconciliation_required"].includes(campaign.status);
   const indexes = campaignStatus?.indexes || {};
   const exclusions = campaignStatus?.operationalExclusions?.products || [];
@@ -223,6 +227,9 @@ export default function GiniChangedSync({ t }) {
         <p className="mt-3 text-sm text-brown/55">
           {t.giniProductionGateStatus}: {productionGateEnabled ? t.giniProductionGateEnabled : t.giniProductionGateDisabled}
         </p>
+        <p className="mt-1 text-sm text-brown/55">
+          {t.giniCreatePilotGateStatus}: {createPilotFlagEnabled ? t.giniProductionGateEnabled : t.giniProductionGateDisabled}
+        </p>
         <p className="mt-1 text-sm text-brown/55">{t.giniEnvRestartRequired}</p>
         {!executionEnabled ? <p className="mt-1 text-sm text-brown/55">{t.giniCampaignExecutionDisabled}</p> : null}
         {indexes.ok === false ? <p className="mt-1 text-sm text-red-700">{t.giniMissingIndexBlocker}</p> : null}
@@ -240,6 +247,23 @@ export default function GiniChangedSync({ t }) {
           </div>
         ) : null}
         {gate.restartRequiredAfterEnvChange ? <p className="sr-only">{t.giniEnvRestartRequired}</p> : null}
+        <label className="mt-4 flex items-start gap-2 text-sm text-brown">
+          <input
+            type="checkbox"
+            checked={createPilot}
+            onChange={(event) => {
+              setCreatePilot(event.target.checked);
+              setAckCreatePilot(false);
+            }}
+          />
+          {t.giniCreatePilotMode}
+        </label>
+        {createPilot ? (
+          <label className="mt-2 flex items-start gap-2 text-sm text-brown">
+            <input type="checkbox" checked={ackCreatePilot} onChange={(event) => setAckCreatePilot(event.target.checked)} />
+            {t.giniAcknowledgeCreatePilot}
+          </label>
+        ) : null}
         <div className="mt-4 grid gap-3 md:grid-cols-2">
           <label className="block text-sm text-brown">
             {t.giniPilotProductIds}
@@ -266,11 +290,20 @@ export default function GiniChangedSync({ t }) {
           disabled={busy || !canPrepareCampaign}
           onClick={() =>
             run(async () => {
-              await api.prepareGiniChangedSyncCampaign({
-                mode: "pilot",
-                productIds: parsedPilotProductIds,
-                skus: parsedPilotSkus,
-              });
+              await api.prepareGiniChangedSyncCampaign(
+                createPilot
+                  ? {
+                      mode: "create_pilot",
+                      productIds: parsedPilotProductIds,
+                      skus: parsedPilotSkus,
+                      acknowledgeCreatePilot: true,
+                    }
+                  : {
+                      mode: "pilot",
+                      productIds: parsedPilotProductIds,
+                      skus: parsedPilotSkus,
+                    }
+              );
               setAckVisibility(false);
               setAckUnsupported(false);
               setAckZeroCommission(false);

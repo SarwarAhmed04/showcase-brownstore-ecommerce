@@ -588,7 +588,7 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
           attempt.verificationResult = readback.ok ? "verified_after_timeout" : readback.reason;
           attempt.finishedAt = new Date();
           await attempt.save();
-          if (readback.ok || readback.pendingImages) {
+          if (readback.ok) {
             await GiniProductIdentity.findOneAndUpdate(
               { merchantId: preview.merchantId, brownstoreProductId: preview.brownstoreProductId },
               {
@@ -658,7 +658,7 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
     claimedPreview.status = attempt.requestStatus;
     await claimedPreview.save();
     preview.status = claimedPreview.status;
-    if (remoteId) {
+    if (remoteId && attempt.requestStatus === "verified_success") {
       await GiniProductIdentity.findOneAndUpdate(
         { merchantId: preview.merchantId, brownstoreProductId: preview.brownstoreProductId },
         {

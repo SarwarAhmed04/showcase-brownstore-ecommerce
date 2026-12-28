@@ -36,6 +36,8 @@ import {
   assertPilotPairBindings,
   assertPreviewFreshForPilot,
   evaluatePilotCandidate,
+  isCreatePilotScope,
+  isFrozenPilotScope,
   isPilotScope,
   resolvePrepareScope,
   snapshotsForPage,
@@ -834,7 +836,7 @@ async function runPreparation(campaignId) {
       const pageProducts = await productsForPage(productIds);
       const protection = await pageProtectionContext(live.merchantId, pageProducts, context);
       const verified = await verifiedIdsForPage(live.merchantId, live.previewJobId, productIds);
-      const snapshots = isPilotScope(live.approvalScope) ? await snapshotsForPage(live.merchantId, productIds) : new Map();
+      const snapshots = isFrozenPilotScope(live.approvalScope) ? await snapshotsForPage(live.merchantId, productIds) : new Map();
       const adoptions = isPilotScope(live.approvalScope) ? await adoptionsForPage(live.merchantId, productIds) : new Map();
 
       let excluded = 0;
@@ -909,6 +911,9 @@ async function runPreparation(campaignId) {
     }
     if (frozen.count !== counts.approvedCount) {
       fail("The campaign manifest is incomplete and cannot be frozen.", 409, "partial_manifest");
+    }
+    if (isCreatePilotScope(preparedCampaign?.approvalScope) && counts.approvedCount !== 1) {
+      fail("The create pilot requires exactly one approved product.", 409, "create_pilot_scope_required");
     }
     if (isPilotScope(preparedCampaign?.approvalScope) && counts.approvedCount > 5) {
       fail("The first production pilot cannot exceed 5 parent products.", 409, "pilot_scope_limit");
@@ -1131,11 +1136,12 @@ export async function prepareGiniChangedSyncCampaign(administrator = {}, input =
   if (active) fail("A Changed Sync campaign is already open for this merchant.", 409, "campaign_exists");
   const { preview, context } = await completedChangedPreview(merchant.merchantId);
   const approvalScope = resolvePrepareScope(input, preview._id);
-  if (isPilotScope(approvalScope)) {
+  if (isFrozenPilotScope(approvalScope)) {
     assertPreviewFreshForPilot(preview);
     await assertPilotPairBindings(merchant.merchantId, approvalScope, {
       previewJobId: String(preview._id),
       requirePreview: true,
+      liveRemoteCheck: isCreatePilotScope(approvalScope),
     });
   }
   const batchLimit = await loadBatchLimit(merchant.merchantId);
@@ -1171,6 +1177,14 @@ export async function resumeGiniChangedSyncCampaignPreparation(administrator = {
   if (campaign.manifestFrozen) fail("A frozen campaign manifest cannot be resumed for preparation.", 409, "manifest_frozen");
   const { preview, context } = await completedChangedPreview(merchant.merchantId);
   assertCampaignStampsCurrent(campaign, preview, context);
+  if (isFrozenPilotScope(campaign.approvalScope)) {
+    assertPreviewFreshForPilot(preview);
+    await assertPilotPairBindings(merchant.merchantId, campaign.approvalScope, {
+      previewJobId: String(preview._id),
+      requirePreview: true,
+      liveRemoteCheck: isCreatePilotScope(campaign.approvalScope),
+    });
+  }
   campaign.status = "preparing";
   campaign.cancelRequested = false;
   campaign.lastError = "";
@@ -1228,9 +1242,9 @@ export async function confirmGiniChangedSyncCampaign(input = {}, administrator =
   }
   const { preview, context } = await completedChangedPreview(merchant.merchantId);
   assertCampaignStampsCurrent(campaign, preview, context);
-  if (isPilotScope(campaign.approvalScope)) {
+  if (isFrozenPilotScope(campaign.approvalScope)) {
     assertPreviewFreshForPilot(preview);
-    await assertFrozenPilotScope(campaign);
+    await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });
   }
   const frozen = await freezeManifest(campaign._id);
   if (frozen.fingerprint !== campaign.manifestFingerprint || frozen.count !== campaign.approvedCount) {
