@@ -1,7 +1,9 @@
+import crypto from "node:crypto";
 import mongoose from "mongoose";
 
 const giniSyncOnePreviewSchema = new mongoose.Schema(
   {
+    token: { type: String, unique: true },
     merchantId: { type: String, required: true, index: true },
     brownstoreProductId: { type: String, required: true, index: true },
     remoteProductId: { type: String, default: "" },
@@ -24,5 +26,15 @@ const giniSyncOnePreviewSchema = new mongoose.Schema(
 );
 
 giniSyncOnePreviewSchema.index({ merchantId: 1, brownstoreProductId: 1, createdAt: -1 });
+
+export function createGiniSyncOnePreviewToken() {
+  return crypto.randomBytes(24).toString("base64url");
+}
+
+giniSyncOnePreviewSchema.pre("validate", function assignPreviewToken() {
+  if (!String(this.token || "").trim()) {
+    this.token = createGiniSyncOnePreviewToken();
+  }
+});
 
 export const GiniSyncOnePreview = mongoose.model("GiniSyncOnePreview", giniSyncOnePreviewSchema);

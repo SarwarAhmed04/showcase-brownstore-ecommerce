@@ -27,7 +27,10 @@ import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./gini
 import { BACKUP_ADMIN_STEPS, evaluateGiniBackupPreflight, recordGiniBackupEvidence } from "./giniBackupEvidence.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
-import { markGiniSnapshotAttemptPending, recordVerifiedGiniSnapshot } from "./giniSyncSnapshot.js";
+import {
+  markGiniSnapshotAttemptPendingIfWriteAttempted,
+  recordVerifiedGiniSnapshot,
+} from "./giniSyncSnapshot.js";
 import { persistIdentityIfSafe } from "./giniVerifiedPersistence.js";
 import { adoptedRemoteEvidenceChanged, latestAdoptedBaseline } from "./giniBaselineAdoption.js";
 import {
@@ -1621,7 +1624,7 @@ async function processItem(job, item, merchant, administrator) {
         { _id: item._id },
         { $set: { status: checked.status, reason: checked.reason, errorMessage: checked.reason, finishedAt: new Date() } }
       );
-      await markGiniSnapshotAttemptPending({
+      await markGiniSnapshotAttemptPendingIfWriteAttempted({
         merchantId: merchant.merchantId,
         productId: item.brownstoreProductId,
         sku: item.sku,
@@ -1708,7 +1711,7 @@ async function processItem(job, item, merchant, administrator) {
         context,
       });
     } else {
-      await markGiniSnapshotAttemptPending({
+      await markGiniSnapshotAttemptPendingIfWriteAttempted({
         merchantId: merchant.merchantId,
         productId: item.brownstoreProductId,
         sku: item.sku,
@@ -1768,7 +1771,7 @@ async function processItem(job, item, merchant, administrator) {
       }
     );
     await GiniFullSyncJob.updateOne({ _id: job._id }, { $inc: { failedRequests: 1 } });
-    await markGiniSnapshotAttemptPending({
+    await markGiniSnapshotAttemptPendingIfWriteAttempted({
       merchantId: merchant.merchantId,
       productId: item.brownstoreProductId,
       sku: item.sku,

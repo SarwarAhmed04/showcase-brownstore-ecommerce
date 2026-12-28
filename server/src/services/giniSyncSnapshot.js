@@ -18,6 +18,8 @@ export async function recordVerifiedGiniSnapshot({
   context = {},
 } = {}) {
   if (!merchantId || !local?.brownstoreProductId) return null;
+  const verifiedRemoteId = String(remoteGiniId || local.remoteGiniId || "").trim();
+  if (!verifiedRemoteId) return null;
   const fingerprint = outboundFingerprint(local, context);
   const now = new Date();
   return GiniSyncSnapshot.findOneAndUpdate(
@@ -28,7 +30,7 @@ export async function recordVerifiedGiniSnapshot({
         brownstoreProductId: String(local.brownstoreProductId),
         ibsherId: String(local.ibsherId || ""),
         sku: String(local.sku || ""),
-        giniProductId: String(remoteGiniId || local.remoteGiniId || ""),
+        giniProductId: verifiedRemoteId,
         productType: String(local.productType || "simple"),
         outboundFingerprint: fingerprint,
         proposedPrice: local.proposedPrice ?? null,
@@ -70,7 +72,23 @@ export async function markGiniSnapshotAttemptPending({
         lastJobId: String(jobId || ""),
         lastAttemptId: String(attemptId || ""),
       },
+      $setOnInsert: {
+        giniProductId: "",
+      },
     },
     { upsert: true, new: true }
   );
+}
+
+export async function markGiniSnapshotAttemptPendingIfWriteAttempted({
+  merchantId,
+  productId,
+  sku = "",
+  jobId = "",
+  attemptId = "",
+} = {}) {
+  if (!String(attemptId || "").trim()) {
+    return GiniSyncSnapshot.findOne({ merchantId, brownstoreProductId: String(productId) }).lean();
+  }
+  return markGiniSnapshotAttemptPending({ merchantId, productId, sku, jobId, attemptId });
 }
