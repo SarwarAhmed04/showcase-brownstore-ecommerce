@@ -625,7 +625,10 @@ export async function getGiniFullSyncPreviewStatus() {
   const job = await latestJob(merchant.merchantId);
   if (!job) return publicJob(null, { merchantId: merchant.merchantId });
   const counts = await recount(String(job._id), merchant.merchantId);
-  return publicJob({ ...job, ...counts }, { merchantId: merchant.merchantId });
+  return publicJob(
+    { ...job, ...counts, stale: Boolean(job.stale) || Boolean(counts.stale) },
+    { merchantId: merchant.merchantId }
+  );
 }
 
 export async function startGiniFullSyncPreview(scopeInput = {}, administrator = {}) {

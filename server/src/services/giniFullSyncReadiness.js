@@ -1241,13 +1241,15 @@ export function currentFreshness(product, context, previous = {}) {
   const mappingFresh =
     previous.vendorMappingRevision === next.vendorMappingRevision ||
     previous.vendorMappingRevision === context.legacyMappingRevisionStamp;
-  const collectionStillValid = previewCollectionValidity(product, context).eligible;
+  // Collection eligibility is a blocker, not a freshness signal. An already
+  // unmapped collection must stay BLOCKED without marking the preview stale.
+  // Genuine mapping, taxonomy, source, or commission drift is detected by the
+  // revision stamps and source fingerprint above.
   const stale =
     previous.sourceFingerprint !== next.sourceFingerprint ||
     previous.effectiveSku !== next.effectiveSku ||
     !mappingFresh ||
-    previous.commissionRuleState !== next.commissionRuleState ||
-    !collectionStillValid;
+    previous.commissionRuleState !== next.commissionRuleState;
   return { freshness: next, stale };
 }
 

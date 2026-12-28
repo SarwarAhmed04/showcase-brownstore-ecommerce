@@ -58,6 +58,49 @@ export function campaignControls(campaign = {}, executionEnabled = false) {
   };
 }
 
+export function prepareCampaignBlockedReason({
+  preview = {},
+  campaign = {},
+  previewRunning = false,
+  campaignPreparing = false,
+  campaignActive = false,
+  parsedPilotProductIds = [],
+  parsedPilotSkus = [],
+  createPilot = false,
+  ackCreatePilot = false,
+} = {}) {
+  if (preview.status !== "completed" || preview.complete !== true) return "preview_incomplete";
+  if (preview.stale === true) return "stale_preview";
+  if (previewRunning) return "preview_running";
+  if (campaignPreparing) return "campaign_preparing";
+  if (campaignActive) return "campaign_active";
+  if (["prepared", "confirmed", "paused", "interrupted", "reconciliation_required"].includes(campaign.status)) {
+    return "campaign_open";
+  }
+  if (!parsedPilotProductIds.length || !parsedPilotSkus.length) return "pilot_scope_required";
+  if (parsedPilotProductIds.length !== parsedPilotSkus.length) return "pilot_scope_mismatch";
+  if (createPilot && parsedPilotProductIds.length !== 1) return "create_pilot_one_product";
+  if (!createPilot && parsedPilotProductIds.length > 5) return "pilot_scope_limit";
+  if (createPilot && parsedPilotSkus.length !== 1) return "create_pilot_one_product";
+  if (createPilot && ackCreatePilot !== true) return "create_pilot_ack_required";
+  return "";
+}
+
+export function prepareCampaignBlockedMessage(t, reason) {
+  if (reason === "preview_incomplete") return t.giniPrepareBlockedPreviewIncomplete;
+  if (reason === "stale_preview") return t.giniPrepareBlockedStalePreview;
+  if (reason === "preview_running") return t.giniPrepareBlockedPreviewRunning;
+  if (reason === "campaign_preparing") return t.giniPrepareBlockedCampaignPreparing;
+  if (reason === "campaign_active") return t.giniPrepareBlockedCampaignActive;
+  if (reason === "campaign_open") return t.giniPrepareBlockedCampaignOpen;
+  if (reason === "pilot_scope_required") return t.giniPrepareBlockedPilotScope;
+  if (reason === "pilot_scope_mismatch") return t.giniPrepareBlockedPilotMismatch;
+  if (reason === "create_pilot_one_product") return t.giniPrepareBlockedCreatePilotOne;
+  if (reason === "pilot_scope_limit") return t.giniPrepareBlockedPilotLimit;
+  if (reason === "create_pilot_ack_required") return t.giniPrepareBlockedCreatePilotAck;
+  return "";
+}
+
 export function resumeBlockedMessage(t, reason) {
   if (reason === "reconciliation_required") return t.giniResumeBlockedUncertain;
   if (reason === "rate_limit_cooldown") return t.giniResumeBlockedCooldown;

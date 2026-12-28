@@ -722,7 +722,8 @@ async function runRemoteVerification(job, context, credentials) {
 
 async function finishPreview(jobId, merchantId, status, stage, complete) {
   const counts = await recount(jobId, merchantId);
-  const total = (await GiniFullSyncPreviewJob.findById(jobId).lean())?.totalCount || 0;
+  const current = await GiniFullSyncPreviewJob.findById(jobId).lean();
+  const total = current?.totalCount || 0;
   await touchJob(jobId, {
     status,
     stage,
@@ -735,7 +736,7 @@ async function finishPreview(jobId, merchantId, status, stage, complete) {
     failedEvaluations: counts.failedEvaluations,
     actionCounts: counts.actionCounts,
     blockerCounts: counts.blockerCounts,
-    stale: counts.stale,
+    stale: Boolean(current?.stale) || counts.stale,
     changedCount: counts.changedCount,
     newCount: counts.newCount,
     locallyUnchangedCount: counts.locallyUnchangedCount,
@@ -955,7 +956,15 @@ export async function getGiniChangedPreviewStatus() {
       : snapshot.consistencyReasons || [];
     overlay.lastError = job.lastError || snapshot.lastError || "";
   }
-  return publicJob({ ...job, ...counts, ...overlay }, { merchantId: merchant.merchantId });
+  return publicJob(
+    {
+      ...job,
+      ...counts,
+      ...overlay,
+      stale: Boolean(job.stale) || Boolean(counts.stale),
+    },
+    { merchantId: merchant.merchantId }
+  );
 }
 
 export async function startGiniChangedPreview(administrator = {}) {

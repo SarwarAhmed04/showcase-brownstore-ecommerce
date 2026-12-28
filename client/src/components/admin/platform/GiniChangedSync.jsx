@@ -7,6 +7,8 @@ import {
   campaignEtaLabel,
   campaignProgressPercentage,
   campaignStatusLabel,
+  prepareCampaignBlockedMessage,
+  prepareCampaignBlockedReason,
   resumeBlockedMessage,
 } from "../../../lib/giniChangedSyncDisplay";
 
@@ -104,6 +106,19 @@ export default function GiniChangedSync({ t }) {
   const previewReady = preview.status === "completed" && preview.complete === true && preview.stale !== true;
   const campaignPreparing = campaign.status === "preparing";
   const campaignActive = ["queued", "running", "pausing"].includes(campaign.status);
+  const parsedPilotProductIds = pilotProductIds.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
+  const parsedPilotSkus = pilotSkus.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
+  const prepareBlockedReason = prepareCampaignBlockedReason({
+    preview,
+    campaign,
+    previewRunning,
+    campaignPreparing,
+    campaignActive,
+    parsedPilotProductIds,
+    parsedPilotSkus,
+    createPilot,
+    ackCreatePilot,
+  });
   const counts = preview.actionCounts || {};
   const executionEnabled = campaignStatus?.executionEnabled === true;
   const productionGateEnabled = campaignStatus?.gate?.productionFlagEnabled === true;
@@ -111,18 +126,7 @@ export default function GiniChangedSync({ t }) {
   const controls = campaignControls(campaign, executionEnabled);
   const showConfirm = campaignConfirmVisible(campaign) && !confirming;
   const zeroCommissionRequired = Number(summary.zeroCommissionProducts || campaign.zeroCommissionCount || 0) > 0;
-  const parsedPilotProductIds = pilotProductIds.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
-  const parsedPilotSkus = pilotSkus.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
-  const canPrepareCampaign =
-    previewReady &&
-    !previewRunning &&
-    !campaignPreparing &&
-    !campaignActive &&
-    parsedPilotProductIds.length > 0 &&
-    parsedPilotProductIds.length <= (createPilot ? 1 : 5) &&
-    parsedPilotProductIds.length === parsedPilotSkus.length &&
-    (!createPilot || (parsedPilotProductIds.length === 1 && ackCreatePilot)) &&
-    !["prepared", "confirmed", "paused", "interrupted", "reconciliation_required"].includes(campaign.status);
+  const canPrepareCampaign = previewReady && !prepareBlockedReason;
   const indexes = campaignStatus?.indexes || {};
   const exclusions = campaignStatus?.operationalExclusions?.products || [];
   const gate = campaignStatus?.gate || {};
@@ -312,6 +316,10 @@ export default function GiniChangedSync({ t }) {
         >
           {t.giniPrepareCampaign}
         </button>
+        {prepareBlockedReason ? (
+          <p className="mt-2 text-sm text-brown/70">{prepareCampaignBlockedMessage(t, prepareBlockedReason)}</p>
+        ) : null}
+        {preview.stale === true ? <p className="mt-2 text-sm font-semibold text-amber-800">{t.giniPreviewStale}</p> : null}
         <p className="mt-4 text-sm font-semibold text-brown">
           {t.giniPreviewStage}: {previewStageLabel(t, preview)}
         </p>
