@@ -56,6 +56,8 @@ import {
   waitForGiniChangedCampaignExecution,
 } from "./services/giniChangedSyncCampaignExecution.js";
 import { resetGiniProductWriteLocks } from "./services/giniProductWriteLock.js";
+import { resetPreviewContextCache } from "./services/giniFullSyncReadiness.js";
+import { invalidateLiveVendorMappingContext } from "./services/giniVendorMapping.js";
 import { resetGiniSyncOneLocks } from "./services/giniSyncOne.js";
 import { setGiniImageFetch } from "./utils/giniImageDownload.js";
 import { setGiniImageIntegrityFetch } from "./utils/giniImageIntegrity.js";
@@ -288,7 +290,7 @@ async function prepareCampaign() {
   assert.equal(prepared.status, 202);
   await waitForGiniChangedCampaignPreparation();
   const status = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
-  assert.equal(status.json.campaign.status, "prepared");
+  assert.equal(status.json.campaign.status, "prepared", status.json.campaign.lastError || JSON.stringify(status.json.campaign));
   return status.json;
 }
 
@@ -364,6 +366,8 @@ describe("Gini Phase 14E bulk Changed Sync UI and integration", { concurrency: 1
     setGiniChangedCampaignExecutionGate(null);
     setGiniFullSyncSleep(async () => {});
     setGiniRetrySleep(async () => {});
+    resetPreviewContextCache();
+    invalidateLiveVendorMappingContext();
     resetGiniSyncOneLocks();
     await resetGiniProductWriteLocks();
     setGiniFetch(null);

@@ -1229,6 +1229,16 @@ async function revalidateItem(item, merchant, credentials, context) {
   if (freshness.stale) {
     return { ok: false, status: "requires_revalidation", reason: "stale_source_or_mapping", localValidationMs, remoteVerificationMs };
   }
+  const scopedEvidence = item.verificationEvidence || {};
+  if (scopedEvidence.scopedPilot === true) {
+    const { scopedMappingStamp } = await import("./giniScopedPilotRevalidation.js");
+    if (scopedMappingStamp(product, context) !== scopedEvidence.scopedMappingStamp) {
+      return { ok: false, status: "requires_revalidation", reason: "scoped_mapping_changed", localValidationMs, remoteVerificationMs };
+    }
+    if (scopedEvidence.commissionRevisionStamp && context.commissionRevisionStamp !== scopedEvidence.commissionRevisionStamp) {
+      return { ok: false, status: "requires_revalidation", reason: "commission_changed", localValidationMs, remoteVerificationMs };
+    }
+  }
   const adoptedEvidence = item.verificationEvidence || {};
   if (adoptedEvidence.identityOnlyBaseline || adoptedEvidence.baselineAdoptionId) {
     const adoption = adoptedEvidence.baselineAdoptionId

@@ -264,6 +264,13 @@ export function assertPreviewFreshForPilot(preview) {
   }
 }
 
+export function assertPreviewUsableForScopedPilot(preview) {
+  if (!preview) fail("Run a completed Changed Preview before preparing a Changed Sync campaign.", 409, "preview_missing");
+  if (!(preview.status === "completed" || preview.complete === true)) {
+    fail("The Changed Preview is incomplete. Incomplete results cannot prepare a campaign.", 409, "preview_incomplete");
+  }
+}
+
 export async function snapshotsForPage(merchantId, productIds) {
   if (!productIds.length) return new Map();
   const rows = await GiniSyncSnapshot.find({
@@ -387,20 +394,8 @@ async function assertCreatePilotPairBindings(
         }).lean()
       : null;
     if (!row) fail("An approved pilot product is missing from the completed Changed Preview.", 409, "pilot_product_missing");
-    if (String(row.proposedAction || "") !== "READY_TO_CREATE_SIMPLE") {
-      fail("The create pilot allows one simple-product creation only.", 409, "create_pilot_creates_only");
-    }
-    if (String(row.productType || "simple") !== "simple") {
-      fail("The create pilot allows one simple-product creation only.", 409, "create_pilot_creates_only");
-    }
     if (normalizeGiniSku(row.sku) !== pair.skuNormalized) {
       fail("Each approved BrownStore product ID must match its actual approved normalized outbound SKU.", 409, "pilot_pair_mismatch");
-    }
-    if (row.remoteGiniId || row.remoteComplete !== true) {
-      fail("The create pilot requires a completed preview that confirms the remote SKU is absent.", 409, "sku_not_absent");
-    }
-    if (row.proposedPrice == null || row.proposedStock == null || !Number.isFinite(Number(row.proposedPrice)) || !Number.isFinite(Number(row.proposedStock))) {
-      fail("The create pilot requires valid approved price and stock values.", 409, "invalid_approved_values");
     }
   }
   if (liveRemoteCheck) {
@@ -482,9 +477,6 @@ export async function assertPilotPairBindings(
           }).lean()
         : null;
       if (!row) fail("An approved pilot product is missing from the completed Changed Preview.", 409, "pilot_product_missing");
-      if (String(row.proposedAction || "") !== "READY_TO_UPDATE_SIMPLE") {
-        fail("The first production pilot allows simple existing-product updates only.", 409, "pilot_updates_only");
-      }
       if (normalizeGiniSku(row.sku) !== pair.skuNormalized) {
         fail("Each approved BrownStore product ID must match its actual approved normalized outbound SKU.", 409, "pilot_pair_mismatch");
       }

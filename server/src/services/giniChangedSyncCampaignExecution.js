@@ -16,11 +16,9 @@ import {
   waitForGiniFullSyncWorker,
 } from "./giniFullSync.js";
 import {
-  assertCampaignStampsCurrent,
-  completedChangedPreview,
+  assertCampaignAuthorizationCurrent,
   freezeManifest,
   getGiniChangedSyncCampaignStatus,
-  loadBoundedStampContext,
   recountCampaign,
 } from "./giniChangedSyncCampaign.js";
 import { HARD_MAX_BATCH_LIMIT, normalizeBatchLimit } from "../utils/giniBatchLimits.js";
@@ -32,7 +30,7 @@ import {
   isGiniChangedCampaignExecutionEnabled,
 } from "./giniBulkExecutionGate.js";
 import { assertGiniSafetyIndexes } from "./giniSafetyIndexes.js";
-import { assertFrozenPilotScope, assertPreviewFreshForPilot, isCreatePilotScope, isFrozenPilotScope } from "./giniCampaignPilotScope.js";
+import { assertFrozenPilotScope, isCreatePilotScope, isFrozenPilotScope } from "./giniCampaignPilotScope.js";
 import { assertGiniCreatePilotAllowed } from "./giniBulkExecutionGate.js";
 
 export { isGiniChangedCampaignExecutionEnabled };
@@ -246,10 +244,8 @@ async function assertResumeGuards(campaign, merchant) {
     fail("Internal campaign batches cannot exceed 10 parents.", 409, "batch_limit");
   }
   if (Number(config?.concurrency || 1) !== 1) fail("Write concurrency must remain 1.", 409, "invalid_concurrency");
-  const { preview, context } = await completedChangedPreview(merchant.merchantId);
-  assertCampaignStampsCurrent(campaign, preview, context);
+  await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
   if (isCreatePilotScope(campaign.approvalScope)) assertGiniCreatePilotAllowed();
-  if (isFrozenPilotScope(campaign.approvalScope)) assertPreviewFreshForPilot(preview);
   await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });
   await assertGiniSafetyIndexes();
   const confirmation = await GiniChangedSyncCampaignConfirmation.findOne({
@@ -660,14 +656,9 @@ async function runCampaignExecution(campaignId) {
         return;
       }
 
-      const preview = await completedChangedPreview(live.merchantId).catch((err) => {
-        throw err;
-      });
-      const context = await loadBoundedStampContext(live.merchantId);
       try {
-        assertCampaignStampsCurrent(live, preview.preview, context);
+        await assertCampaignAuthorizationCurrent(live, live.merchantId);
         if (isCreatePilotScope(live.approvalScope)) assertGiniCreatePilotAllowed();
-        if (isFrozenPilotScope(live.approvalScope)) assertPreviewFreshForPilot(preview.preview);
         await assertFrozenPilotScope(live, { liveRemoteCheck: isCreatePilotScope(live.approvalScope) });
       } catch (err) {
         await GiniChangedSyncCampaign.updateOne(
@@ -844,10 +835,8 @@ export async function startGiniChangedSyncCampaignExecution(input = {}, administ
     fail("Only a confirmed frozen campaign can start execution.", 409, "not_confirmed");
   }
   if (Number(campaign.frozenConcurrency || 1) !== 1) fail("Write concurrency must remain 1.", 409, "invalid_concurrency");
-  const { preview, context } = await completedChangedPreview(merchant.merchantId);
-  assertCampaignStampsCurrent(campaign, preview, context);
+  await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
   if (isCreatePilotScope(campaign.approvalScope)) assertGiniCreatePilotAllowed();
-  if (isFrozenPilotScope(campaign.approvalScope)) assertPreviewFreshForPilot(preview);
   await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });
   await assertGiniSafetyIndexes();
   const confirmation = await GiniChangedSyncCampaignConfirmation.findOne({

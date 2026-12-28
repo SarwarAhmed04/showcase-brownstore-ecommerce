@@ -589,15 +589,24 @@ describe("Gini Phase 15B production gate and controlled pilot", { concurrency: 1
     assert.equal(freshConfirmed.status, 200, JSON.stringify(freshConfirmed.json));
 
     await GiniFullSyncPreviewJob.updateMany({}, { $set: { finishedAt: new Date(Date.now() - 3 * 60 * 60 * 1000) } });
+    await Product.updateOne({ _id: product._id }, { $set: { price: 123000 } });
     const stale = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/start", {
       body: { campaignId: freshPrepared.campaign.id },
     });
     assert.equal(stale.status, 409);
-    await GiniFullSyncPreviewJob.updateMany({}, { $set: { finishedAt: new Date(), stale: false } });
+    await Product.updateOne({ _id: product._id }, { $set: { price: 100000 } });
+    await GiniChangedSyncCampaign.deleteMany({});
+    await GiniChangedSyncCampaignItem.deleteMany({});
+    await GiniChangedSyncCampaignSku.deleteMany({});
+    await GiniChangedSyncCampaignConfirmation.deleteMany({});
+    await runChangedPreview();
+    const ratePrepared = await preparePilot(product);
+    const rateConfirmed = await confirmCampaign(ratePrepared.campaign.id);
+    assert.equal(rateConfirmed.status, 200, JSON.stringify(rateConfirmed.json));
 
     writeMode = "rate_limited";
     const started = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/start", {
-      body: { campaignId: freshPrepared.campaign.id },
+      body: { campaignId: ratePrepared.campaign.id },
     });
     assert.equal(started.status, 202, JSON.stringify(started.json));
     await waitForGiniChangedCampaignExecution();
@@ -609,15 +618,15 @@ describe("Gini Phase 15B production gate and controlled pilot", { concurrency: 1
     assert.equal(new Date(paused.json.campaign.rateLimitCooldownUntil).getTime() > Date.now() + 1000, true);
     writeMode = "ok";
     await GiniChangedSyncCampaign.updateOne(
-      { _id: freshPrepared.campaign.id },
+      { _id: ratePrepared.campaign.id },
       { $set: { status: "paused", rateLimitCooldownUntil: new Date(Date.now() + 20000) } }
     );
     const cooldownResume = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/resume", {
-      body: { campaignId: freshPrepared.campaign.id },
+      body: { campaignId: ratePrepared.campaign.id },
     });
     assert.equal(cooldownResume.status, 409);
     const writesBeforeRestart = writes.length;
-    await GiniChangedSyncCampaign.updateOne({ _id: freshPrepared.campaign.id }, { $set: { status: "running" } });
+    await GiniChangedSyncCampaign.updateOne({ _id: ratePrepared.campaign.id }, { $set: { status: "running" } });
     await markInterruptedGiniFullSyncs();
     await markInterruptedGiniChangedSyncCampaigns();
     const interrupted = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
@@ -625,11 +634,11 @@ describe("Gini Phase 15B production gate and controlled pilot", { concurrency: 1
     assert.equal(writes.length, writesBeforeRestart);
 
     const cancelled = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/cancel", {
-      body: { campaignId: freshPrepared.campaign.id },
+      body: { campaignId: ratePrepared.campaign.id },
     });
     assert.equal([200, 202].includes(cancelled.status), true, JSON.stringify(cancelled.json));
     const restartAfterCancel = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/resume", {
-      body: { campaignId: freshPrepared.campaign.id },
+      body: { campaignId: ratePrepared.campaign.id },
     });
     assert.equal(restartAfterCancel.status, 409);
 

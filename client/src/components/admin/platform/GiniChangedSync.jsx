@@ -103,11 +103,13 @@ export default function GiniChangedSync({ t }) {
   const summary = campaignStatus?.confirmationSummary || {};
   const previewRunning = ["preparing", "running"].includes(preview.status);
   const previewResumable = ["paused", "interrupted", "failed"].includes(preview.status) && preview.complete !== true;
-  const previewReady = preview.status === "completed" && preview.complete === true && preview.stale !== true;
+  const previewComplete = preview.status === "completed" && preview.complete === true;
   const campaignPreparing = campaign.status === "preparing";
   const campaignActive = ["queued", "running", "pausing"].includes(campaign.status);
   const parsedPilotProductIds = pilotProductIds.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
   const parsedPilotSkus = pilotSkus.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
+  const scopedPilotSelected = parsedPilotProductIds.length > 0 && parsedPilotSkus.length > 0;
+  const previewReady = previewComplete && (preview.stale !== true || scopedPilotSelected);
   const prepareBlockedReason = prepareCampaignBlockedReason({
     preview,
     campaign,
@@ -372,6 +374,31 @@ export default function GiniChangedSync({ t }) {
           <p className="mt-1 text-sm text-brown/55">
             {t.giniApprovedPilotSkus}: {(campaign.approvalScope?.skus || []).join(", ") || "—"}
           </p>
+          {campaign.scopedRevalidation?.pairs?.length ? (
+            <div className="mt-4 rounded-3xl bg-cream p-4 text-sm text-brown">
+              <p className="font-semibold">{t.giniScopedRevalidationTitle}</p>
+              <p className="mt-1 text-brown/70">{t.giniScopedRevalidationHint}</p>
+              {campaign.scopedRevalidation.pairs.map((pair) => (
+                <div key={pair.productId} className="mt-3 space-y-1">
+                  <p>
+                    {pair.sku} · {pair.productId}
+                  </p>
+                  <p>
+                    {t.giniScopedOperation}: {pair.operation}
+                  </p>
+                  <p>
+                    {t.giniScopedPrice}: {pair.approvedPrice} · {t.giniScopedStock}: {pair.approvedStock}
+                  </p>
+                  <p className="break-all">
+                    {t.giniScopedFingerprint}: {pair.sourceFingerprint}
+                  </p>
+                  <p className="break-all">
+                    {t.giniScopedMappingStamp}: {pair.scopedMappingStamp}
+                  </p>
+                </div>
+              ))}
+            </div>
+          ) : null}
           {showConfirm ? (
             <>
               <label className="mt-4 flex items-start gap-2 text-sm text-brown">

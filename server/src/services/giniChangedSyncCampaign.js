@@ -34,14 +34,22 @@ import { isAnyOperationallyExcludedSku, isOperationallyExcludedSku, publicOperat
 import {
   assertFrozenPilotScope,
   assertPilotPairBindings,
-  assertPreviewFreshForPilot,
+  assertPreviewUsableForScopedPilot,
   evaluatePilotCandidate,
   isCreatePilotScope,
   isFrozenPilotScope,
   isPilotScope,
   resolvePrepareScope,
   snapshotsForPage,
+  wantsCreatePilotScope,
+  wantsPilotScope,
 } from "./giniCampaignPilotScope.js";
+import {
+  assertScopedPilotEvidenceCurrent,
+  candidateChangedPreview,
+  publicScopedEvidence,
+  revalidateScopedPilot,
+} from "./giniScopedPilotRevalidation.js";
 import { adoptionsForPage } from "./giniBaselineAdoption.js";
 
 const PAGE_SIZE = 100;
@@ -201,6 +209,8 @@ function publicCampaign(campaign, extras = {}) {
     mappingRevisionStamp: campaign.mappingRevisionStamp || "",
     commissionRevisionStamp: campaign.commissionRevisionStamp || "",
     mappingDocumentStamp: campaign.mappingDocumentStamp || "",
+    scopedRevalidation: publicScopedEvidence(campaign.scopedRevalidation),
+    scopedEvidenceFingerprint: campaign.scopedEvidenceFingerprint || "",
     batchLimit: campaign.batchLimit || DEFAULT_BATCH_LIMIT,
     frozenConcurrency: 1,
     approvedCount: campaign.approvedCount || 0,
@@ -386,6 +396,37 @@ export async function completedChangedPreview(merchantId) {
   }
   await assertLivePreviewStamp(merchantId, job);
   return { preview: job, context };
+}
+
+export async function assertCampaignAuthorizationCurrent(campaign, merchantId) {
+  const context = await loadBoundedStampContext(merchantId);
+  if (isFrozenPilotScope(campaign.approvalScope)) {
+    const preview = await candidateChangedPreview(merchantId);
+    assertPreviewUsableForScopedPilot(preview);
+    if (String(preview._id) !== String(campaign.previewJobId)) {
+      fail("This campaign belongs to a previous Changed Preview.", 409, "stale_preview");
+    }
+    if (campaign.commissionRevisionStamp && campaign.commissionRevisionStamp !== context.commissionRevisionStamp) {
+      fail("Commission changed during campaign preparation.", 409, "stale_preview");
+    }
+    if (campaign.mappingDocumentStamp && campaign.mappingDocumentStamp !== context.mappingDocumentStamp) {
+      fail("Mapping changed during campaign preparation.", 409, "stale_preview");
+    }
+    const { GiniChangedSyncCampaignItem } = await import("../models/GiniChangedSyncCampaignItem.js");
+    const items = await GiniChangedSyncCampaignItem.find({ campaignId: String(campaign._id) })
+      .select("status")
+      .lean();
+    const postWrite = items.length > 0 && items.every((item) => item.status === "verified");
+    await assertScopedPilotEvidenceCurrent(campaign, {
+      mappingDocumentStamp: context.mappingDocumentStamp,
+      liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) && !postWrite,
+      postCreate: postWrite,
+    });
+    return { preview, context, scoped: true };
+  }
+  const { preview } = await completedChangedPreview(merchantId);
+  assertCampaignStampsCurrent(campaign, preview, context);
+  return { preview, context, scoped: false };
 }
 
 export function assertCampaignStampsCurrent(campaign, preview, context) {
@@ -788,12 +829,141 @@ function evaluateCandidate(row, { product, identity, snapshot, adoption, verifie
   return { include: true, item };
 }
 
+async function prepareScopedPilotCampaign(campaignId) {
+  const live = await GiniChangedSyncCampaign.findById(campaignId).lean();
+  if (!live) return;
+  const context = await loadBoundedStampContext(live.merchantId);
+  const scoped = await revalidateScopedPilot({
+    merchantId: live.merchantId,
+    scope: live.approvalScope,
+    previewJobId: live.previewJobId,
+    mappingDocumentStamp: context.mappingDocumentStamp,
+  });
+  const pendingItems = [];
+  for (const pair of scoped.livePairs) {
+    const freshRow = {
+      ...pair.local,
+      ...pair.remote,
+      _id: pair.previewResultId,
+      brownstoreProductId: pair.productId,
+      sku: pair.sku,
+      sourceFingerprint: pair.sourceFingerprint,
+      outboundFingerprint: pair.outboundFingerprint,
+      proposedPrice: pair.approvedPrice,
+      proposedStock: pair.approvedStock,
+      proposedAction: pair.operation,
+      freshness: {
+        ...(pair.local.freshness || {}),
+        sourceFingerprint: pair.sourceFingerprint,
+        effectiveSku: pair.sku,
+        vendorMappingRevision: pair.scopedMappingStamp,
+        commissionRuleState: pair.commissionRevisionStamp,
+      },
+      stale: false,
+    };
+    const snapshots = isFrozenPilotScope(live.approvalScope) ? await snapshotsForPage(live.merchantId, [pair.productId]) : new Map();
+    const adoptions = isPilotScope(live.approvalScope) ? await adoptionsForPage(live.merchantId, [pair.productId]) : new Map();
+    const pageProducts = await productsForPage([pair.productId]);
+    const protection = await pageProtectionContext(live.merchantId, pageProducts, context);
+    const decision = evaluateCandidate(freshRow, {
+      product: protection.productsById.get(pair.productId) || pair.product,
+      identity: protection.identitiesByProduct.get(pair.productId) || null,
+      snapshot: snapshots.get(pair.productId) || null,
+      adoption: adoptions.get(pair.productId) || null,
+      verified: false,
+      context: protection,
+      campaign: {
+        ...live,
+        mappingRevisionStamp: pair.scopedMappingStamp,
+        commissionRevisionStamp: pair.commissionRevisionStamp,
+      },
+    });
+    if (!decision.include) {
+      fail("The selected pilot product is not eligible for the approved scoped operation.", 409, decision.reason || "scoped_pilot_ineligible");
+    }
+    decision.item.mappingRevisionStamp = pair.scopedMappingStamp;
+    decision.item.commissionRevisionStamp = pair.commissionRevisionStamp;
+    decision.item.verificationEvidence = {
+      ...(decision.item.verificationEvidence || {}),
+      scopedPilot: true,
+      scopedMappingStamp: pair.scopedMappingStamp,
+      commissionRevisionStamp: pair.commissionRevisionStamp,
+      mappingDocumentStamp: context.mappingDocumentStamp,
+      sourceFingerprint: pair.sourceFingerprint,
+    };
+    decision.item.payloadFingerprint = payloadFingerprint(decision.item);
+    pendingItems.push({
+      merchantId: live.merchantId,
+      campaignId: String(live._id),
+      previewJobId: live.previewJobId,
+      ...decision.item,
+    });
+  }
+  if (pendingItems.length) {
+    await GiniChangedSyncCampaignItem.insertMany(pendingItems, { ordered: true });
+    await reserveSkusForPage(live, pendingItems);
+  }
+  const created = pendingItems.filter((item) => String(item.requestedAction || "").startsWith("READY_TO_CREATE")).length;
+  const updated = pendingItems.filter((item) => String(item.requestedAction || "").startsWith("READY_TO_UPDATE")).length;
+  await GiniChangedSyncCampaign.updateOne(
+    { _id: campaignId },
+    {
+      $set: {
+        heartbeatAt: new Date(),
+        lastActivityAt: new Date(),
+        mappingRevisionStamp: scoped.evidence.pairs[0]?.scopedMappingStamp || live.mappingRevisionStamp,
+        commissionRevisionStamp: scoped.evidence.commissionRevisionStamp,
+        mappingDocumentStamp: context.mappingDocumentStamp,
+        scopedRevalidation: scoped.evidence,
+        scopedEvidenceFingerprint: scoped.evidence.evidenceFingerprint,
+        scannedEligibleCount: pendingItems.length,
+        excludedCount: 0,
+        approvedCount: pendingItems.length,
+        approvedCreateCount: created,
+        approvedUpdateCount: updated,
+        zeroStockCount: pendingItems.filter((item) => Number(item.approvedStock) === 0).length,
+        zeroCommissionCount: pendingItems.filter((item) => Number(item.commissionPercentage || 0) === 0).length,
+        pendingCount: pendingItems.length,
+        remainingCount: pendingItems.length,
+      },
+    }
+  );
+}
+
 async function runPreparation(campaignId) {
   const campaign = await GiniChangedSyncCampaign.findById(campaignId);
   if (!campaign) return;
   preparationStats = emptyPreparationStats();
   try {
     await touchCampaign(campaignId, { status: "preparing", lastError: "" });
+    if (isFrozenPilotScope(campaign.approvalScope)) {
+      await prepareScopedPilotCampaign(campaignId);
+      const frozen = await freezeManifest(campaignId);
+      const counts = await recountCampaign(campaignId);
+      const preparedCampaign = await GiniChangedSyncCampaign.findById(campaignId).lean();
+      if (!counts?.approvedCount) {
+        fail("The current Changed Preview has no eligible changed products.", 409, "no_eligible_products");
+      }
+      if (frozen.count !== counts.approvedCount) {
+        fail("The campaign manifest is incomplete and cannot be frozen.", 409, "partial_manifest");
+      }
+      if (isCreatePilotScope(preparedCampaign?.approvalScope) && counts.approvedCount !== 1) {
+        fail("The create pilot requires exactly one approved product.", 409, "create_pilot_scope_required");
+      }
+      if (isPilotScope(preparedCampaign?.approvalScope) && counts.approvedCount > 5) {
+        fail("The first production pilot cannot exceed 5 parent products.", 409, "pilot_scope_limit");
+      }
+      await touchCampaign(campaignId, {
+        status: "prepared",
+        manifestFrozen: true,
+        manifestFingerprint: frozen.fingerprint,
+        scopeFingerprint: preparedCampaign?.approvalScope?.scopeFingerprint || "",
+        finishedAt: new Date(),
+        lastError: "",
+        preparationStats: { ...preparationStats, pageSize: PAGE_SIZE, hardMaxBatchLimit: HARD_MAX_BATCH_LIMIT },
+      });
+      return;
+    }
     while (true) {
       const live = await GiniChangedSyncCampaign.findById(campaignId).lean();
       if (!live) return;
@@ -1134,14 +1304,23 @@ export async function prepareGiniChangedSyncCampaign(administrator = {}, input =
     status: { $in: OPEN_CAMPAIGN_STATUSES },
   }).lean();
   if (active) fail("A Changed Sync campaign is already open for this merchant.", 409, "campaign_exists");
-  const { preview, context } = await completedChangedPreview(merchant.merchantId);
+  const scopedPilot = wantsCreatePilotScope(input) || wantsPilotScope(input);
+  const preview = scopedPilot ? await candidateChangedPreview(merchant.merchantId) : (await completedChangedPreview(merchant.merchantId)).preview;
+  if (scopedPilot) assertPreviewUsableForScopedPilot(preview);
+  const context = await loadBoundedStampContext(merchant.merchantId);
   const approvalScope = resolvePrepareScope(input, preview._id);
   if (isFrozenPilotScope(approvalScope)) {
-    assertPreviewFreshForPilot(preview);
+    assertPreviewUsableForScopedPilot(preview);
     await assertPilotPairBindings(merchant.merchantId, approvalScope, {
       previewJobId: String(preview._id),
       requirePreview: true,
       liveRemoteCheck: isCreatePilotScope(approvalScope),
+    });
+    await revalidateScopedPilot({
+      merchantId: merchant.merchantId,
+      scope: approvalScope,
+      previewJobId: String(preview._id),
+      mappingDocumentStamp: context.mappingDocumentStamp,
     });
   }
   const batchLimit = await loadBatchLimit(merchant.merchantId);
@@ -1153,7 +1332,7 @@ export async function prepareGiniChangedSyncCampaign(administrator = {}, input =
     approvalScope,
     scopeFingerprint: approvalScope.scopeFingerprint || "",
     mappingRevisionStamp: preview.mappingRevisionStamp || "",
-    commissionRevisionStamp: preview.commissionRevisionStamp || context.commissionRevisionStamp,
+    commissionRevisionStamp: context.commissionRevisionStamp,
     mappingDocumentStamp: context.mappingDocumentStamp,
     batchLimit,
     frozenConcurrency: 1,
@@ -1175,15 +1354,16 @@ export async function resumeGiniChangedSyncCampaignPreparation(administrator = {
   }).sort({ createdAt: -1 });
   if (!campaign) fail("There is no interrupted campaign preparation to resume.", 409, "nothing_to_resume");
   if (campaign.manifestFrozen) fail("A frozen campaign manifest cannot be resumed for preparation.", 409, "manifest_frozen");
-  const { preview, context } = await completedChangedPreview(merchant.merchantId);
-  assertCampaignStampsCurrent(campaign, preview, context);
+  const { preview, context } = await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
   if (isFrozenPilotScope(campaign.approvalScope)) {
-    assertPreviewFreshForPilot(preview);
+    assertPreviewUsableForScopedPilot(preview);
     await assertPilotPairBindings(merchant.merchantId, campaign.approvalScope, {
       previewJobId: String(preview._id),
       requirePreview: true,
       liveRemoteCheck: isCreatePilotScope(campaign.approvalScope),
     });
+  } else {
+    assertCampaignStampsCurrent(campaign, preview, context);
   }
   campaign.status = "preparing";
   campaign.cancelRequested = false;
@@ -1240,10 +1420,8 @@ export async function confirmGiniChangedSyncCampaign(input = {}, administrator =
   if (Number(campaign.zeroCommissionCount || 0) > 0 && input.acknowledgeZeroCommission !== true) {
     fail("Zero-commission acknowledgement is required before campaign confirmation.", 400, "zero_commission_ack_required");
   }
-  const { preview, context } = await completedChangedPreview(merchant.merchantId);
-  assertCampaignStampsCurrent(campaign, preview, context);
+  await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
   if (isFrozenPilotScope(campaign.approvalScope)) {
-    assertPreviewFreshForPilot(preview);
     await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });
   }
   const frozen = await freezeManifest(campaign._id);

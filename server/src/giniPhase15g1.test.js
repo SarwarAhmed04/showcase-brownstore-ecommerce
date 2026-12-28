@@ -453,8 +453,12 @@ describe("Gini Phase 15G.1 stale preview classification", { concurrency: 1, time
     const stored = await GiniFullSyncPreviewJob.findById(job._id).lean();
     assert.equal(stored.stale, true);
     const prepare = await prepareCreatePilot(product);
-    assert.equal(prepare.status, 409, JSON.stringify(prepare.json));
-    assert.equal(prepare.json.code, "stale_preview");
+    assert.equal(prepare.status, 202, JSON.stringify(prepare.json));
+    await waitForGiniChangedCampaignPreparation();
+    const campaign = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
+    assert.equal(campaign.json.campaign.status, "prepared", JSON.stringify(campaign.json));
+    const stillStale = await GiniFullSyncPreviewJob.findById(job._id).lean();
+    assert.equal(stillStale.stale, true);
     assert.equal(writes.length, 0);
   });
 
@@ -489,7 +493,24 @@ describe("Gini Phase 15G.1 stale preview classification", { concurrency: 1, time
     assert.equal(commission.status, 200, JSON.stringify(commission.json));
     assert.equal((await previewStatus()).json.stale, true);
     const commissionPrepare = await prepareCreatePilot(product);
-    assert.equal(commissionPrepare.status, 409, JSON.stringify(commissionPrepare.json));
+    assert.equal(commissionPrepare.status, 202, JSON.stringify(commissionPrepare.json));
+    await waitForGiniChangedCampaignPreparation();
+    const commissionCampaign = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
+    assert.equal(commissionCampaign.json.campaign.status, "prepared", JSON.stringify(commissionCampaign.json));
+    await Commission.updateMany({}, { $set: { percentage: 9, updatedAt: new Date() } });
+    const commissionConfirm = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/confirm", {
+      body: {
+        campaignId: commissionCampaign.json.campaign.id,
+        confirm: true,
+        acknowledgeVisibility: true,
+        acknowledgeUnsupported: true,
+        acknowledgeZeroCommission: true,
+      },
+    });
+    assert.equal(commissionConfirm.status, 409, JSON.stringify(commissionConfirm.json));
+    await GiniChangedSyncCampaign.deleteMany({});
+    await GiniChangedSyncCampaignItem.deleteMany({});
+    await GiniChangedSyncCampaignSku.deleteMany({});
 
     await Commission.deleteMany({});
     await runChangedPreview();
@@ -522,8 +543,14 @@ describe("Gini Phase 15G.1 stale preview classification", { concurrency: 1, time
     const productStatus = await previewStatus();
     assert.equal(productStatus.json.stale, true);
     const stalePrepare = await prepareCreatePilot(product);
-    assert.equal(stalePrepare.status, 409, JSON.stringify(stalePrepare.json));
-    assert.equal(stalePrepare.json.code, "stale_preview");
+    assert.equal(stalePrepare.status, 202, JSON.stringify(stalePrepare.json));
+    await waitForGiniChangedCampaignPreparation();
+    const driftedCampaign = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
+    assert.equal(driftedCampaign.json.campaign.status, "prepared", JSON.stringify(driftedCampaign.json));
+    assert.equal(driftedCampaign.json.campaign.scopedRevalidation.pairs[0].approvedPrice !== 100000, true);
+    await GiniChangedSyncCampaign.deleteMany({});
+    await GiniChangedSyncCampaignItem.deleteMany({});
+    await GiniChangedSyncCampaignSku.deleteMany({});
 
     await runChangedPreview();
     await listProducts("&q=DRIFT-1");
@@ -533,7 +560,21 @@ describe("Gini Phase 15G.1 stale preview classification", { concurrency: 1, time
     const mappingStatus = await previewStatus();
     assert.equal(mappingStatus.json.stale, true);
     const mappingPrepare = await prepareCreatePilot(product);
-    assert.equal(mappingPrepare.status, 409, JSON.stringify(mappingPrepare.json));
+    assert.equal(mappingPrepare.status, 202, JSON.stringify(mappingPrepare.json));
+    await waitForGiniChangedCampaignPreparation();
+    const mappingCampaign = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
+    assert.equal(mappingCampaign.json.campaign.status, "prepared", JSON.stringify(mappingCampaign.json));
+    await GiniCollectionMapping.updateOne({ merchantId: "6249", brownCollectionId: "col-1" }, { $inc: { revision: 1 } });
+    const mappingConfirm = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/confirm", {
+      body: {
+        campaignId: mappingCampaign.json.campaign.id,
+        confirm: true,
+        acknowledgeVisibility: true,
+        acknowledgeUnsupported: true,
+        acknowledgeZeroCommission: true,
+      },
+    });
+    assert.equal(mappingConfirm.status, 409, JSON.stringify(mappingConfirm.json));
     assert.equal(writes.length, 0);
   });
 
@@ -589,8 +630,13 @@ describe("Gini Phase 15G.1 stale preview classification", { concurrency: 1, time
     await Product.updateOne({ _id: product._id }, { $set: { price: 71000, updatedAt: new Date() } });
     await listProducts("&q=CREATE-PILOT");
     const stalePilot = await prepareCreatePilot(product);
-    assert.equal(stalePilot.status, 409, JSON.stringify(stalePilot.json));
-    assert.equal(stalePilot.json.code, "stale_preview");
+    assert.equal(stalePilot.status, 202, JSON.stringify(stalePilot.json));
+    await waitForGiniChangedCampaignPreparation();
+    const refreshed = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
+    assert.equal(refreshed.json.campaign.status, "prepared", JSON.stringify(refreshed.json));
+    assert.equal(refreshed.json.campaign.scopedRevalidation.pairs[0].approvedPrice, 71000);
+    const previewAfter = await previewStatus();
+    assert.equal(previewAfter.json.stale, true);
     assert.equal(writes.length, 0);
   });
 
@@ -629,7 +675,7 @@ describe("Gini Phase 15G.1 stale preview classification", { concurrency: 1, time
         createPilot: true,
         ackCreatePilot: true,
       }),
-      "stale_preview"
+      ""
     );
     assert.equal(
       prepareCampaignBlockedMessage(translations.en, "stale_preview"),

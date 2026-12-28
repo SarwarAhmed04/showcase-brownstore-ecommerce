@@ -70,7 +70,8 @@ export function prepareCampaignBlockedReason({
   ackCreatePilot = false,
 } = {}) {
   if (preview.status !== "completed" || preview.complete !== true) return "preview_incomplete";
-  if (preview.stale === true) return "stale_preview";
+  const scopedPilotSelected = parsedPilotProductIds.length > 0 && parsedPilotSkus.length > 0;
+  if (preview.stale === true && !scopedPilotSelected) return "stale_preview";
   if (previewRunning) return "preview_running";
   if (campaignPreparing) return "campaign_preparing";
   if (campaignActive) return "campaign_active";

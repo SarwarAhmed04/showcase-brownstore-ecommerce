@@ -33,6 +33,8 @@ const giniChangedSyncCampaignSchema = new mongoose.Schema(
     mappingRevisionStamp: { type: String, default: "" },
     commissionRevisionStamp: { type: String, default: "" },
     mappingDocumentStamp: { type: String, default: "" },
+    scopedRevalidation: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+    scopedEvidenceFingerprint: { type: String, default: "" },
     batchLimit: { type: Number, default: 5 },
     frozenConcurrency: { type: Number, default: 1 },
     approvedCount: { type: Number, default: 0 },
