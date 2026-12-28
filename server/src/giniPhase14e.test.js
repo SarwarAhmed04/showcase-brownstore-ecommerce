@@ -277,6 +277,25 @@ async function runChangedPreview() {
   await waitForGiniChangedPreviewWorker();
 }
 
+async function seedOwnedRemote(product, remote) {
+  await GiniProductIdentity.create({
+    merchantId: "6249",
+    brownstoreProductId: String(product._id),
+    giniProductId: String(remote.id),
+    sku: product.itemCode,
+  });
+  await GiniSyncSnapshot.create({
+    merchantId: "6249",
+    brownstoreProductId: String(product._id),
+    sku: product.itemCode,
+    giniProductId: String(remote.id),
+    productType: "simple",
+    outboundFingerprint: "old",
+    status: "verified",
+    verifiedAt: new Date(),
+  });
+}
+
 async function recordBackup() {
   const sha256 = crypto.createHash("sha256").update(fs.readFileSync(backupFile)).digest("hex");
   const recorded = await call("POST", "/api/admin/platforms/gini/full-sync/backup", {
@@ -493,8 +512,8 @@ describe("Gini Phase 14E bulk Changed Sync UI and integration", { concurrency: 1
     await connectMerchant();
     await recordBackup();
     await createProduct({ ibsherId: "UI-1", extras: { stock: 0 } });
-    await createProduct({ ibsherId: "UI-2", extras: { stock: 3 } });
-    remoteProducts.push({
+    const ui2 = await createProduct({ ibsherId: "UI-2", extras: { stock: 3 } });
+    const ui2Remote = {
       id: 7101,
       sku: "UI-2",
       name: "UI-2",
@@ -503,7 +522,9 @@ describe("Gini Phase 14E bulk Changed Sync UI and integration", { concurrency: 1
       quantity: 1,
       is_visible: 1,
       variants: [],
-    });
+    };
+    remoteProducts.push(ui2Remote);
+    await seedOwnedRemote(ui2, ui2Remote);
     await mapCollection();
     writes.length = 0;
     await runChangedPreview();
@@ -526,9 +547,10 @@ describe("Gini Phase 14E bulk Changed Sync UI and integration", { concurrency: 1
     await GiniChangedSyncCampaign.updateOne({ _id: prepared.campaign.id }, { $set: { status: "prepared", manifestFrozen: true } });
     await GiniFullSyncPreviewJob.updateOne({ _id: prepared.campaign.previewJobId }, { $set: { stale: true } });
     const stale = await confirmCampaign(prepared.campaign.id);
-    assert.equal(stale.status, 409);
-    await GiniFullSyncPreviewJob.updateOne({ _id: prepared.campaign.previewJobId }, { $set: { stale: false } });
-    const confirmed = await confirmCampaign(prepared.campaign.id);
+    assert.equal(stale.status, 200);
+    const stillStale = await GiniFullSyncPreviewJob.findById(prepared.campaign.previewJobId).lean();
+    assert.equal(stillStale.stale, true);
+    const confirmed = stale;
     assert.equal(confirmed.status, 200);
     assert.equal(confirmed.json.campaign.status, "confirmed");
     assert.equal(confirmed.json.executionStarted, false);

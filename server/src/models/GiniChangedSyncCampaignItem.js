@@ -34,6 +34,7 @@ const giniChangedSyncCampaignItemSchema = new mongoose.Schema(
     commissionPercentage: { type: Number, default: 0 },
     commissionRevisionStamp: { type: String, default: "" },
     mappingRevisionStamp: { type: String, default: "" },
+    mappingDocumentStamp: { type: String, default: "" },
     commissionRule: { type: mongoose.Schema.Types.Mixed, default: null },
     remoteVisibility: { type: mongoose.Schema.Types.Mixed, default: null },
     proposedVisibility: { type: mongoose.Schema.Types.Mixed, default: null },

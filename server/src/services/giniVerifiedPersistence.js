@@ -8,6 +8,28 @@ import {
   loadPreviewContext,
 } from "./giniFullSyncReadiness.js";
 import { recordVerifiedGiniSnapshot } from "./giniSyncSnapshot.js";
+import { rememberLiveIdentity } from "./giniVendorMapping.js";
+import { rememberPreviewIdentity, syncPreviewIdentityStamp } from "./giniFullSyncReadiness.js";
+
+let identityConflictCache = null;
+
+async function identityConflictStamp(merchantId) {
+  const [count, latest] = await Promise.all([
+    GiniProductIdentity.countDocuments({ merchantId }),
+    GiniProductIdentity.findOne({ merchantId }).sort({ updatedAt: -1 }).select("updatedAt").lean(),
+  ]);
+  return `${count}|${latest?.updatedAt ? new Date(latest.updatedAt).toISOString() : ""}`;
+}
+
+async function identitiesForSkuConflict(merchantId) {
+  const stamp = await identityConflictStamp(merchantId);
+  if (identityConflictCache && identityConflictCache.merchantId === String(merchantId) && identityConflictCache.stamp === stamp) {
+    return identityConflictCache.identities;
+  }
+  const identities = await GiniProductIdentity.find({ merchantId }).select("brownstoreProductId giniProductId sku").lean();
+  identityConflictCache = { merchantId: String(merchantId), stamp, identities };
+  return identities;
+}
 
 export async function persistIdentityIfSafe(merchantId, productId, remoteId, sku, attemptId) {
   if (!merchantId || !remoteId || !productId) {
@@ -26,7 +48,7 @@ export async function persistIdentityIfSafe(merchantId, productId, remoteId, sku
   }
   const skuKey = normalizeGiniSku(skuValue);
   if (skuKey) {
-    const identities = await GiniProductIdentity.find({ merchantId }).select("brownstoreProductId giniProductId sku").lean();
+    const identities = await identitiesForSkuConflict(merchantId);
     const conflict = identities.find(
       (row) =>
         normalizeGiniSku(row.sku) === skuKey &&
@@ -49,6 +71,10 @@ export async function persistIdentityIfSafe(merchantId, productId, remoteId, sku
     },
     { upsert: true, new: true }
   );
+  identityConflictCache = null;
+  await rememberLiveIdentity(identity);
+  rememberPreviewIdentity(identity);
+  await syncPreviewIdentityStamp(merchantId);
   return { ok: true, identity };
 }
 

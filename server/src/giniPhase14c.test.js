@@ -254,6 +254,25 @@ async function runChangedPreview() {
   await waitForGiniChangedPreviewWorker();
 }
 
+async function seedOwnedRemote(product, remote) {
+  await GiniProductIdentity.create({
+    merchantId: "6249",
+    brownstoreProductId: String(product._id),
+    giniProductId: String(remote.id),
+    sku: product.itemCode,
+  });
+  await GiniSyncSnapshot.create({
+    merchantId: "6249",
+    brownstoreProductId: String(product._id),
+    sku: product.itemCode,
+    giniProductId: String(remote.id),
+    productType: "simple",
+    outboundFingerprint: "old",
+    status: "verified",
+    verifiedAt: new Date(),
+  });
+}
+
 async function recordBackup() {
   const sha256 = crypto.createHash("sha256").update(fs.readFileSync(backupFile)).digest("hex");
   const recorded = await call("POST", "/api/admin/platforms/gini/full-sync/backup", {
@@ -380,8 +399,8 @@ describe("Gini Phase 14C controlled campaign execution", { concurrency: 1, timeo
       await createProduct({ ibsherId: `NEW-${index}`, extras: { stock: index === 1 ? 0 : 4 } });
     }
     for (let index = 1; index <= 4; index += 1) {
-      await createProduct({ ibsherId: `UPD-${index}`, extras: { stock: 5, price: 100000 } });
-      remoteProducts.push({
+      const product = await createProduct({ ibsherId: `UPD-${index}`, extras: { stock: 5, price: 100000 } });
+      const remote = {
         id: 7000 + index,
         sku: `UPD-${index}`,
         name: `UPD-${index}`,
@@ -390,7 +409,9 @@ describe("Gini Phase 14C controlled campaign execution", { concurrency: 1, timeo
         quantity: 2,
         is_visible: 1,
         variants: [],
-      });
+      };
+      remoteProducts.push(remote);
+      await seedOwnedRemote(product, remote);
     }
     await mapCollection();
     await runChangedPreview();
@@ -447,11 +468,12 @@ describe("Gini Phase 14C controlled campaign execution", { concurrency: 1, timeo
   it("excludes previously verified items and skips already matching remote products", async () => {
     await connectMerchant();
     await recordBackup();
-    await createProduct({ ibsherId: "SKIP-MATCH", extras: { stock: 4, price: 100000 } });
+    const skipMatch = await createProduct({ ibsherId: "SKIP-MATCH", extras: { stock: 4, price: 100000 } });
     await createProduct({ ibsherId: "KEEP-NEW", extras: { stock: 3 } });
     remoteProducts = [
       { id: 8101, sku: "SKIP-MATCH", name: "SKIP-MATCH", description: "Local description", price: 80000, quantity: 1, is_visible: 0, variants: [] },
     ];
+    await seedOwnedRemote(skipMatch, remoteProducts[0]);
     await mapCollection();
     await runChangedPreview();
     const campaign = await prepareAndConfirmCampaign();

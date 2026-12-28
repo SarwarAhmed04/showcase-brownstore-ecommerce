@@ -48,6 +48,7 @@ import {
   skuConflicts,
   vendorEligibility,
 } from "./giniVariantMapping.js";
+import { loadLiveVendorMappingContext } from "./giniVendorMapping.js";
 
 export const PRODUCT_SELECT =
   "_id ibsherId itemCode sku name description price discountPrice ibsherDiscountPrice isActive variants overrides createdBy category subCategory collectionName brand updatedAt";
@@ -274,16 +275,18 @@ async function latestAuditId(merchantId) {
 let previewContextCache = null;
 let previewContextLoads = 0;
 let previewContextHits = 0;
+let previewContextIdentityRefreshes = 0;
 let previewContextCacheEnabled = true;
 
 export function previewContextCacheStats() {
-  return { loads: previewContextLoads, hits: previewContextHits };
+  return { loads: previewContextLoads, hits: previewContextHits, identityRefreshes: previewContextIdentityRefreshes };
 }
 
 export function resetPreviewContextCache() {
   previewContextCache = null;
   previewContextLoads = 0;
   previewContextHits = 0;
+  previewContextIdentityRefreshes = 0;
 }
 
 export function setPreviewContextCacheEnabled(value) {
@@ -343,6 +346,58 @@ async function previewContextStamp(merchantId) {
     category?.refreshedAt ? new Date(category.refreshedAt).toISOString() : "",
     attributes?.refreshedAt ? new Date(attributes.refreshedAt).toISOString() : "",
   ].join("|");
+}
+
+async function previewContextStampParts(merchantId) {
+  const stamp = await previewContextStamp(merchantId);
+  const parts = stamp.split("|");
+  const identityStamp = `${parts[14] || ""}|${parts[15] || ""}`;
+  const baseStamp = [...parts.slice(0, 14), ...parts.slice(16)].join("|");
+  return { stamp, baseStamp, identityStamp };
+}
+
+export async function syncPreviewIdentityStamp(merchantId) {
+  if (!previewContextCache || previewContextCache.merchantId !== String(merchantId || "")) return;
+  const parts = await previewContextStampParts(merchantId);
+  previewContextCache.stamp = parts.stamp;
+  previewContextCache.baseStamp = parts.baseStamp;
+  previewContextCache.identityStamp = parts.identityStamp;
+}
+
+export async function refreshPreviewEligibilityFromLive(merchantId, context) {
+  const live = await loadLiveVendorMappingContext(merchantId);
+  if (!context?.eligibility) return live;
+  context.eligibility.identityBySku = live.identityBySku;
+  context.eligibility.groupsByKey = live.groupsByKey;
+  context.eligibility.vendorByKey = live.vendorByKey;
+  context.eligibility.productsById = live.productsById;
+  context.identityBySku = live.identityBySku || context.identityBySku;
+  return live;
+}
+
+async function refreshPreviewContextIdentities(merchantId, context) {
+  const identities = await GiniProductIdentity.find({ merchantId }).lean();
+  const live = await refreshPreviewEligibilityFromLive(merchantId, context);
+  context.identities = identities;
+  context.identityByProduct = new Map(identities.map((row) => [String(row.brownstoreProductId), row]));
+  context.identityBySku = live.identityBySku || new Map(identities.map((row) => [normalizeGiniSku(row.sku), row]));
+  context.identityByRemoteId = new Map(identities.map((row) => [String(row.giniProductId), row]));
+}
+
+export function rememberPreviewIdentity(identity) {
+  if (!previewContextCache || !identity) return;
+  if (previewContextCache.merchantId !== String(identity.merchantId || "")) return;
+  const context = previewContextCache.context;
+  const plain = identity.toObject ? identity.toObject() : identity;
+  const productId = String(plain.brownstoreProductId || "");
+  context.identities = [...(context.identities || []).filter((row) => String(row.brownstoreProductId) !== productId), plain];
+  context.identityByProduct.set(productId, plain);
+  if (plain.giniProductId) context.identityByRemoteId.set(String(plain.giniProductId), plain);
+  const skuKey = normalizeGiniSku(plain.sku);
+  if (skuKey) {
+    context.identityBySku.set(skuKey, plain);
+    context.eligibility?.identityBySku?.set(skuKey, plain);
+  }
 }
 
 async function loadPreviewContextUncached(merchantId, { liveDuplicateGroups = true } = {}) {
@@ -427,20 +482,28 @@ async function loadPreviewContextUncached(merchantId, { liveDuplicateGroups = tr
 }
 
 export async function loadPreviewContext(merchantId, options = {}) {
-  const stamp = await previewContextStamp(merchantId);
+  const { stamp, baseStamp, identityStamp } = await previewContextStampParts(merchantId);
   if (
     previewContextCacheEnabled &&
     previewContextCache &&
     previewContextCache.merchantId === String(merchantId) &&
-    previewContextCache.stamp === stamp
+    previewContextCache.baseStamp === baseStamp
   ) {
-    previewContextHits += 1;
+    if (previewContextCache.identityStamp !== identityStamp) {
+      previewContextIdentityRefreshes += 1;
+      await refreshPreviewContextIdentities(merchantId, previewContextCache.context);
+      previewContextCache.stamp = stamp;
+      previewContextCache.identityStamp = identityStamp;
+    } else {
+      previewContextHits += 1;
+      await refreshPreviewEligibilityFromLive(merchantId, previewContextCache.context);
+    }
     return previewContextCache.context;
   }
   previewContextLoads += 1;
   const context = await loadPreviewContextUncached(merchantId, options);
   if (previewContextCacheEnabled) {
-    previewContextCache = { merchantId: String(merchantId), stamp, context };
+    previewContextCache = { merchantId: String(merchantId), stamp, baseStamp, identityStamp, context };
   }
   return context;
 }

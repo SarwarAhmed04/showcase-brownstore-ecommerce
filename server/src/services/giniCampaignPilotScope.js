@@ -12,7 +12,13 @@ import {
   isOperationallyExcludedSku,
   operationalExclusionForSku,
 } from "./giniOperationalExclusions.js";
-import { requiresFrozenPilotScope } from "./giniBulkExecutionGate.js";
+import {
+  catalogApprovalScope as buildCatalogApprovalScope,
+  catalogCanaryApprovalScope,
+  isCatalogCampaignScope,
+  wantsCatalogCanaryScope,
+  wantsCatalogScope,
+} from "./giniCatalogCampaignScope.js";
 import { effectiveParentSku } from "../utils/giniSkuGroups.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { withGiniReadRetry } from "../utils/giniRetry.js";
@@ -40,7 +46,7 @@ export function wantsCreatePilotScope(input = {}) {
 }
 
 export function wantsPilotScope(input = {}) {
-  if (wantsCreatePilotScope(input)) return false;
+  if (wantsCreatePilotScope(input) || wantsCatalogCanaryScope(input) || wantsCatalogScope(input)) return false;
   return (
     input.mode === "pilot" ||
     Array.isArray(input.productIds) ||
@@ -49,29 +55,8 @@ export function wantsPilotScope(input = {}) {
   );
 }
 
-export function catalogApprovalScope(previewJobId) {
-  return {
-    mode: "catalog",
-    previewJobId: String(previewJobId),
-    eligibleActions: [
-      "READY_TO_CREATE_SIMPLE",
-      "READY_TO_UPDATE_SIMPLE",
-      "READY_TO_CREATE_COLOR_VARIANTS",
-      "READY_TO_UPDATE_COLOR_VARIANTS",
-      "READY_TO_CREATE_SIZE_VARIANTS",
-      "READY_TO_UPDATE_SIZE_VARIANTS",
-      "READY_TO_CREATE_COLOR_SIZE_VARIANTS",
-      "READY_TO_UPDATE_COLOR_SIZE_VARIANTS",
-    ],
-    excludeBlocked: true,
-    excludeUnsupported: true,
-    excludeStale: true,
-    excludeUnchanged: true,
-    excludeVerifiedForPreview: true,
-    zeroStockEligible: true,
-    visibilityPolicy: "Existing Hidden products remain Hidden. Existing Visible products remain Visible. New products are created Hidden.",
-    unrestrictedLiveExecution: false,
-  };
+export function catalogApprovalScope(previewJobId, extras = {}) {
+  return buildCatalogApprovalScope(previewJobId, extras);
 }
 
 export function pilotPairsFromScope(scope = {}) {
@@ -216,14 +201,17 @@ export function buildCreatePilotApprovalScope(input = {}, previewJobId = "") {
   return scope;
 }
 
-export function resolvePrepareScope(input = {}, previewJobId = "") {
+export function resolvePrepareScope(input = {}, previewJobId = "", extras = {}) {
   if (wantsCreatePilotScope(input)) {
     return buildCreatePilotApprovalScope(input, previewJobId);
   }
-  if (wantsPilotScope(input) || requiresFrozenPilotScope()) {
+  if (wantsCatalogCanaryScope(input)) {
+    return catalogCanaryApprovalScope(previewJobId, extras);
+  }
+  if (wantsPilotScope(input)) {
     return buildPilotApprovalScope(input, previewJobId);
   }
-  return catalogApprovalScope(previewJobId);
+  return catalogApprovalScope(previewJobId, extras);
 }
 
 export function isPilotScope(scope = {}) {
@@ -237,6 +225,8 @@ export function isCreatePilotScope(scope = {}) {
 export function isFrozenPilotScope(scope = {}) {
   return isPilotScope(scope) || isCreatePilotScope(scope);
 }
+
+export { isCatalogCampaignScope };
 
 export function assertPilotScopePairsConsistent(scope = {}) {
   const pairs = pilotPairsFromScope(scope);
@@ -527,8 +517,9 @@ export function evaluatePilotCandidate(row, { product, identity, snapshot, adopt
 
 export async function assertFrozenPilotScope(campaign, { liveRemoteCheck = false } = {}) {
   const scope = campaign?.approvalScope || {};
-  if (requiresFrozenPilotScope() && !isFrozenPilotScope(scope)) {
-    fail("Unrestricted live catalog campaigns stay disabled during the first production pilot.", 409, "unrestricted_campaign_blocked");
+  if (isCatalogCampaignScope(scope)) {
+    const { assertCatalogCampaignScope } = await import("./giniCatalogCampaignScope.js");
+    return assertCatalogCampaignScope(campaign);
   }
   if (!isFrozenPilotScope(scope)) return scope;
   if (scope.scopeFingerprint !== pilotScopeFingerprint(scope)) {

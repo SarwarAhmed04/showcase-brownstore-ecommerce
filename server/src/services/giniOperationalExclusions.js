@@ -70,10 +70,22 @@ export function publicOperationalExclusions() {
   };
 }
 
-export async function findUnresolvedCreateEvidence(merchantId, sku) {
-  const raw = String(sku || "").trim();
-  const key = normalizeGiniSku(raw);
-  if (!merchantId || !key) return null;
+let unresolvedCreateCache = null;
+
+async function loadUnresolvedCreateAttempts(merchantId) {
+  if (unresolvedCreateCache && unresolvedCreateCache.merchantId === String(merchantId)) {
+    return unresolvedCreateCache.attempts;
+  }
+  return GiniSyncOneAttempt.find({
+    merchantId: String(merchantId),
+    operation: { $in: ["create_new", "create_variants"] },
+    requestStatus: { $in: UNRESOLVED_CREATE_STATUSES },
+  })
+    .select("sku requestStatus operation brownstoreProductId")
+    .lean();
+}
+
+export async function primeUnresolvedCreateEvidenceCache(merchantId) {
   const attempts = await GiniSyncOneAttempt.find({
     merchantId: String(merchantId),
     operation: { $in: ["create_new", "create_variants"] },
@@ -81,6 +93,19 @@ export async function findUnresolvedCreateEvidence(merchantId, sku) {
   })
     .select("sku requestStatus operation brownstoreProductId")
     .lean();
+  unresolvedCreateCache = { merchantId: String(merchantId), attempts };
+  return attempts;
+}
+
+export function clearUnresolvedCreateEvidenceCache() {
+  unresolvedCreateCache = null;
+}
+
+export async function findUnresolvedCreateEvidence(merchantId, sku) {
+  const raw = String(sku || "").trim();
+  const key = normalizeGiniSku(raw);
+  if (!merchantId || !key) return null;
+  const attempts = await loadUnresolvedCreateAttempts(merchantId);
   const attempt = attempts.find((row) => normalizeGiniSku(row.sku) === key);
   if (attempt) {
     return {

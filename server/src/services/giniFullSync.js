@@ -44,17 +44,21 @@ import { startGiniLockHeartbeat } from "./giniLockHeartbeat.js";
 import { assertPreviewStampsCurrent } from "./giniPreviewFreshness.js";
 import {
   assertGiniBulkExecutionAllowed,
+  assertGiniCampaignScopeExecutionAllowed,
   assertGiniJobWriteAllowed,
   assertLegacyGiniBulkWriteAllowed,
   giniBulkExecutionGateStatus,
   isGiniBulkExecutionEnabled,
   isLegacyGiniBulkWriteAllowed,
 } from "./giniBulkExecutionGate.js";
+import { GiniChangedSyncCampaign } from "../models/GiniChangedSyncCampaign.js";
 import { assertGiniSafetyIndexes, evaluateGiniSafetyIndexPreflight } from "./giniSafetyIndexes.js";
 import {
+  clearUnresolvedCreateEvidenceCache,
   findUnresolvedCreateEvidence,
   isAnyOperationallyExcludedSku,
   isOperationallyExcludedSku,
+  primeUnresolvedCreateEvidenceCache,
 } from "./giniOperationalExclusions.js";
 
 const CONFIRMATION_TTL_MS = 10 * 60 * 1000;
@@ -108,6 +112,18 @@ function sleep(ms) {
 
 function fail(message, status = 400, code = "") {
   throw new GiniClientError(message, { status, code });
+}
+
+async function assertCampaignJobWriteAllowed(job = {}) {
+  if (String(job.source || "") !== "changed_campaign") {
+    assertGiniJobWriteAllowed(job);
+    return;
+  }
+  assertGiniBulkExecutionAllowed();
+  if (!job.campaignId) fail("Campaign batch execution requires the original campaign confirmation.", 409, "confirmation_required");
+  const campaign = await GiniChangedSyncCampaign.findById(job.campaignId).select("approvalScope").lean();
+  if (!campaign) fail("Changed Sync campaign was not found.", 404, "missing_campaign");
+  assertGiniCampaignScopeExecutionAllowed(campaign.approvalScope || {});
 }
 
 function fingerprintOf(parts) {
@@ -1233,13 +1249,22 @@ async function revalidateItem(item, merchant, credentials, context) {
     return { ok: false, status: "requires_revalidation", reason: "stale_source_or_mapping", localValidationMs, remoteVerificationMs };
   }
   const scopedEvidence = item.verificationEvidence || {};
-  if (scopedEvidence.scopedPilot === true) {
+  if (scopedEvidence.scopedPilot === true || scopedEvidence.catalogCampaign === true) {
     const { scopedMappingStamp } = await import("./giniScopedPilotRevalidation.js");
     if (scopedMappingStamp(product, context) !== scopedEvidence.scopedMappingStamp) {
       return { ok: false, status: "requires_revalidation", reason: "scoped_mapping_changed", localValidationMs, remoteVerificationMs };
     }
     if (scopedEvidence.commissionRevisionStamp && context.commissionRevisionStamp !== scopedEvidence.commissionRevisionStamp) {
       return { ok: false, status: "requires_revalidation", reason: "commission_changed", localValidationMs, remoteVerificationMs };
+    }
+  }
+  if (scopedEvidence.catalogCampaign === true && String(item.requestedAction || "").startsWith("READY_TO_UPDATE")) {
+    const identity = context.identityByProduct?.get(String(item.brownstoreProductId));
+    if (!identity?.giniProductId) {
+      return { ok: false, status: "requires_revalidation", reason: "missing_verified_identity", localValidationMs, remoteVerificationMs };
+    }
+    if (item.remoteGiniId && String(identity.giniProductId) !== String(item.remoteGiniId)) {
+      return { ok: false, status: "requires_revalidation", reason: "identity_mismatch", localValidationMs, remoteVerificationMs };
     }
   }
   const adoptedEvidence = item.verificationEvidence || {};
@@ -1555,7 +1580,7 @@ function mapSyncOneResult(item, executed) {
 }
 
 async function processItem(job, item, merchant, administrator) {
-  assertGiniJobWriteAllowed(job);
+  await assertCampaignJobWriteAllowed(job);
   if (isAnyOperationallyExcludedSku([item.sku, ...(item.variantSkus || [])])) {
     await GiniFullSyncItem.updateOne(
       { _id: item._id },
@@ -1975,7 +2000,8 @@ async function runJob(jobId) {
     const job = await GiniFullSyncJob.findById(jobId);
     if (!job) return;
     merchantId = job.merchantId;
-    assertGiniJobWriteAllowed(job);
+    await assertCampaignJobWriteAllowed(job);
+    await primeUnresolvedCreateEvidenceCache(job.merchantId);
     const merchant = await currentMerchant();
     if (merchant.merchantId !== job.merchantId) fail("Merchant identity changed.", 409, "merchant_mismatch");
     await acquireWorkerLock(merchant.merchantId, String(job._id), workerId);
@@ -2003,7 +2029,7 @@ async function runJob(jobId) {
         return;
       }
       try {
-        assertGiniJobWriteAllowed(live);
+        await assertCampaignJobWriteAllowed(live);
       } catch (err) {
         await touchJob(jobId, { status: "paused", lastError: "Live Gini bulk execution was disabled before the next write." });
         await recountJob(jobId);
@@ -2067,6 +2093,7 @@ async function runJob(jobId) {
       await finishJob(jobId, "failed", sanitizeGiniText(err?.message || "Full Sync failed."));
     }
   } finally {
+    clearUnresolvedCreateEvidenceCache();
     if (merchantId) await releaseWorkerLock(merchantId, workerId);
     worker = null;
     workerMerchantId = "";
@@ -2085,6 +2112,7 @@ export async function resumeAuthorizedGiniFullSyncJob(jobId) {
   const job = await GiniFullSyncJob.findById(jobId);
   if (!job) fail("Full Sync job was not found.", 404, "missing_job");
   if (job.source !== "changed_campaign") fail("This job is not a campaign-authorized batch.", 409, "wrong_source");
+  await assertCampaignJobWriteAllowed(job);
   if (!["paused", "interrupted"].includes(job.status)) fail("This campaign batch is not paused.", 409, "not_paused");
   const uncertain = await GiniFullSyncItem.countDocuments({
     jobId: String(job._id),
@@ -2115,6 +2143,7 @@ export async function startAuthorizedGiniFullSyncJob(jobId) {
   const job = await GiniFullSyncJob.findById(jobId);
   if (!job) fail("Full Sync job was not found.", 404, "missing_job");
   if (job.source !== "changed_campaign") fail("This job is not a campaign-authorized batch.", 409, "wrong_source");
+  await assertCampaignJobWriteAllowed(job);
   if (job.status !== "queued") fail("This campaign batch is not queued for execution.", 409, "not_queued");
   if (!job.campaignId || !job.approvalEvidence?.campaignConfirmationId) {
     fail("Campaign batch execution requires the original campaign confirmation.", 409, "confirmation_required");

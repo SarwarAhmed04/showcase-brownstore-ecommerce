@@ -29,9 +29,15 @@ import { GiniSyncSnapshot } from "./models/GiniSyncSnapshot.js";
 import { GiniChangedSyncCampaign } from "./models/GiniChangedSyncCampaign.js";
 import { GiniChangedSyncCampaignItem } from "./models/GiniChangedSyncCampaignItem.js";
 import { GiniChangedSyncCampaignSku } from "./models/GiniChangedSyncCampaignSku.js";
+import { GiniRemoteCatalogSnapshot } from "./models/GiniRemoteCatalogSnapshot.js";
+import { GiniRemoteCatalogProduct } from "./models/GiniRemoteCatalogProduct.js";
 import { saveGiniConnection, testGiniConnection } from "./services/giniConnection.js";
 import { setGiniFetch } from "./services/giniClient.js";
-import { loadPreviewContext, resetPreviewContextCache, sourceFingerprint } from "./services/giniFullSyncReadiness.js";
+import { loadPreviewContext, previewContextCacheStats, resetPreviewContextCache, sourceFingerprint } from "./services/giniFullSyncReadiness.js";
+import {
+  liveVendorMappingContextStats,
+  resetLiveVendorMappingContextStats,
+} from "./services/giniVendorMapping.js";
 import {
   getGiniChangedCampaignPreparationStats,
   markInterruptedGiniChangedSyncCampaigns,
@@ -240,6 +246,53 @@ async function seedPreview({ products, rowsFor }) {
   });
   const rows = products.map((product, index) => previewRow(product, preview._id, rowsFor ? rowsFor(product, index) : {}));
   if (rows.length) await GiniFullSyncPreviewResult.insertMany(rows, { ordered: false });
+  const remoteRows = rows
+    .filter((row) => String(row.proposedAction || "").startsWith("READY_TO_UPDATE") && row.remoteGiniId)
+    .map((row) => ({
+      merchantId: "6249",
+      snapshotId: "",
+      previewJobId: String(preview._id),
+      giniProductId: String(row.remoteGiniId),
+      sku: row.sku,
+      skuNormalized: row.skuNormalized,
+      price: row.remotePrice ?? 10,
+      quantity: row.remoteStock ?? 1,
+      visibility: row.remoteVisibility ?? 1,
+      fetchedAt: new Date(),
+    }));
+  const snapshot = await GiniRemoteCatalogSnapshot.create({
+    merchantId: "6249",
+    previewJobId: String(preview._id),
+    status: "complete",
+    complete: true,
+    expectedTotal: remoteRows.length,
+    uniqueCount: remoteRows.length,
+    fetchedCount: remoteRows.length,
+    fetchedAt: new Date(),
+  });
+  if (remoteRows.length) {
+    await GiniRemoteCatalogProduct.insertMany(remoteRows.map((row) => ({ ...row, snapshotId: String(snapshot._id) })));
+  }
+  for (const row of rows.filter((item) => String(item.proposedAction || "").startsWith("READY_TO_UPDATE") && item.remoteGiniId)) {
+    await GiniSyncSnapshot.updateOne(
+      { merchantId: "6249", brownstoreProductId: row.brownstoreProductId },
+      {
+        $set: {
+          merchantId: "6249",
+          brownstoreProductId: row.brownstoreProductId,
+          sku: row.sku,
+          giniProductId: String(row.remoteGiniId),
+          productType: "simple",
+          status: "verified",
+          verifiedAt: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+  }
+  preview.catalogSnapshotId = String(snapshot._id);
+  preview.catalogComplete = true;
+  await preview.save();
   return stampPreviewFromLiveContext(preview);
 }
 
@@ -300,6 +353,8 @@ describe("Gini Phase 14B durable Changed Sync campaign", { concurrency: 1, timeo
       GiniProductIdentity.deleteMany({}),
       GiniFullSyncPreviewJob.deleteMany({}),
       GiniFullSyncPreviewResult.deleteMany({}),
+      GiniRemoteCatalogSnapshot.deleteMany({}),
+      GiniRemoteCatalogProduct.deleteMany({}),
       GiniCategorySnapshot.deleteMany({}),
       GiniFullSyncJob.deleteMany({}),
       GiniFullSyncItem.deleteMany({}),
@@ -387,9 +442,13 @@ describe("Gini Phase 14B durable Changed Sync campaign", { concurrency: 1, timeo
       ibsherId: "dup-after-preview",
     });
     const started = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/prepare", { body: {} });
-    assert.equal(started.status, 409);
-    assert.equal(started.json.code, "stale_preview");
-    assert.equal(await GiniChangedSyncCampaign.countDocuments({}), 0);
+    assert.equal(started.status, 202);
+    await waitForGiniChangedCampaignPreparation();
+    const status = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
+    assert.equal(["failed", "prepared"].includes(status.json.campaign.status), true);
+    assert.equal(status.json.campaign.approvedCount || 0, 0);
+    const items = await GiniChangedSyncCampaignItem.find({}).lean();
+    assert.equal(items.length, 0);
   });
 
   it("excludes blocked, unsupported, stale, unchanged and previously verified preview products", async () => {
@@ -402,7 +461,7 @@ describe("Gini Phase 14B durable Changed Sync campaign", { concurrency: 1, timeo
         if (index === 1) return { proposedAction: "BLOCKED" };
         if (index === 2) return { proposedAction: "UNSUPPORTED_OPERATION" };
         if (index === 3) return { proposedAction: "UP_TO_DATE" };
-        if (index === 4) return { stale: true };
+        if (index === 4) return { stale: true, proposedAction: "READY_TO_CREATE_SIMPLE" };
         if (index === 5) return { proposedAction: "READY_TO_UPDATE_SIMPLE", remoteGiniId: "8005" };
         return { proposedAction: "READY_TO_CREATE_SIMPLE" };
       },
@@ -428,10 +487,12 @@ describe("Gini Phase 14B durable Changed Sync campaign", { concurrency: 1, timeo
 
     const { status } = await prepareAndWait();
     assert.equal(status.json.campaign.status, "prepared");
-    assert.equal(status.json.campaign.approvedCount, 2);
+    assert.equal(status.json.campaign.approvedCount, 3);
     const items = await GiniChangedSyncCampaignItem.find({ campaignId: status.json.campaign.id }).lean();
     const ids = items.map((row) => row.brownstoreProductId).sort();
-    assert.deepEqual(ids, [String(products[0]._id), String(products[6]._id)].sort());
+    assert.deepEqual(ids, [String(products[0]._id), String(products[4]._id), String(products[6]._id)].sort());
+    const staleRow = await GiniFullSyncPreviewResult.findOne({ brownstoreProductId: String(products[4]._id) }).lean();
+    assert.equal(staleRow.stale, true);
   });
 
   it("rejects incomplete or stale preview evidence and duplicate open campaigns", async () => {
@@ -446,8 +507,13 @@ describe("Gini Phase 14B durable Changed Sync campaign", { concurrency: 1, timeo
 
     await GiniFullSyncPreviewJob.updateOne({ _id: preview._id }, { $set: { status: "completed", complete: true, stale: true } });
     const stale = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/prepare", { body: {} });
-    assert.equal(stale.status, 409);
-    assert.equal(stale.json.code, "stale_preview");
+    assert.equal(stale.status, 202);
+    await waitForGiniChangedCampaignPreparation();
+    const staleStatus = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
+    assert.equal(staleStatus.json.campaign.status, "prepared");
+    const stillStale = await GiniFullSyncPreviewJob.findById(preview._id).lean();
+    assert.equal(stillStale.stale, true);
+    await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/prepare/cancel");
 
     await GiniFullSyncPreviewJob.updateOne({ _id: preview._id }, { $set: { stale: false } });
     const first = await prepareAndWait();
@@ -455,7 +521,7 @@ describe("Gini Phase 14B durable Changed Sync campaign", { concurrency: 1, timeo
     const duplicate = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/prepare", { body: {} });
     assert.equal(duplicate.status, 409);
     assert.equal(duplicate.json.code, "campaign_exists");
-    assert.equal(await GiniChangedSyncCampaignItem.countDocuments({}), 1);
+    assert.equal(await GiniChangedSyncCampaignItem.countDocuments({ campaignId: first.status.json.campaign.id }), 1);
   });
 
   it("does not confirm a partial manifest and never silently adds products after freeze", async () => {
@@ -606,7 +672,8 @@ describe("Gini Phase 14B durable Changed Sync campaign", { concurrency: 1, timeo
     });
     const { status } = await prepareAndWait();
     assert.equal(status.json.campaign.status, "failed");
-    assert.match(status.json.campaign.lastError, /conflicting outbound SKUs/i);
+    assert.match(status.json.campaign.lastError, /no eligible changed products/i);
+    assert.equal(await GiniChangedSyncCampaignItem.countDocuments({}), 0);
     const confirm = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/confirm", {
       body: { confirm: true, acknowledgeVisibility: true, acknowledgeUnsupported: true, acknowledgeZeroCommission: true, campaignId: status.json.campaign.id },
     });
@@ -662,7 +729,10 @@ describe("Gini Phase 14B synthetic 53,567 catalog", { concurrency: 1, timeout: 9
     for (let offset = 0; offset < CATALOG_SIZE; offset += batchSize) {
       const count = Math.min(batchSize, CATALOG_SIZE - offset);
       const docs = [];
-      for (let i = 0; i < count; i += 1) docs.push(productDoc(offset + i));
+      for (let i = 0; i < count; i += 1) {
+        const absolute = offset + i;
+        docs.push(productDoc(absolute, { stock: absolute % 17 === 0 ? 0 : 4 }));
+      }
       const products = await Product.insertMany(docs, { ordered: false });
       const rows = products.map((product, index) => {
         const absolute = offset + index;
@@ -670,8 +740,10 @@ describe("Gini Phase 14B synthetic 53,567 catalog", { concurrency: 1, timeout: 9
         if (absolute % 11 === 0) extras = { proposedAction: "BLOCKED" };
         else if (absolute % 13 === 0) extras = { proposedAction: "UP_TO_DATE" };
         else if (absolute % 19 === 0) extras = { proposedAction: "UNSUPPORTED_OPERATION" };
-        else if (absolute % 23 === 0) extras = { stale: true };
-        else eligible += 1;
+        else if (absolute % 23 === 0) {
+          extras = { ...extras, stale: true };
+          eligible += 1;
+        } else eligible += 1;
         return previewRow(product, preview._id, extras);
       });
       await GiniFullSyncPreviewResult.insertMany(rows, { ordered: false });
@@ -679,15 +751,56 @@ describe("Gini Phase 14B synthetic 53,567 catalog", { concurrency: 1, timeout: 9
 
     assert.equal(await Product.countDocuments({}), CATALOG_SIZE);
     assert.equal(await GiniFullSyncPreviewResult.countDocuments({}), CATALOG_SIZE);
+    const snapshot = await GiniRemoteCatalogSnapshot.create({
+      merchantId: "6249",
+      previewJobId: String(preview._id),
+      status: "complete",
+      complete: true,
+      expectedTotal: 0,
+      uniqueCount: 0,
+      fetchedCount: 0,
+      fetchedAt: new Date(),
+    });
+    preview.catalogSnapshotId = String(snapshot._id);
+    preview.catalogComplete = true;
+    await preview.save();
     await stampPreviewFromLiveContext(preview);
 
     const heapBefore = process.memoryUsage().heapUsed;
+    const rssBefore = process.memoryUsage().rss;
+    let peakRss = rssBefore;
+    const rssTimer = setInterval(() => {
+      peakRss = Math.max(peakRss, process.memoryUsage().rss);
+    }, 250);
+    resetPreviewContextCache();
+    resetLiveVendorMappingContextStats();
+    const queryCounts = { total: 0, products: 0, identities: 0, previewResults: 0, snapshotProducts: 0, campaignItems: 0 };
+    const measureQueries = process.env.GINI_MEASURE_QUERIES === "1";
+    if (measureQueries) {
+      mongoose.set("debug", (collection, method) => {
+        queryCounts.total += 1;
+        if (collection === "products") queryCounts.products += 1;
+        if (collection === "giniproductidentities") queryCounts.identities += 1;
+        if (collection === "ginifullsyncpreviewresults") queryCounts.previewResults += 1;
+        if (collection === "giniremotecatalogproducts") queryCounts.snapshotProducts += 1;
+        if (collection === "ginichangedsynccampaignitems") queryCounts.campaignItems += 1;
+        void method;
+      });
+    }
     const startedAt = Date.now();
     const started = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/prepare", { body: {} });
     assert.equal(started.status, 202);
     await waitForGiniChangedCampaignPreparation();
+    if (measureQueries) mongoose.set("debug", false);
+    clearInterval(rssTimer);
     const elapsedMs = Date.now() - startedAt;
+    const liveStats = liveVendorMappingContextStats();
+    const previewStats = previewContextCacheStats();
     const heapAfter = process.memoryUsage().heapUsed;
+    const rssAfter = process.memoryUsage().rss;
+    peakRss = Math.max(peakRss, rssAfter);
+    if (global.gc) global.gc();
+    const retained = process.memoryUsage();
     const status = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
     const stats = getGiniChangedCampaignPreparationStats();
 
@@ -704,6 +817,8 @@ describe("Gini Phase 14B synthetic 53,567 catalog", { concurrency: 1, timeout: 9
     assert.equal(stats.loadedFullCatalog, false);
     assert.equal(stats.pagesRead > 1, true);
     assert.equal(writes.length, 0);
+    assert.equal(liveStats.fullCatalogLoads < stats.pagesRead, true);
+    assert.equal(previewStats.loads <= 4, true);
     assert.equal(await GiniChangedSyncCampaignItem.countDocuments({}), eligible);
 
     const confirmed = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/confirm", {
@@ -725,6 +840,21 @@ describe("Gini Phase 14B synthetic 53,567 catalog", { concurrency: 1, timeout: 9
         heapBefore,
         heapAfter,
         heapDelta: heapAfter - heapBefore,
+        rssBefore,
+        rssAfter,
+        peakRss,
+        retainedHeap: retained.heapUsed,
+        retainedRss: retained.rss,
+        remoteWrites: writes.length,
+        remoteReads: 0,
+        queryCounts: measureQueries ? queryCounts : null,
+        previewContextLoads: previewStats.loads,
+        previewContextHits: previewStats.hits,
+        previewContextIdentityRefreshes: previewStats.identityRefreshes,
+        liveContextStampChecks: liveStats.stampChecks,
+        liveContextCacheHits: liveStats.cacheHits,
+        liveContextIdentityRefreshes: liveStats.identityRefreshes,
+        fullCatalogLoads: liveStats.fullCatalogLoads,
       })
     );
   });

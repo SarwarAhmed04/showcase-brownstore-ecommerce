@@ -18,7 +18,7 @@ import { GiniChangedSyncCampaign } from "../models/GiniChangedSyncCampaign.js";
 import { GiniChangedSyncCampaignItem } from "../models/GiniChangedSyncCampaignItem.js";
 import { GiniChangedSyncCampaignSku } from "../models/GiniChangedSyncCampaignSku.js";
 import { GiniClientError } from "./giniClient.js";
-import { PRODUCT_SELECT, loadPreviewContext, sourceFingerprint } from "./giniFullSyncReadiness.js";
+import { PRODUCT_SELECT, loadPreviewContext, refreshPreviewEligibilityFromLive, sourceFingerprint } from "./giniFullSyncReadiness.js";
 import { collectionEligibility, vendorEligibility } from "./giniVariantMapping.js";
 import { loadLiveVendorMappingContext } from "./giniVendorMapping.js";
 import { inspectCollectionMapping } from "./giniCollectionMapping.js";
@@ -30,12 +30,19 @@ import { loadGiniCommissionRules } from "../utils/giniPricing.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { giniBulkExecutionGateStatus } from "./giniBulkExecutionGate.js";
 import { evaluateGiniSafetyIndexPreflight } from "./giniSafetyIndexes.js";
-import { isAnyOperationallyExcludedSku, isOperationallyExcludedSku, publicOperationalExclusions } from "./giniOperationalExclusions.js";
+import {
+  clearUnresolvedCreateEvidenceCache,
+  isAnyOperationallyExcludedSku,
+  isOperationallyExcludedSku,
+  primeUnresolvedCreateEvidenceCache,
+  publicOperationalExclusions,
+} from "./giniOperationalExclusions.js";
 import {
   assertFrozenPilotScope,
   assertPilotPairBindings,
   assertPreviewUsableForScopedPilot,
   evaluatePilotCandidate,
+  isCatalogCampaignScope,
   isCreatePilotScope,
   isFrozenPilotScope,
   isPilotScope,
@@ -44,6 +51,18 @@ import {
   wantsCreatePilotScope,
   wantsPilotScope,
 } from "./giniCampaignPilotScope.js";
+import {
+  CATALOG_CANARY_MAX_PARENT_PRODUCTS,
+  isCatalogCanaryScope,
+  loadCompletedCatalogSnapshot,
+  selectCanaryItems,
+} from "./giniCatalogCampaignScope.js";
+import {
+  catalogPageContext,
+  evaluateCatalogCandidate,
+  isManualReviewReason,
+  loadCatalogPreviewContext,
+} from "./giniCatalogCampaignRevalidation.js";
 import {
   assertScopedPilotEvidenceCurrent,
   candidateChangedPreview,
@@ -140,13 +159,13 @@ function derivedProposedVisibility(row) {
   return null;
 }
 
-function eligiblePreviewFilter(merchantId, previewJobId) {
+function eligiblePreviewFilter(merchantId, previewJobId, { catalog = false } = {}) {
   return {
     merchantId,
     jobId: String(previewJobId),
-    proposedAction: { $in: CHANGED_ELIGIBLE_ACTIONS },
+    proposedAction: { $in: catalog ? ["READY_TO_CREATE_SIMPLE", "READY_TO_UPDATE_SIMPLE"] : CHANGED_ELIGIBLE_ACTIONS },
     remoteComplete: true,
-    stale: { $ne: true },
+    ...(catalog ? {} : { stale: { $ne: true } }),
     evaluationFailed: { $ne: true },
   };
 }
@@ -219,6 +238,10 @@ function publicCampaign(campaign, extras = {}) {
     zeroStockCount: campaign.zeroStockCount || 0,
     zeroCommissionCount: campaign.zeroCommissionCount || 0,
     excludedCount: campaign.excludedCount || 0,
+    manualReviewCount: campaign.manualReviewCount || 0,
+    blockedCount: campaign.blockedCount || 0,
+    unsupportedCount: campaign.unsupportedCount || 0,
+    catalogSnapshotId: campaign.catalogSnapshotId || campaign.approvalScope?.catalogSnapshotId || "",
     pendingCount: campaign.pendingCount || 0,
     processingCount: campaign.processingCount || 0,
     createdSuccessCount: campaign.createdSuccessCount || 0,
@@ -398,6 +421,20 @@ export async function completedChangedPreview(merchantId) {
   return { preview: job, context };
 }
 
+export async function completedChangedPreviewForCatalog(merchantId) {
+  const job = await latestChangedPreview(merchantId);
+  if (!job) fail("Run a completed Changed Preview before preparing a Changed Sync campaign.", 409, "preview_missing");
+  if (!(job.status === "completed" || job.complete === true)) {
+    fail("The Changed Preview is incomplete. Incomplete results cannot prepare a campaign.", 409, "preview_incomplete");
+  }
+  const snapshot = await loadCompletedCatalogSnapshot(job);
+  const context = await loadBoundedStampContext(merchantId);
+  if (job.commissionRevisionStamp && job.commissionRevisionStamp !== context.commissionRevisionStamp) {
+    fail("Commission changed during campaign preparation.", 409, "stale_preview");
+  }
+  return { preview: job, context, snapshot };
+}
+
 export async function assertCampaignAuthorizationCurrent(campaign, merchantId) {
   const context = await loadBoundedStampContext(merchantId);
   if (isFrozenPilotScope(campaign.approvalScope)) {
@@ -423,6 +460,22 @@ export async function assertCampaignAuthorizationCurrent(campaign, merchantId) {
       postCreate: postWrite,
     });
     return { preview, context, scoped: true };
+  }
+  if (isCatalogCampaignScope(campaign.approvalScope)) {
+    const { preview, snapshot } = await completedChangedPreviewForCatalog(merchantId);
+    if (String(preview._id) !== String(campaign.previewJobId)) {
+      fail("This campaign belongs to a previous Changed Preview.", 409, "stale_preview");
+    }
+    if (campaign.commissionRevisionStamp && campaign.commissionRevisionStamp !== context.commissionRevisionStamp) {
+      fail("Commission changed during campaign preparation.", 409, "stale_preview");
+    }
+    if (campaign.mappingDocumentStamp && campaign.mappingDocumentStamp !== context.mappingDocumentStamp) {
+      fail("Mapping changed during campaign preparation.", 409, "stale_preview");
+    }
+    if (campaign.catalogSnapshotId && String(snapshot._id) !== String(campaign.catalogSnapshotId)) {
+      fail("The remote catalog snapshot changed after campaign preparation.", 409, "catalog_snapshot_incomplete");
+    }
+    return { preview, context, snapshot, scoped: false, catalog: true };
   }
   const { preview } = await completedChangedPreview(merchantId);
   assertCampaignStampsCurrent(campaign, preview, context);
@@ -930,12 +983,250 @@ async function prepareScopedPilotCampaign(campaignId) {
   );
 }
 
+async function insertCatalogItems(live, pendingItems) {
+  if (!pendingItems.length) return;
+  try {
+    await GiniChangedSyncCampaignItem.insertMany(pendingItems, { ordered: false });
+  } catch (err) {
+    if (err?.code !== 11000 && err?.writeErrors?.every((entry) => entry.code === 11000) !== true) throw err;
+  }
+  await reserveSkusForPage(live, pendingItems);
+  preparationStats.itemsInserted += pendingItems.length;
+}
+
+async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = null } = {}) {
+  const previewContext = await loadCatalogPreviewContext(live.merchantId);
+  await primeUnresolvedCreateEvidenceCache(live.merchantId);
+  const collected = [];
+  let cursor = { lastSkuNormalized: live.lastSkuNormalized || "", lastBrownstoreProductId: live.lastBrownstoreProductId || "" };
+  try {
+  while (true) {
+    const current = await GiniChangedSyncCampaign.findById(live._id).lean();
+    if (!current) return collected;
+    if (current.cancelRequested) {
+      await touchCampaign(live._id, {
+        status: "cancelled",
+        manifestFrozen: false,
+        finishedAt: new Date(),
+        lastError: "Campaign preparation was cancelled.",
+      });
+      return collected;
+    }
+    if (typeof preparationGate === "function") {
+      const gate = await preparationGate(current);
+      if (gate === "interrupt") {
+        await touchCampaign(live._id, {
+          status: "interrupted",
+          lastError: "Campaign preparation was interrupted.",
+          manifestFrozen: false,
+        });
+        return collected;
+      }
+    }
+    const rows = await GiniFullSyncPreviewResult.find(
+      cursorFilter(eligiblePreviewFilter(live.merchantId, live.previewJobId, { catalog: true }), cursor)
+    )
+      .sort({ skuNormalized: 1, brownstoreProductId: 1 })
+      .limit(PAGE_SIZE)
+      .lean();
+    preparationStats.pagesRead += 1;
+    preparationStats.maxPageSize = Math.max(preparationStats.maxPageSize, rows.length);
+    if (!rows.length) break;
+    const productIds = rows.map((row) => String(row.brownstoreProductId));
+    preparationStats.eligibleRowsSeen += rows.length;
+    const pageProducts = await productsForPage(productIds);
+    const protection = await pageProtectionContext(live.merchantId, pageProducts, {
+      collectionById: previewContext.eligibility?.collectionById || new Map(),
+      categorySnapshot: previewContext.categorySnapshot,
+    });
+    await refreshPreviewEligibilityFromLive(live.merchantId, previewContext);
+    const catalogContext = await catalogPageContext(
+      live.merchantId,
+      live.catalogSnapshotId || live.approvalScope?.catalogSnapshotId,
+      pageProducts
+    );
+    const verified = await verifiedIdsForPage(live.merchantId, live.previewJobId, productIds);
+    let excluded = 0;
+    let manualReview = 0;
+    const pendingItems = [];
+    for (const row of rows) {
+      const productId = String(row.brownstoreProductId);
+      if (allowedIds && !allowedIds.has(productId)) continue;
+      if (verified.has(productId)) {
+        excluded += 1;
+        continue;
+      }
+      const product = protection.productsById.get(productId) || null;
+      const decision = await evaluateCatalogCandidate({
+        merchantId: live.merchantId,
+        row,
+        product,
+        previewContext,
+        pageContext: catalogContext,
+        mappingDocumentStamp: live.mappingDocumentStamp,
+        campaign: live,
+      });
+      if (!decision.include) {
+        excluded += 1;
+        if (decision.manualReview || isManualReviewReason(decision.reason)) manualReview += 1;
+        continue;
+      }
+      const vendor = vendorEligibility(product, protection);
+      if (!vendor.eligible) {
+        excluded += 1;
+        continue;
+      }
+      const collection = collectionStillValid(product, protection);
+      if (!collection.eligible) {
+        excluded += 1;
+        continue;
+      }
+      const skuConflict = outboundSkuConflict(row, product, protection);
+      if (skuConflict) {
+        excluded += 1;
+        if (isManualReviewReason(skuConflict) || skuConflict.includes("sku")) manualReview += 1;
+        continue;
+      }
+      const item = {
+        merchantId: live.merchantId,
+        campaignId: String(live._id),
+        previewJobId: live.previewJobId,
+        mappingDocumentStamp: live.mappingDocumentStamp,
+        ...decision.item,
+      };
+      item.payloadFingerprint = payloadFingerprint(item);
+      if (collectOnly) {
+        const isCreate = String(item.requestedAction || "").startsWith("READY_TO_CREATE");
+        const creates = collected.filter((row) => String(row.requestedAction).startsWith("READY_TO_CREATE")).length;
+        const updates = collected.filter((row) => String(row.requestedAction).startsWith("READY_TO_UPDATE")).length;
+        if (isCreate && creates >= CATALOG_CANARY_MAX_PARENT_PRODUCTS) continue;
+        if (!isCreate && updates >= CATALOG_CANARY_MAX_PARENT_PRODUCTS) continue;
+        collected.push(item);
+      } else pendingItems.push(item);
+    }
+    if (!collectOnly && pendingItems.length) await insertCatalogItems(live, pendingItems);
+    const last = rows[rows.length - 1];
+    cursor = {
+      lastSkuNormalized: last.skuNormalized || "",
+      lastBrownstoreProductId: String(last.brownstoreProductId),
+    };
+    const created = pendingItems.filter((item) => String(item.requestedAction || "").startsWith("READY_TO_CREATE")).length;
+    const updated = pendingItems.filter((item) => String(item.requestedAction || "").startsWith("READY_TO_UPDATE")).length;
+    await GiniChangedSyncCampaign.updateOne(
+      { _id: live._id },
+      {
+        $set: {
+          heartbeatAt: new Date(),
+          lastActivityAt: new Date(),
+          lastSkuNormalized: cursor.lastSkuNormalized,
+          lastBrownstoreProductId: cursor.lastBrownstoreProductId,
+        },
+        $inc: collectOnly
+          ? { scannedEligibleCount: rows.length }
+          : {
+              scannedEligibleCount: rows.length,
+              excludedCount: excluded,
+              manualReviewCount: manualReview,
+              approvedCount: pendingItems.length,
+              approvedCreateCount: created,
+              approvedUpdateCount: updated,
+              zeroStockCount: pendingItems.filter((item) => Number(item.approvedStock) === 0).length,
+              zeroCommissionCount: pendingItems.filter((item) => Number(item.commissionPercentage || 0) === 0).length,
+              pendingCount: pendingItems.length,
+              remainingCount: pendingItems.length,
+            },
+      }
+    );
+    if (collectOnly && isCatalogCanaryScope(live.approvalScope)) {
+      const creates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_CREATE"));
+      const updates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_UPDATE"));
+      if (creates.length >= 10 && updates.length >= 10) break;
+    }
+  }
+  return collected;
+  } finally {
+    clearUnresolvedCreateEvidenceCache();
+  }
+}
+
+async function prepareCatalogCampaign(campaignId) {
+  const live = await GiniChangedSyncCampaign.findById(campaignId).lean();
+  if (!live) return;
+  const { preview, context, snapshot } = await completedChangedPreviewForCatalog(live.merchantId);
+  if (String(preview._id) !== String(live.previewJobId)) {
+    fail("This campaign belongs to a previous Changed Preview.", 409, "stale_preview");
+  }
+  await GiniChangedSyncCampaign.updateOne(
+    { _id: campaignId },
+    {
+      $set: {
+        catalogSnapshotId: String(snapshot._id),
+        mappingDocumentStamp: context.mappingDocumentStamp,
+        commissionRevisionStamp: context.commissionRevisionStamp,
+        approvalScope: {
+          ...(live.approvalScope || {}),
+          catalogSnapshotId: String(snapshot._id),
+        },
+      },
+    }
+  );
+  const campaign = await GiniChangedSyncCampaign.findById(campaignId).lean();
+  if (isCatalogCanaryScope(campaign.approvalScope)) {
+    const collected = await scanCatalogCandidates(campaign, { collectOnly: true });
+    const afterCollect = await GiniChangedSyncCampaign.findById(campaignId).lean();
+    if (!afterCollect || ["cancelled", "interrupted"].includes(afterCollect.status)) return;
+    const creates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_CREATE"));
+    const updates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_UPDATE"));
+    if (!creates.length || !updates.length) {
+      fail("The mixed catalog canary requires at least one eligible create and one eligible update.", 409, "catalog_canary_mixed_required");
+    }
+    const selected = selectCanaryItems(creates, updates);
+    const allowedIds = new Set(selected.map((item) => String(item.brownstoreProductId)));
+    await GiniChangedSyncCampaign.updateOne(
+      { _id: campaignId },
+      { $set: { lastSkuNormalized: "", lastBrownstoreProductId: "", scannedEligibleCount: 0 } }
+    );
+    const refreshed = await GiniChangedSyncCampaign.findById(campaignId).lean();
+    await scanCatalogCandidates(refreshed, { allowedIds });
+    return;
+  }
+  await scanCatalogCandidates(campaign);
+}
+
 async function runPreparation(campaignId) {
   const campaign = await GiniChangedSyncCampaign.findById(campaignId);
   if (!campaign) return;
   preparationStats = emptyPreparationStats();
   try {
     await touchCampaign(campaignId, { status: "preparing", lastError: "" });
+    if (isCatalogCampaignScope(campaign.approvalScope)) {
+      await prepareCatalogCampaign(campaignId);
+      const afterCatalog = await GiniChangedSyncCampaign.findById(campaignId).lean();
+      if (!afterCatalog || ["cancelled", "interrupted"].includes(afterCatalog.status)) return;
+      const frozen = await freezeManifest(campaignId);
+      const counts = await recountCampaign(campaignId);
+      const preparedCampaign = await GiniChangedSyncCampaign.findById(campaignId).lean();
+      if (!counts?.approvedCount) {
+        fail("The current Changed Preview has no eligible changed products.", 409, "no_eligible_products");
+      }
+      if (frozen.count !== counts.approvedCount) {
+        fail("The campaign manifest is incomplete and cannot be frozen.", 409, "partial_manifest");
+      }
+      if (isCatalogCanaryScope(preparedCampaign?.approvalScope) && counts.approvedCount > 10) {
+        fail("The mixed catalog canary cannot exceed 10 parent products.", 409, "catalog_canary_limit");
+      }
+      await touchCampaign(campaignId, {
+        status: "prepared",
+        manifestFrozen: true,
+        manifestFingerprint: frozen.fingerprint,
+        scopeFingerprint: preparedCampaign?.approvalScope?.scopeFingerprint || "",
+        catalogSnapshotId: preparedCampaign?.catalogSnapshotId || "",
+        finishedAt: new Date(),
+        lastError: "",
+        preparationStats: { ...preparationStats, pageSize: PAGE_SIZE, hardMaxBatchLimit: HARD_MAX_BATCH_LIMIT },
+      });
+      return;
+    }
     if (isFrozenPilotScope(campaign.approvalScope)) {
       await prepareScopedPilotCampaign(campaignId);
       const frozen = await freezeManifest(campaignId);
@@ -1168,6 +1459,7 @@ async function confirmationSummary(campaign, preview) {
     zeroStockProducts: campaign?.zeroStockCount || 0,
     zeroCommissionProducts: campaign?.zeroCommissionCount || 0,
     previouslyVerifiedExclusions: campaign?.excludedCount || 0,
+    manualReviewProducts: campaign?.manualReviewCount || 0,
     batchLimit: campaign?.batchLimit || DEFAULT_BATCH_LIMIT,
     writeConcurrency: 1,
   };
@@ -1305,10 +1597,16 @@ export async function prepareGiniChangedSyncCampaign(administrator = {}, input =
   }).lean();
   if (active) fail("A Changed Sync campaign is already open for this merchant.", 409, "campaign_exists");
   const scopedPilot = wantsCreatePilotScope(input) || wantsPilotScope(input);
-  const preview = scopedPilot ? await candidateChangedPreview(merchant.merchantId) : (await completedChangedPreview(merchant.merchantId)).preview;
+  const catalogPrepare = !scopedPilot;
+  const catalogPreview = catalogPrepare ? await completedChangedPreviewForCatalog(merchant.merchantId) : null;
+  const preview = scopedPilot
+    ? await candidateChangedPreview(merchant.merchantId)
+    : catalogPreview.preview;
   if (scopedPilot) assertPreviewUsableForScopedPilot(preview);
-  const context = await loadBoundedStampContext(merchant.merchantId);
-  const approvalScope = resolvePrepareScope(input, preview._id);
+  const context = catalogPreview?.context || (await loadBoundedStampContext(merchant.merchantId));
+  const approvalScope = resolvePrepareScope(input, preview._id, {
+    catalogSnapshotId: catalogPreview?.snapshot?._id || "",
+  });
   if (isFrozenPilotScope(approvalScope)) {
     assertPreviewUsableForScopedPilot(preview);
     await assertPilotPairBindings(merchant.merchantId, approvalScope, {
@@ -1334,6 +1632,7 @@ export async function prepareGiniChangedSyncCampaign(administrator = {}, input =
     mappingRevisionStamp: preview.mappingRevisionStamp || "",
     commissionRevisionStamp: context.commissionRevisionStamp,
     mappingDocumentStamp: context.mappingDocumentStamp,
+    catalogSnapshotId: catalogPreview?.snapshot?._id ? String(catalogPreview.snapshot._id) : "",
     batchLimit,
     frozenConcurrency: 1,
     administratorId: String(administrator.id || ""),
@@ -1362,7 +1661,7 @@ export async function resumeGiniChangedSyncCampaignPreparation(administrator = {
       requirePreview: true,
       liveRemoteCheck: isCreatePilotScope(campaign.approvalScope),
     });
-  } else {
+  } else if (!isCatalogCampaignScope(campaign.approvalScope)) {
     assertCampaignStampsCurrent(campaign, preview, context);
   }
   campaign.status = "preparing";
@@ -1421,7 +1720,7 @@ export async function confirmGiniChangedSyncCampaign(input = {}, administrator =
     fail("Zero-commission acknowledgement is required before campaign confirmation.", 400, "zero_commission_ack_required");
   }
   await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
-  if (isFrozenPilotScope(campaign.approvalScope)) {
+  if (isFrozenPilotScope(campaign.approvalScope) || isCatalogCampaignScope(campaign.approvalScope)) {
     await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });
   }
   const frozen = await freezeManifest(campaign._id);

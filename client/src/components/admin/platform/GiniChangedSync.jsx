@@ -94,6 +94,8 @@ export default function GiniChangedSync({ t }) {
   const [pilotProductIds, setPilotProductIds] = useState("");
   const [pilotSkus, setPilotSkus] = useState("");
   const [createPilot, setCreatePilot] = useState(false);
+  const [updatePilot, setUpdatePilot] = useState(false);
+  const [catalogCanary, setCatalogCanary] = useState(false);
   const [ackCreatePilot, setAckCreatePilot] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const actionLock = useRef(false);
@@ -108,8 +110,9 @@ export default function GiniChangedSync({ t }) {
   const campaignActive = ["queued", "running", "pausing"].includes(campaign.status);
   const parsedPilotProductIds = pilotProductIds.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
   const parsedPilotSkus = pilotSkus.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
+  const catalogMode = !createPilot && !updatePilot;
   const scopedPilotSelected = parsedPilotProductIds.length > 0 && parsedPilotSkus.length > 0;
-  const previewReady = previewComplete && (preview.stale !== true || scopedPilotSelected);
+  const previewReady = previewComplete && (catalogMode || preview.stale !== true || scopedPilotSelected);
   const prepareBlockedReason = prepareCampaignBlockedReason({
     preview,
     campaign,
@@ -120,12 +123,16 @@ export default function GiniChangedSync({ t }) {
     parsedPilotSkus,
     createPilot,
     ackCreatePilot,
+    catalogMode,
+    catalogCanary,
   });
   const counts = preview.actionCounts || {};
   const executionEnabled = campaignStatus?.executionEnabled === true;
   const productionGateEnabled = campaignStatus?.gate?.productionFlagEnabled === true;
   const createPilotFlagEnabled = campaignStatus?.gate?.createPilotFlagEnabled === true;
-  const controls = campaignControls(campaign, executionEnabled);
+  const catalogCanaryFlagEnabled = campaignStatus?.gate?.catalogCanaryFlagEnabled === true;
+  const catalogExecutionFlagEnabled = campaignStatus?.gate?.catalogExecutionFlagEnabled === true;
+  const controls = campaignControls(campaign, executionEnabled, campaignStatus?.gate || {});
   const showConfirm = campaignConfirmVisible(campaign) && !confirming;
   const zeroCommissionRequired = Number(summary.zeroCommissionProducts || campaign.zeroCommissionCount || 0) > 0;
   const canPrepareCampaign = previewReady && !prepareBlockedReason;
@@ -236,6 +243,12 @@ export default function GiniChangedSync({ t }) {
         <p className="mt-1 text-sm text-brown/55">
           {t.giniCreatePilotGateStatus}: {createPilotFlagEnabled ? t.giniProductionGateEnabled : t.giniProductionGateDisabled}
         </p>
+        <p className="mt-1 text-sm text-brown/55">
+          {t.giniCatalogCanaryGateStatus}: {catalogCanaryFlagEnabled ? t.giniProductionGateEnabled : t.giniProductionGateDisabled}
+        </p>
+        <p className="mt-1 text-sm text-brown/55">
+          {t.giniCatalogExecutionGateStatus}: {catalogExecutionFlagEnabled ? t.giniProductionGateEnabled : t.giniProductionGateDisabled}
+        </p>
         <p className="mt-1 text-sm text-brown/55">{t.giniEnvRestartRequired}</p>
         {!executionEnabled ? <p className="mt-1 text-sm text-brown/55">{t.giniCampaignExecutionDisabled}</p> : null}
         {indexes.ok === false ? <p className="mt-1 text-sm text-red-700">{t.giniMissingIndexBlocker}</p> : null}
@@ -253,16 +266,50 @@ export default function GiniChangedSync({ t }) {
           </div>
         ) : null}
         {gate.restartRequiredAfterEnvChange ? <p className="sr-only">{t.giniEnvRestartRequired}</p> : null}
-        <label className="mt-4 flex items-start gap-2 text-sm text-brown">
+        <p className="mt-4 text-sm text-brown/70">{t.giniCatalogCampaignHint}</p>
+        <label className="mt-3 flex items-start gap-2 text-sm text-brown">
+          <input
+            type="checkbox"
+            checked={catalogCanary}
+            onChange={(event) => {
+              setCatalogCanary(event.target.checked);
+              if (event.target.checked) {
+                setCreatePilot(false);
+                setUpdatePilot(false);
+              }
+            }}
+          />
+          {t.giniCatalogCanaryMode}
+        </label>
+        <label className="mt-2 flex items-start gap-2 text-sm text-brown">
           <input
             type="checkbox"
             checked={createPilot}
             onChange={(event) => {
               setCreatePilot(event.target.checked);
               setAckCreatePilot(false);
+              if (event.target.checked) {
+                setCatalogCanary(false);
+                setUpdatePilot(false);
+              }
             }}
           />
           {t.giniCreatePilotMode}
+        </label>
+        <label className="mt-2 flex items-start gap-2 text-sm text-brown">
+          <input
+            type="checkbox"
+            checked={updatePilot}
+            onChange={(event) => {
+              setUpdatePilot(event.target.checked);
+              if (event.target.checked) {
+                setCatalogCanary(false);
+                setCreatePilot(false);
+                setAckCreatePilot(false);
+              }
+            }}
+          />
+          {t.giniUpdatePilotMode}
         </label>
         {createPilot ? (
           <label className="mt-2 flex items-start gap-2 text-sm text-brown">
@@ -270,6 +317,7 @@ export default function GiniChangedSync({ t }) {
             {t.giniAcknowledgeCreatePilot}
           </label>
         ) : null}
+        {createPilot || updatePilot ? (
         <div className="mt-4 grid gap-3 md:grid-cols-2">
           <label className="block text-sm text-brown">
             {t.giniPilotProductIds}
@@ -290,6 +338,7 @@ export default function GiniChangedSync({ t }) {
             />
           </label>
         </div>
+        ) : null}
         <button
           type="button"
           className={`${BUTTON} mt-3`}
@@ -304,11 +353,15 @@ export default function GiniChangedSync({ t }) {
                       skus: parsedPilotSkus,
                       acknowledgeCreatePilot: true,
                     }
-                  : {
-                      mode: "pilot",
-                      productIds: parsedPilotProductIds,
-                      skus: parsedPilotSkus,
-                    }
+                  : updatePilot
+                    ? {
+                        mode: "pilot",
+                        productIds: parsedPilotProductIds,
+                        skus: parsedPilotSkus,
+                      }
+                    : catalogCanary
+                      ? { mode: "catalog_canary" }
+                      : { mode: "catalog" }
               );
               setAckVisibility(false);
               setAckUnsupported(false);
@@ -363,17 +416,26 @@ export default function GiniChangedSync({ t }) {
             <Stat label={t.giniZeroStockCount} value={summary.zeroStockProducts ?? campaign.zeroStockCount} />
             <Stat label={t.giniZeroCommission} value={summary.zeroCommissionProducts ?? campaign.zeroCommissionCount} />
             <Stat label={t.giniPreviouslyVerifiedExclusions} value={summary.previouslyVerifiedExclusions ?? campaign.excludedCount} />
+            <Stat label={t.giniManualReviewProducts} value={summary.manualReviewProducts ?? campaign.manualReviewCount} />
             <Stat label={t.giniBatchLimit} value={summary.batchLimit ?? campaign.batchLimit} />
             <Stat label={t.giniWriteConcurrency} value={summary.writeConcurrency || 1} />
           </div>
           <p className="mt-3 text-sm text-brown/55">{t.giniNoLiveWritesUntilConfirm}</p>
           <p className="mt-1 text-sm text-brown/55">
-            {t.giniApprovedPilotScope}: {(campaign.approvalScope?.productIds || []).join(", ") || "—"} · {t.giniPilotMaximum}:{" "}
-            {campaign.approvalScope?.maxParentProducts || 5}
+            {t.giniCampaignScopeMode}: {campaign.approvalScope?.mode || "catalog"} · {t.giniApprovedCreates}: {campaign.approvedCreateCount || 0} ·{" "}
+            {t.giniApprovedUpdates}: {campaign.approvedUpdateCount || 0}
           </p>
-          <p className="mt-1 text-sm text-brown/55">
-            {t.giniApprovedPilotSkus}: {(campaign.approvalScope?.skus || []).join(", ") || "—"}
-          </p>
+          {campaign.approvalScope?.productIds?.length ? (
+            <>
+              <p className="mt-1 text-sm text-brown/55">
+                {t.giniApprovedPilotScope}: {(campaign.approvalScope?.productIds || []).join(", ") || "—"} · {t.giniPilotMaximum}:{" "}
+                {campaign.approvalScope?.maxParentProducts || 5}
+              </p>
+              <p className="mt-1 text-sm text-brown/55">
+                {t.giniApprovedPilotSkus}: {(campaign.approvalScope?.skus || []).join(", ") || "—"}
+              </p>
+            </>
+          ) : null}
           {campaign.scopedRevalidation?.pairs?.length ? (
             <div className="mt-4 rounded-3xl bg-cream p-4 text-sm text-brown">
               <p className="font-semibold">{t.giniScopedRevalidationTitle}</p>

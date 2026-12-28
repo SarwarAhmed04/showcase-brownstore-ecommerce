@@ -41,12 +41,22 @@ export function campaignConfirmVisible(campaign = {}) {
   return campaign.status === "prepared" && campaign.manifestFrozen === true;
 }
 
-export function campaignControls(campaign = {}, executionEnabled = false) {
+export function campaignScopeExecutionEnabled(campaign = {}, gate = {}, executionEnabled = false) {
+  if (!gate || Object.keys(gate).length === 0) return executionEnabled;
+  const mode = campaign?.approvalScope?.mode || "catalog";
+  if (mode === "create_pilot") return gate.createPilotAuthorized === true;
+  if (mode === "catalog_canary") return gate.catalogCanaryAuthorized === true;
+  if (mode === "catalog") return gate.catalogExecutionAuthorized === true;
+  return executionEnabled;
+}
+
+export function campaignControls(campaign = {}, executionEnabled = false, gate = {}) {
   const status = campaign.status || "idle";
+  const scopeEnabled = campaignScopeExecutionEnabled(campaign, gate, executionEnabled);
   return {
     pause: ["queued", "running", "pausing"].includes(status),
     resume:
-      executionEnabled &&
+      scopeEnabled &&
       ["paused", "interrupted"].includes(status) &&
       !campaign.resumeBlockedReason,
     cancel: ["preparing", "prepared", "confirmed", "queued", "running", "pausing", "paused", "interrupted", "reconciliation_required"].includes(
@@ -54,7 +64,7 @@ export function campaignControls(campaign = {}, executionEnabled = false) {
     ),
     recover: ["interrupted", "failed"].includes(status),
     reconcile: status === "reconciliation_required" || Number(campaign.reconciliationRequiredCount || 0) > 0,
-    start: executionEnabled && status === "confirmed",
+    start: scopeEnabled && status === "confirmed",
   };
 }
 
@@ -68,16 +78,20 @@ export function prepareCampaignBlockedReason({
   parsedPilotSkus = [],
   createPilot = false,
   ackCreatePilot = false,
+  catalogMode = false,
+  catalogCanary = false,
 } = {}) {
   if (preview.status !== "completed" || preview.complete !== true) return "preview_incomplete";
-  const scopedPilotSelected = parsedPilotProductIds.length > 0 && parsedPilotSkus.length > 0;
-  if (preview.stale === true && !scopedPilotSelected) return "stale_preview";
+  const scopedPilotSelected = !catalogMode && parsedPilotProductIds.length > 0 && parsedPilotSkus.length > 0;
+  if (catalogMode && preview.catalogComplete !== true && !preview.catalogSnapshotId) return "catalog_snapshot_incomplete";
+  if (preview.stale === true && !scopedPilotSelected && !catalogMode) return "stale_preview";
   if (previewRunning) return "preview_running";
   if (campaignPreparing) return "campaign_preparing";
   if (campaignActive) return "campaign_active";
   if (["prepared", "confirmed", "paused", "interrupted", "reconciliation_required"].includes(campaign.status)) {
     return "campaign_open";
   }
+  if (catalogMode || catalogCanary) return "";
   if (!parsedPilotProductIds.length || !parsedPilotSkus.length) return "pilot_scope_required";
   if (parsedPilotProductIds.length !== parsedPilotSkus.length) return "pilot_scope_mismatch";
   if (createPilot && parsedPilotProductIds.length !== 1) return "create_pilot_one_product";
@@ -99,6 +113,7 @@ export function prepareCampaignBlockedMessage(t, reason) {
   if (reason === "create_pilot_one_product") return t.giniPrepareBlockedCreatePilotOne;
   if (reason === "pilot_scope_limit") return t.giniPrepareBlockedPilotLimit;
   if (reason === "create_pilot_ack_required") return t.giniPrepareBlockedCreatePilotAck;
+  if (reason === "catalog_snapshot_incomplete") return t.giniPrepareBlockedCatalogSnapshot;
   return "";
 }
 

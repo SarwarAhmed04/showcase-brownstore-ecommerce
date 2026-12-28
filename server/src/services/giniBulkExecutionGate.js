@@ -18,6 +18,14 @@ export function isGiniCreatePilotFlagEnabled() {
   return process.env.GINI_CAMPAIGN_CREATE_PILOT_ENABLED === "1";
 }
 
+export function isGiniCatalogCanaryFlagEnabled() {
+  return process.env.GINI_CAMPAIGN_CATALOG_CANARY_ENABLED === "1";
+}
+
+export function isGiniCatalogExecutionFlagEnabled() {
+  return process.env.GINI_CAMPAIGN_CATALOG_EXECUTION_ENABLED === "1";
+}
+
 export function isIsolatedGiniTestHarness() {
   return process.env.NODE_TEST_CONTEXT != null;
 }
@@ -65,6 +73,22 @@ export function isGiniCreatePilotAuthorized() {
   return isGiniRealBulkExecutionEnabled() && isGiniCreatePilotFlagEnabled();
 }
 
+export function isGiniCatalogCanaryAuthorized() {
+  if (isProductionRuntime()) {
+    return isGiniRealBulkExecutionEnabled() && isGiniCatalogCanaryFlagEnabled();
+  }
+  if (isIsolatedGiniTestExecutionEnabled()) return true;
+  return isGiniRealBulkExecutionEnabled() && isGiniCatalogCanaryFlagEnabled();
+}
+
+export function isGiniCatalogExecutionAuthorized() {
+  if (isProductionRuntime()) {
+    return isGiniRealBulkExecutionEnabled() && isGiniCatalogExecutionFlagEnabled();
+  }
+  if (isIsolatedGiniTestExecutionEnabled()) return true;
+  return isGiniRealBulkExecutionEnabled() && isGiniCatalogExecutionFlagEnabled();
+}
+
 export function assertGiniCreatePilotAllowed() {
   if (!isGiniCreatePilotAuthorized()) {
     fail(
@@ -73,6 +97,33 @@ export function assertGiniCreatePilotAllowed() {
       "create_pilot_not_authorized"
     );
   }
+}
+
+export function assertGiniCatalogCanaryAllowed() {
+  if (!isGiniCatalogCanaryAuthorized()) {
+    fail(
+      "The mixed catalog canary stays disabled until GINI_CAMPAIGN_CATALOG_CANARY_ENABLED is explicitly approved. Pilot authorization cannot unlock catalog execution.",
+      403,
+      "catalog_canary_not_authorized"
+    );
+  }
+}
+
+export function assertGiniCatalogExecutionAllowed() {
+  if (!isGiniCatalogExecutionAuthorized()) {
+    fail(
+      "Unrestricted catalog execution stays disabled until GINI_CAMPAIGN_CATALOG_EXECUTION_ENABLED is explicitly approved. Pilot or canary authorization cannot unlock bulk catalog mode.",
+      403,
+      "catalog_execution_not_authorized"
+    );
+  }
+}
+
+export function assertGiniCampaignScopeExecutionAllowed(scope = {}) {
+  assertGiniBulkExecutionAllowed();
+  if (scope?.mode === "create_pilot") assertGiniCreatePilotAllowed();
+  if (scope?.mode === "catalog_canary") assertGiniCatalogCanaryAllowed();
+  if (scope?.mode === "catalog") assertGiniCatalogExecutionAllowed();
 }
 
 export function giniBulkExecutionGateStatus() {
@@ -84,6 +135,10 @@ export function giniBulkExecutionGateStatus() {
     productionFlagEnabled,
     createPilotFlagEnabled,
     createPilotAuthorized: isGiniCreatePilotAuthorized(),
+    catalogCanaryFlagEnabled: isGiniCatalogCanaryFlagEnabled(),
+    catalogCanaryAuthorized: isGiniCatalogCanaryAuthorized(),
+    catalogExecutionFlagEnabled: isGiniCatalogExecutionFlagEnabled(),
+    catalogExecutionAuthorized: isGiniCatalogExecutionAuthorized(),
     isolatedTestEnabled,
     realBulkExecutionEnabled: isGiniRealBulkExecutionEnabled(),
     legacyBulkWritesAllowed: isLegacyGiniBulkWriteAllowed(),
@@ -126,5 +181,5 @@ export function assertGiniJobWriteAllowed(job = {}) {
 }
 
 export function requiresFrozenPilotScope() {
-  return isGiniRealBulkExecutionEnabled();
+  return false;
 }

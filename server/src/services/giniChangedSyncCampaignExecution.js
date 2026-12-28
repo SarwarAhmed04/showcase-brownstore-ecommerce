@@ -19,6 +19,7 @@ import {
   assertCampaignAuthorizationCurrent,
   freezeManifest,
   getGiniChangedSyncCampaignStatus,
+  loadBoundedStampContext,
   recountCampaign,
 } from "./giniChangedSyncCampaign.js";
 import { HARD_MAX_BATCH_LIMIT, normalizeBatchLimit } from "../utils/giniBatchLimits.js";
@@ -27,11 +28,17 @@ import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { parseRetryAfterMs } from "../utils/giniRetry.js";
 import {
   assertGiniBulkExecutionAllowed,
+  assertGiniCampaignScopeExecutionAllowed,
   isGiniChangedCampaignExecutionEnabled,
 } from "./giniBulkExecutionGate.js";
 import { assertGiniSafetyIndexes } from "./giniSafetyIndexes.js";
-import { assertFrozenPilotScope, isCreatePilotScope, isFrozenPilotScope } from "./giniCampaignPilotScope.js";
+import { assertFrozenPilotScope, isCatalogCampaignScope, isCreatePilotScope } from "./giniCampaignPilotScope.js";
 import { assertGiniCreatePilotAllowed } from "./giniBulkExecutionGate.js";
+import { loadCatalogPreviewContext, revalidateCatalogCampaignItem } from "./giniCatalogCampaignRevalidation.js";
+import { Product } from "../models/Product.js";
+import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
+import { GiniSyncSnapshot } from "../models/GiniSyncSnapshot.js";
+import { PRODUCT_SELECT } from "./giniFullSyncReadiness.js";
 
 export { isGiniChangedCampaignExecutionEnabled };
 
@@ -100,8 +107,8 @@ function fingerprintOf(parts) {
   return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-function assertExecutionAllowed() {
-  assertGiniBulkExecutionAllowed();
+function assertExecutionAllowed(scope = {}) {
+  assertGiniCampaignScopeExecutionAllowed(scope);
 }
 
 function conservativeCooldownMs(retryAfter, remaining) {
@@ -245,6 +252,7 @@ async function assertResumeGuards(campaign, merchant) {
   }
   if (Number(config?.concurrency || 1) !== 1) fail("Write concurrency must remain 1.", 409, "invalid_concurrency");
   await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
+  assertExecutionAllowed(campaign.approvalScope);
   if (isCreatePilotScope(campaign.approvalScope)) assertGiniCreatePilotAllowed();
   await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });
   await assertGiniSafetyIndexes();
@@ -273,6 +281,61 @@ async function assertResumeGuards(campaign, merchant) {
   return confirmation;
 }
 
+async function revalidateRemainingCatalogItems(campaign) {
+  if (!isCatalogCampaignScope(campaign.approvalScope)) return;
+  const context = await loadBoundedStampContext(campaign.merchantId);
+  const previewContext = await loadCatalogPreviewContext(campaign.merchantId);
+  let lastId = "";
+  while (true) {
+    const items = await GiniChangedSyncCampaignItem.find({
+      campaignId: String(campaign._id),
+      status: "pending",
+      ...(lastId ? { _id: { $gt: lastId } } : {}),
+    })
+      .sort({ _id: 1 })
+      .limit(50)
+      .lean();
+    if (!items.length) break;
+    const productIds = items.map((item) => String(item.brownstoreProductId));
+    const [products, identities, snapshots] = await Promise.all([
+      Product.find({ _id: { $in: productIds } }).select(PRODUCT_SELECT).lean(),
+      GiniProductIdentity.find({ merchantId: campaign.merchantId, brownstoreProductId: { $in: productIds } }).lean(),
+      GiniSyncSnapshot.find({ merchantId: campaign.merchantId, brownstoreProductId: { $in: productIds } }).lean(),
+    ]);
+    const productsById = new Map(products.map((row) => [String(row._id), row]));
+    const identitiesById = new Map(identities.map((row) => [String(row.brownstoreProductId), row]));
+    const snapshotsById = new Map(snapshots.map((row) => [String(row.brownstoreProductId), row]));
+    for (const item of items) {
+      const productId = String(item.brownstoreProductId);
+      const checked = await revalidateCatalogCampaignItem(item, {
+        merchantId: campaign.merchantId,
+        mappingDocumentStamp: context.mappingDocumentStamp,
+        previewContext,
+        product: productsById.get(productId) || null,
+        identity: identitiesById.get(productId) || null,
+        snapshot: snapshotsById.get(productId) || null,
+      });
+      if (checked.campaignStop) {
+        fail(
+          checked.reason === "commission_changed"
+            ? "Commission changed during campaign preparation."
+            : "Mapping changed during campaign preparation.",
+          409,
+          "stale_preview"
+        );
+      }
+      if (!checked.ok) {
+        await GiniChangedSyncCampaignItem.updateOne(
+          { _id: item._id, status: "pending" },
+          { $set: { status: "requires_revalidation", reason: checked.reason || "requires_revalidation", finishedAt: new Date() } }
+        );
+      }
+    }
+    lastId = String(items[items.length - 1]._id);
+  }
+  await recountCampaign(campaign._id);
+}
+
 async function nextPendingItems(campaign) {
   const limit = Math.min(HARD_MAX_BATCH_LIMIT, Number(campaign.batchLimit) || HARD_MAX_BATCH_LIMIT, 10);
   const items = await GiniChangedSyncCampaignItem.find({
@@ -289,7 +352,7 @@ async function nextPendingItems(campaign) {
 }
 
 async function createAuthorizedBatch(campaign, confirmation, items) {
-  assertExecutionAllowed();
+  assertExecutionAllowed(campaign.approvalScope);
   await assertGiniSafetyIndexes();
   if (!items.length) return null;
   if (items.length > 10) fail("Internal campaign batches cannot exceed 10 parents.", 409, "batch_limit");
@@ -436,14 +499,10 @@ export async function recoverGiniChangedSyncCampaignOutcomes() {
     const jobIds = new Set(
       [
         campaign.currentBatchJobId,
-        ...(
-          await GiniChangedSyncCampaignItem.find({
-            campaignId: String(campaign._id),
-            jobId: { $ne: "" },
-          })
-            .select("jobId")
-            .lean()
-        ).map((row) => row.jobId),
+        ...(await GiniChangedSyncCampaignItem.distinct("jobId", {
+          campaignId: String(campaign._id),
+          jobId: { $nin: ["", null] },
+        })),
       ].filter(Boolean)
     );
     for (const jobId of jobIds) {
@@ -641,7 +700,7 @@ async function runCampaignExecution(campaignId) {
       }
 
       try {
-        assertExecutionAllowed();
+        assertExecutionAllowed(live.approvalScope);
       } catch (err) {
         await GiniChangedSyncCampaign.updateOne(
           { _id: campaignId },
@@ -658,6 +717,7 @@ async function runCampaignExecution(campaignId) {
 
       try {
         await assertCampaignAuthorizationCurrent(live, live.merchantId);
+        assertExecutionAllowed(live.approvalScope);
         if (isCreatePilotScope(live.approvalScope)) assertGiniCreatePilotAllowed();
         await assertFrozenPilotScope(live, { liveRemoteCheck: isCreatePilotScope(live.approvalScope) });
       } catch (err) {
@@ -818,8 +878,8 @@ async function runCampaignExecution(campaignId) {
 }
 
 export async function startGiniChangedSyncCampaignExecution(input = {}, administrator = {}) {
-  assertExecutionAllowed();
   assertAdministrator(administrator);
+  assertGiniBulkExecutionAllowed();
   const merchant = await currentMerchant();
   if (!merchant.connected) fail("Reconnect and test the Gini merchant connection before campaign execution.", 409, "not_connected");
   const campaign = await GiniChangedSyncCampaign.findOne({
@@ -835,6 +895,7 @@ export async function startGiniChangedSyncCampaignExecution(input = {}, administ
     fail("Only a confirmed frozen campaign can start execution.", 409, "not_confirmed");
   }
   if (Number(campaign.frozenConcurrency || 1) !== 1) fail("Write concurrency must remain 1.", 409, "invalid_concurrency");
+  assertExecutionAllowed(campaign.approvalScope);
   await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
   if (isCreatePilotScope(campaign.approvalScope)) assertGiniCreatePilotAllowed();
   await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });
@@ -904,8 +965,8 @@ export async function pauseGiniChangedSyncCampaign(administrator = {}) {
 }
 
 export async function resumeGiniChangedSyncCampaign(input = {}, administrator = {}) {
-  assertExecutionAllowed();
   assertAdministrator(administrator);
+  assertGiniBulkExecutionAllowed();
   return withControl("resume", async () => {
     const merchant = await currentMerchant();
     const campaign = await GiniChangedSyncCampaign.findOne({
@@ -929,6 +990,7 @@ export async function resumeGiniChangedSyncCampaign(input = {}, administrator = 
     });
     if (uncertain) fail("Uncertain writes require reconciliation before this campaign can resume.", 409, "reconciliation_required");
     await assertResumeGuards(live, merchant);
+    await revalidateRemainingCatalogItems(live);
     await transitionCampaign(live, "queued", {
       pauseRequested: false,
       cancelRequested: false,

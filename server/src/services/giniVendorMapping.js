@@ -21,6 +21,24 @@ const DEFAULT_GROUP_LIMIT = 50;
 const MAX_GROUP_LIMIT = 50;
 let liveContextCache = null;
 let liveContextInflight = null;
+let liveContextStats = emptyLiveContextStats();
+
+function emptyLiveContextStats() {
+  return {
+    stampChecks: 0,
+    cacheHits: 0,
+    identityRefreshes: 0,
+    fullCatalogLoads: 0,
+  };
+}
+
+export function liveVendorMappingContextStats() {
+  return { ...liveContextStats };
+}
+
+export function resetLiveVendorMappingContextStats() {
+  liveContextStats = emptyLiveContextStats();
+}
 
 function liveCacheMs() {
   if (process.env.GINI_VENDOR_MAPPING_CACHE_MS != null && process.env.GINI_VENDOR_MAPPING_CACHE_MS !== "") {
@@ -186,8 +204,8 @@ function identityConflictFor(product, identityBySku) {
   return { conflict: false };
 }
 
-async function liveContextStamp(merchantId) {
-  const [productStats, mappingCount, latestMapping, identityCount, latestIdentity] = await Promise.all([
+async function liveProductStamp(merchantId) {
+  const [productStats, mappingCount, latestMapping] = await Promise.all([
     Product.aggregate([
       {
         $group: {
@@ -202,10 +220,6 @@ async function liveContextStamp(merchantId) {
     merchantId
       ? GiniVendorMapping.findOne({ merchantId, platform: "gini" }).sort({ updatedAt: -1 }).select("updatedAt revision status").lean()
       : Promise.resolve(null),
-    merchantId ? GiniProductIdentity.countDocuments({ merchantId }) : Promise.resolve(0),
-    merchantId
-      ? GiniProductIdentity.findOne({ merchantId }).sort({ updatedAt: -1 }).select("updatedAt").lean()
-      : Promise.resolve(null),
   ]);
   const products = productStats[0] || {};
   return [
@@ -217,9 +231,52 @@ async function liveContextStamp(merchantId) {
     latestMapping?.updatedAt || "",
     latestMapping?.revision || "",
     latestMapping?.status || "",
-    identityCount,
-    latestIdentity?.updatedAt || "",
   ].join(":");
+}
+
+async function liveIdentityStamp(merchantId) {
+  const [identityCount, latestIdentity] = await Promise.all([
+    merchantId ? GiniProductIdentity.countDocuments({ merchantId }) : Promise.resolve(0),
+    merchantId
+      ? GiniProductIdentity.findOne({ merchantId }).sort({ updatedAt: -1 }).select("updatedAt").lean()
+      : Promise.resolve(null),
+  ]);
+  return [identityCount, latestIdentity?.updatedAt || ""].join(":");
+}
+
+async function liveContextStamp(merchantId) {
+  const [productStamp, identityStamp] = await Promise.all([liveProductStamp(merchantId), liveIdentityStamp(merchantId)]);
+  return `${productStamp}|${identityStamp}`;
+}
+
+async function refreshLiveIdentities(cache, merchantId, stamp, identityStamp) {
+  const identities = merchantId ? await GiniProductIdentity.find({ merchantId }).lean() : [];
+  cache.identities = identities;
+  cache.identityBySku = identityIndex(identities);
+  cache.stamp = stamp;
+  cache.identityStamp = identityStamp;
+  return cache;
+}
+
+export function liveIdentitiesForMerchant(merchantId) {
+  if (liveContextCache && liveContextCache.merchantId === String(merchantId || "")) {
+    return liveContextCache.identities;
+  }
+  return null;
+}
+
+export async function rememberLiveIdentity(identity) {
+  if (!identity || !liveContextCache) return;
+  const merchantId = String(identity.merchantId || "");
+  if (!merchantId || liveContextCache.merchantId !== merchantId) return;
+  const productId = String(identity.brownstoreProductId || "");
+  const next = (liveContextCache.identities || []).filter((row) => String(row.brownstoreProductId) !== productId);
+  next.push(identity.toObject ? identity.toObject() : identity);
+  liveContextCache.identities = next;
+  liveContextCache.identityBySku = identityIndex(next);
+  const identityStamp = await liveIdentityStamp(merchantId);
+  liveContextCache.identityStamp = identityStamp;
+  liveContextCache.stamp = `${liveContextCache.productStamp || ""}|${identityStamp}`;
 }
 
 function liveMappingView(mapping, group, productsById) {
@@ -318,6 +375,7 @@ async function persistLiveGroups(merchantId, groups) {
 }
 
 async function buildLiveVendorMappingContext(merchantId, stamp) {
+  liveContextStats.fullCatalogLoads += 1;
   const products = await loadCatalogProducts();
   const productsById = new Map(products.map((product) => [String(product._id), product]));
   const groups = buildDuplicateSkuGroups(products);
@@ -349,13 +407,21 @@ async function buildLiveVendorMappingContext(merchantId, stamp) {
 
 export async function loadLiveVendorMappingContext(merchantId, { persistSnapshot = false } = {}) {
   const merchantKey = String(merchantId || "");
-  const stamp = await liveContextStamp(merchantId);
-  if (
+  liveContextStats.stampChecks += 1;
+  const [productStamp, identityStamp] = await Promise.all([liveProductStamp(merchantId), liveIdentityStamp(merchantId)]);
+  const stamp = `${productStamp}|${identityStamp}`;
+  const cacheFresh =
     liveContextCache &&
     liveContextCache.merchantId === merchantKey &&
-    liveContextCache.stamp === stamp &&
-    Date.now() - liveContextCache.at < liveCacheMs()
-  ) {
+    liveContextCache.productStamp === productStamp &&
+    Date.now() - liveContextCache.at < liveCacheMs();
+  if (cacheFresh) {
+    if (liveContextCache.identityStamp !== identityStamp) {
+      liveContextStats.identityRefreshes += 1;
+      await refreshLiveIdentities(liveContextCache, merchantId, stamp, identityStamp);
+    } else {
+      liveContextStats.cacheHits += 1;
+    }
     if (persistSnapshot && merchantId && !liveContextCache.persisted) {
       await persistLiveGroups(merchantId, liveContextCache.groups);
       liveContextCache.persisted = true;
@@ -380,6 +446,8 @@ export async function loadLiveVendorMappingContext(merchantId, { persistSnapshot
   liveContextInflight = { merchantId: merchantKey, stamp, promise };
   try {
     const built = await promise;
+    built.productStamp = productStamp;
+    built.identityStamp = identityStamp;
     const stampAfter = await liveContextStamp(merchantId);
     if (stampAfter === stamp) {
       liveContextCache = built;
