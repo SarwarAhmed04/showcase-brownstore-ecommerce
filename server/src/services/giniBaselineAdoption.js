@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import { GiniBaselineAdoption } from "../models/GiniBaselineAdoption.js";
 import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
 import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
@@ -13,16 +12,16 @@ import { isOperationallyExcludedSku } from "./giniOperationalExclusions.js";
 import { Product } from "../models/Product.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
+import {
+  ADOPTION_EVIDENCE_VERSION,
+  buildScopedAdoptionEvidence,
+} from "./giniScopedAdoptionEvidence.js";
 
 const PREVIEW_TTL_MS = 10 * 60 * 1000;
 export const BASELINE_ADOPTION_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 
-function fail(message, status = 400, code = "") {
-  throw new GiniClientError(message, { status, code });
-}
-
-function fingerprintOf(parts) {
-  return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+function fail(message, status = 400, code = "", details) {
+  throw new GiniClientError(message, { status, code, details });
 }
 
 function asNumber(value) {
@@ -170,23 +169,25 @@ async function inspectBaseline(productId, options = {}) {
   }
 
   const verifiedAt = new Date();
-  const fingerprint = fingerprintOf({
+  const remoteSku = String(remoteDetail?.sku || remoteIdentity.remoteSku || "");
+  const scoped = buildScopedAdoptionEvidence({
+    product: product || { _id: local.product.productId },
+    context,
     merchantId,
     brownstoreProductId: String(local.product.productId),
     sku: String(local.sku || ""),
     sourceFingerprint: liveSourceFingerprint,
-    mappingRevisionStamp: String(context.mappingRevisionStamp || ""),
-    commissionRevisionStamp: String(context.commissionRevisionStamp || ""),
     localApprovedPrice,
     localApprovedStock,
     giniProductId: remoteId,
-    remoteSku: String(remoteDetail?.sku || remoteIdentity.remoteSku || ""),
+    remoteSku,
     remotePrice,
     remoteStock,
     remoteVisibility,
     result,
     blockers: uniqueBlockers,
   });
+  const fingerprint = scoped.fingerprint;
 
   return {
     merchantId,
@@ -194,7 +195,7 @@ async function inspectBaseline(productId, options = {}) {
     sku: String(local.sku || ""),
     skuNormalized: normalizeGiniSku(local.sku),
     giniProductId: remoteId,
-    remoteSku: String(remoteDetail?.sku || remoteIdentity.remoteSku || ""),
+    remoteSku,
     localApprovedPrice,
     localApprovedStock,
     remotePrice,
@@ -205,12 +206,16 @@ async function inspectBaseline(productId, options = {}) {
     result,
     blockers: uniqueBlockers,
     fingerprint,
+    evidenceVersion: ADOPTION_EVIDENCE_VERSION,
+    scopedMappingStamp: scoped.scopedMappingStamp,
+    scopedCommissionStamp: scoped.scopedCommissionStamp,
     sourceFingerprint: liveSourceFingerprint,
     mappingRevisionStamp: String(context.mappingRevisionStamp || ""),
     commissionRevisionStamp: String(context.commissionRevisionStamp || ""),
     verifiedAt,
     local,
     remote,
+    scopedDependencies: scoped.dependencies,
     evidence: {
       lookupFailed: remoteIdentity.lookupFailed === true,
       confirmedAbsent: remoteIdentity.confirmedAbsent === true,
@@ -222,6 +227,8 @@ async function inspectBaseline(productId, options = {}) {
       provisionalCatalogEvidence: false,
       priceAndStockMatch,
       remoteWrites: 0,
+      evidenceVersion: ADOPTION_EVIDENCE_VERSION,
+      scopedDependencies: scoped.dependencies,
     },
   };
 }
@@ -379,19 +386,57 @@ export async function confirmGiniBaselineAdoption(input = {}, administrator = {}
   }
 }
 
-export function adoptionEvidenceChanged(expected = {}, live = {}) {
-  return (
-    live.fingerprint !== expected.fingerprint ||
-    live.result !== expected.result ||
-    live.giniProductId !== expected.giniProductId ||
-    live.sku !== expected.sku ||
-    !valuesMatch(live.remotePrice, expected.remotePrice) ||
-    !valuesMatch(live.remoteStock, expected.remoteStock) ||
-    visibilityValue(live.remoteVisibility) !== visibilityValue(expected.remoteVisibility) ||
-    live.sourceFingerprint !== expected.sourceFingerprint ||
-    live.mappingRevisionStamp !== expected.mappingRevisionStamp ||
-    live.commissionRevisionStamp !== expected.commissionRevisionStamp
+function mappingDependencyDiff(expected = {}, live = {}) {
+  const before = expected.scopedDependencies || expected.evidence?.scopedDependencies || {};
+  const after = live.scopedDependencies || live.evidence?.scopedDependencies || {};
+  const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+  return keys.filter((key) => JSON.stringify(before[key] ?? null) !== JSON.stringify(after[key] ?? null));
+}
+
+export function adoptionEvidenceDiff(expected = {}, live = {}) {
+  const fields = [];
+  const note = (name, changed) => {
+    if (changed) fields.push(name);
+  };
+  note("fingerprint", live.fingerprint !== expected.fingerprint);
+  note("result", live.result !== expected.result);
+  note("giniProductId", String(live.giniProductId || "") !== String(expected.giniProductId || ""));
+  note("sku", live.sku !== expected.sku);
+  note("remoteSku", String(live.remoteSku || "") !== String(expected.remoteSku || ""));
+  note("remotePrice", !valuesMatch(live.remotePrice, expected.remotePrice));
+  note("remoteStock", !valuesMatch(live.remoteStock, expected.remoteStock));
+  note(
+    "remoteVisibility",
+    visibilityValue(live.remoteVisibility) !== visibilityValue(expected.remoteVisibility)
   );
+  note("sourceFingerprint", live.sourceFingerprint !== expected.sourceFingerprint);
+  const expectedVersion = Number(expected.evidenceVersion || 0);
+  const liveVersion = Number(live.evidenceVersion || 0);
+  if (expectedVersion && liveVersion && expectedVersion !== liveVersion) note("evidenceVersion", true);
+  if (expectedVersion >= ADOPTION_EVIDENCE_VERSION && liveVersion >= ADOPTION_EVIDENCE_VERSION) {
+    note("scopedMappingStamp", String(live.scopedMappingStamp || "") !== String(expected.scopedMappingStamp || ""));
+    note(
+      "scopedCommissionStamp",
+      String(live.scopedCommissionStamp || "") !== String(expected.scopedCommissionStamp || "")
+    );
+  } else {
+    note("mappingRevisionStamp", live.mappingRevisionStamp !== expected.mappingRevisionStamp);
+    note("commissionRevisionStamp", live.commissionRevisionStamp !== expected.commissionRevisionStamp);
+  }
+  return {
+    changed: fields.length > 0,
+    fields,
+    expectedFingerprint: String(expected.fingerprint || ""),
+    liveFingerprint: String(live.fingerprint || ""),
+    expectedEvidenceHash: String(expected.fingerprint || ""),
+    liveEvidenceHash: String(live.fingerprint || ""),
+    liveBlockers: live.blockers || [],
+    mappingDependencyDiffs: mappingDependencyDiff(expected, live),
+  };
+}
+
+export function adoptionEvidenceChanged(expected = {}, live = {}) {
+  return adoptionEvidenceDiff(expected, live).changed;
 }
 
 export async function persistInspectedBaselineAdoption({
@@ -410,7 +455,16 @@ export async function persistInspectedBaselineAdoption({
     fail("Remote lookup failed. Failed lookup is never treated as absence.", 409, "failed_remote_lookup");
   }
   if (adoptionEvidenceChanged(expected, live)) {
-    fail("Verification evidence changed before confirmation. Review a fresh adoption preview.", 409, "adoption_evidence_changed");
+    const diff = adoptionEvidenceDiff(expected, live);
+    fail("Verification evidence changed before confirmation. Review a fresh adoption preview.", 409, "adoption_evidence_changed", {
+      changedFields: diff.fields,
+      expectedFingerprint: diff.expectedFingerprint,
+      liveFingerprint: diff.liveFingerprint,
+      expectedEvidenceHash: diff.expectedEvidenceHash,
+      liveEvidenceHash: diff.liveEvidenceHash,
+      liveBlockers: diff.liveBlockers,
+      mappingDependencyDiffs: diff.mappingDependencyDiffs,
+    });
   }
   if (live.result === "blocked") {
     fail("Baseline adoption is blocked.", 409, live.blockers[0] || "adoption_blocked");

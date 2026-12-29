@@ -12,8 +12,10 @@ import { loadPreviewContext } from "./giniFullSyncReadiness.js";
 import { completedChangedPreviewForCatalog } from "./giniChangedSyncCampaign.js";
 import {
   inspectGiniBaselineAdoption,
+  latestAdoptedBaseline,
   persistInspectedBaselineAdoption,
 } from "./giniBaselineAdoption.js";
+import { ADOPTION_EVIDENCE_VERSION } from "./giniScopedAdoptionEvidence.js";
 import { isOperationallyExcludedSku } from "./giniOperationalExclusions.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
 import { evaluateGiniBackupPreflight } from "./giniBackupEvidence.js";
@@ -91,6 +93,9 @@ function publicJob(job) {
     merchantId: job.merchantId,
     previewJobId: job.previewJobId || "",
     catalogSnapshotId: job.catalogSnapshotId || "",
+    sourceAdoptionJobId: job.sourceAdoptionJobId || "",
+    predecessorPilotJobId: job.predecessorPilotJobId || "",
+    evidenceVersion: job.evidenceVersion || 1,
     phase: job.phase || "preview",
     status: job.status,
     approvalScope: job.approvalScope || {},
@@ -143,6 +148,10 @@ function publicItem(row) {
     snapshotPersisted: row.snapshotPersisted === true,
     verifiedAt: row.verifiedAt,
     fingerprint: row.fingerprint,
+    evidenceVersion: row.evidenceVersion || 1,
+    scopedMappingStamp: row.scopedMappingStamp || "",
+    scopedCommissionStamp: row.scopedCommissionStamp || "",
+    evidenceDrift: row.evidenceDrift || {},
     evidence: row.evidence || {},
     remoteWrites: 0,
   };
@@ -183,10 +192,46 @@ function adoptionScopeFingerprint(scope = {}) {
     mode: scope.mode || "",
     previewJobId: String(scope.previewJobId || ""),
     catalogSnapshotId: String(scope.catalogSnapshotId || ""),
+    sourceAdoptionJobId: String(scope.sourceAdoptionJobId || ""),
+    evidenceVersion: Number(scope.evidenceVersion || ADOPTION_EVIDENCE_VERSION),
     maxParentProducts: Number(scope.maxParentProducts || 0),
     pairs,
     noRemoteWrite: true,
   });
+}
+
+function inspectionItemFields(inspection, live, productId, fallbackSku) {
+  return {
+    jobId: String(live._id),
+    merchantId: live.merchantId,
+    previewJobId: live.previewJobId,
+    brownstoreProductId: productId,
+    sku: inspection.sku || String(fallbackSku || ""),
+    skuNormalized: normalizeGiniSku(inspection.sku || fallbackSku),
+    giniProductId: inspection.giniProductId || "",
+    remoteSku: inspection.remoteSku || "",
+    localApprovedPrice: inspection.localApprovedPrice ?? null,
+    localApprovedStock: inspection.localApprovedStock ?? null,
+    remotePrice: inspection.remotePrice ?? null,
+    remoteStock: inspection.remoteStock ?? null,
+    remoteVisibility: inspection.remoteVisibility ?? null,
+    result: inspection.result || "blocked",
+    blockers: inspection.blockers || [],
+    fingerprint: inspection.fingerprint || "",
+    evidenceVersion: inspection.evidenceVersion || ADOPTION_EVIDENCE_VERSION,
+    scopedMappingStamp: inspection.scopedMappingStamp || "",
+    scopedCommissionStamp: inspection.scopedCommissionStamp || "",
+    sourceFingerprint: inspection.sourceFingerprint || "",
+    mappingRevisionStamp: inspection.mappingRevisionStamp || "",
+    commissionRevisionStamp: inspection.commissionRevisionStamp || "",
+    verifiedAt: inspection.verifiedAt || new Date(),
+    evidence: {
+      ...(inspection.evidence || {}),
+      catalogAuditUsed: false,
+      remoteWrites: 0,
+    },
+    remoteWrites: 0,
+  };
 }
 
 function cursorFilter(jobId, cursor = {}) {
@@ -393,6 +438,9 @@ async function runPreview(jobId) {
             result: inspection.result || "blocked",
             blockers: inspection.blockers || [],
             fingerprint: inspection.fingerprint || "",
+            evidenceVersion: inspection.evidenceVersion || ADOPTION_EVIDENCE_VERSION,
+            scopedMappingStamp: inspection.scopedMappingStamp || "",
+            scopedCommissionStamp: inspection.scopedCommissionStamp || "",
             sourceFingerprint: inspection.sourceFingerprint || "",
             mappingRevisionStamp: inspection.mappingRevisionStamp || "",
             commissionRevisionStamp: inspection.commissionRevisionStamp || "",
@@ -476,10 +524,13 @@ async function adoptOneItem(job, item, administrator) {
     owner,
   });
   try {
+    const previewContext = await loadPreviewContext(job.merchantId, { liveDuplicateGroups: true });
+    const identities = await loadIdentities(job.merchantId);
     const persisted = await persistInspectedBaselineAdoption({
       expected: claimed,
       administrator,
       createdAt: job.createdAt,
+      inspectOptions: { previewContext, identities },
       persistAdoptionRecord: true,
     });
     await GiniBulkBaselineAdoptionItem.updateOne(
@@ -514,6 +565,7 @@ async function adoptOneItem(job, item, administrator) {
         $set: {
           status: "rejected",
           rejectionReason: err.code || "adoption_failed",
+          evidenceDrift: err.details && typeof err.details === "object" ? err.details : {},
           remoteWrites: 0,
         },
       }
@@ -761,6 +813,7 @@ export async function startGiniBulkBaselineAdoptionPreview(administrator = {}) {
     catalogSnapshotId: String(snapshot._id),
     phase: "preview",
     status: "previewing",
+    evidenceVersion: ADOPTION_EVIDENCE_VERSION,
     remoteWrites: 0,
     noRemoteWrite: true,
     catalogAuditUsed: false,
@@ -796,13 +849,22 @@ export async function resumeGiniBulkBaselineAdoption(administrator = {}) {
   const merchant = await currentMerchant();
   const job = await latestJob(merchant.merchantId);
   if (!job) fail("No adoption job is available to resume.", 404, "missing_adoption_job");
-  if (job.status === "preview_paused" || (job.status === "interrupted" && job.phase === "preview")) {
+  if (
+    job.status === "preview_paused" ||
+    (job.status === "interrupted" && ["preview", "recovery_preview", "recovery_inventory"].includes(job.phase))
+  ) {
     await GiniBulkBaselineAdoption.updateOne(
       { _id: job._id },
       { $set: { status: "previewing", pauseRequested: false, pauseReason: "", lastError: "" } }
     );
     await appendAudit(job._id, "preview_resumed", administrator);
-    startWorker(job._id, runPreview);
+    const runner =
+      job.phase === "recovery_preview"
+        ? runRecoveryPreview
+        : job.phase === "recovery_inventory"
+          ? runRecoveryInventory
+          : runPreview;
+    startWorker(job._id, runner);
     return getGiniBulkBaselineAdoptionStatus();
   }
   if (!["paused", "interrupted"].includes(job.status)) fail("This adoption job cannot be resumed.", 409, "adoption_not_paused");
@@ -906,6 +968,8 @@ async function freezeScope(job, { mode, productIds, skus, maxParentProducts }) {
     skuNormalized,
     pairs,
     maxParentProducts,
+    sourceAdoptionJobId: String(job.sourceAdoptionJobId || ""),
+    evidenceVersion: Number(job.evidenceVersion || ADOPTION_EVIDENCE_VERSION),
     noRemoteWrite: true,
     requireLiveRevalidation: true,
     catalogAuditUsed: false,
@@ -952,8 +1016,18 @@ export async function prepareGiniBulkBaselineAdoptionBulk(input = {}, administra
   if (!samePreviewPilot) {
     fail("A separately approved adoption pilot of at most 5 products must complete before bulk adoption.", 409, "adoption_pilot_required");
   }
-  const working = previousPilot;
-  await assertPilotSuccessfullyVerified(working);
+  if (
+    previousPilot.sourceAdoptionJobId &&
+    !(job.phase === "recovery_inventory" && job.status === "previewed" && String(job.sourceAdoptionJobId) === String(previousPilot.sourceAdoptionJobId))
+  ) {
+    fail(
+      "Revalidate the preserved candidate inventory with fresh scoped evidence before bulk recovery.",
+      409,
+      "recovery_inventory_required"
+    );
+  }
+  const working = previousPilot.sourceAdoptionJobId ? job : previousPilot;
+  await assertPilotSuccessfullyVerified(previousPilot);
   const eligible = await GiniBulkBaselineAdoptionItem.find({
     jobId: String(working._id),
     status: "eligible",
@@ -961,9 +1035,25 @@ export async function prepareGiniBulkBaselineAdoptionBulk(input = {}, administra
     .sort({ skuNormalized: 1, brownstoreProductId: 1 })
     .lean();
   const requestedIds = listedStrings(input.productIds);
-  const selected = requestedIds.length
+  let selected = requestedIds.length
     ? eligible.filter((item) => requestedIds.includes(String(item.brownstoreProductId)))
     : eligible;
+  if (previousPilot.sourceAdoptionJobId) {
+    const kept = [];
+    for (const item of selected) {
+      const existing = await classifyExistingMerchantAdoption(merchant.merchantId, item.brownstoreProductId, item.sku);
+      if (existing.conflict) {
+        fail(
+          "A previously adopted product has conflicting identity ownership. Bulk recovery stays blocked.",
+          409,
+          "recovery_identity_conflict"
+        );
+      }
+      if (existing.adopted) continue;
+      kept.push(item);
+    }
+    selected = kept;
+  }
   if (!selected.length) fail("No eligible legacy products remain for bulk adoption.", 409, "no_eligible_adoption_products");
   const scope = await freezeScope(working, {
     mode: "adoption_bulk",
@@ -1094,6 +1184,9 @@ async function assertPilotSuccessfullyVerified(pilot) {
   if (!pilot || pilot.status !== "completed" || !pilot.pilotCompletedAt || (pilot.rejectedCount || 0) > 0) {
     fail("Bulk adoption requires a successfully verified 5-product adoption pilot.", 409, "adoption_pilot_required");
   }
+  if (pilot.sourceAdoptionJobId && ((pilot.adoptedCount || 0) !== 5 || (pilot.remoteWrites || 0) !== 0)) {
+    fail("Bulk recovery requires a successful replacement 5-product pilot.", 409, "adoption_pilot_required");
+  }
   const pairs = pilot.approvalScope?.pairs || [];
   if (!pairs.length || pairs.length > ADOPTION_PILOT_MAX_PARENT_PRODUCTS) {
     fail("Bulk adoption requires a successfully verified 5-product adoption pilot.", 409, "adoption_pilot_required");
@@ -1130,4 +1223,441 @@ async function assertPilotSuccessfullyVerified(pilot) {
       }
     }
   }
+}
+
+async function assertNoActiveAdoptionJob(merchantId, { allowJobId = "" } = {}) {
+  const open = await GiniBulkBaselineAdoption.findOne({
+    merchantId,
+    status: { $in: OPEN_STATUSES },
+  }).lean();
+  if (open && ACTIVE_STATUSES.includes(open.status)) {
+    fail("A baseline adoption job is already running.", 409, "adoption_job_running");
+  }
+  if (
+    open &&
+    String(open._id) !== String(allowJobId || "") &&
+    ["previewed", "prepared", "confirmed", "paused", "interrupted", "preview_paused"].includes(open.status)
+  ) {
+    await GiniBulkBaselineAdoption.updateOne(
+      { _id: open._id },
+      { $set: { status: "cancelled", lastError: "Superseded by a new adoption recovery job.", finishedAt: new Date() } }
+    );
+  }
+}
+
+function failedPilotScopeIds(job) {
+  const fromPairs = (job?.approvalScope?.pairs || []).map((pair) => String(pair.productId || ""));
+  const fromIds = (job?.approvalScope?.productIds || []).map((id) => String(id || ""));
+  return new Set([...fromPairs, ...fromIds].filter(Boolean));
+}
+
+async function classifyExistingMerchantAdoption(merchantId, productId, sku) {
+  const adoption = await latestAdoptedBaseline(merchantId, productId);
+  if (!adoption) return { adopted: false, conflict: false, reason: "" };
+  if (!["identity_only", "identity_and_snapshot"].includes(adoption.result)) {
+    return { adopted: true, conflict: true, reason: "adopted_result_invalid" };
+  }
+  const identity = await GiniProductIdentity.findOne({
+    merchantId: String(merchantId),
+    brownstoreProductId: String(productId),
+  }).lean();
+  if (!identity?.giniProductId) {
+    return { adopted: true, conflict: true, reason: "adopted_identity_missing" };
+  }
+  if (String(identity.giniProductId) !== String(adoption.giniProductId || "")) {
+    return { adopted: true, conflict: true, reason: "adopted_identity_mismatch" };
+  }
+  if (normalizeGiniSku(identity.sku) !== normalizeGiniSku(adoption.sku || sku || "")) {
+    return { adopted: true, conflict: true, reason: "adopted_sku_mismatch" };
+  }
+  const remoteOwner = await GiniProductIdentity.findOne({
+    merchantId: String(merchantId),
+    giniProductId: String(identity.giniProductId),
+  }).lean();
+  if (!remoteOwner || String(remoteOwner.brownstoreProductId) !== String(productId)) {
+    return { adopted: true, conflict: true, reason: "identity_owned_by_remote" };
+  }
+  if (adoption.result === "identity_and_snapshot") {
+    const snapshot = await GiniSyncSnapshot.findOne({
+      merchantId: String(merchantId),
+      brownstoreProductId: String(productId),
+      status: "verified",
+    }).lean();
+    if (!snapshot || String(snapshot.giniProductId) !== String(identity.giniProductId)) {
+      return { adopted: true, conflict: true, reason: "adopted_snapshot_missing" };
+    }
+  }
+  return {
+    adopted: true,
+    conflict: false,
+    reason: "",
+    result: adoption.result,
+    giniProductId: String(identity.giniProductId),
+  };
+}
+
+async function writeRecoveredOwnership(job, row, verdict) {
+  const conflict = verdict.conflict === true;
+  await GiniBulkBaselineAdoptionItem.updateOne(
+    { jobId: String(job._id), brownstoreProductId: String(row.brownstoreProductId) },
+    {
+      $set: {
+        jobId: String(job._id),
+        merchantId: job.merchantId,
+        previewJobId: job.previewJobId,
+        brownstoreProductId: String(row.brownstoreProductId),
+        sku: String(row.sku || ""),
+        skuNormalized: normalizeGiniSku(row.sku),
+        giniProductId: verdict.giniProductId || "",
+        result: conflict ? "blocked" : "already_owned",
+        status: conflict ? "manual_review" : "already_owned",
+        blockers: conflict ? [verdict.reason] : [],
+        rejectionReason: conflict ? verdict.reason : "",
+        evidence: {
+          alreadyAdopted: verdict.adopted === true,
+          adoptionResult: verdict.result || "",
+          identityConflict: conflict,
+          remoteWrites: 0,
+        },
+        remoteWrites: 0,
+      },
+    },
+    { upsert: true }
+  );
+}
+
+async function writeRecoveredInspection(job, productId, fallbackSku, inspection) {
+  const status = itemStatusForInspection(inspection);
+  await GiniBulkBaselineAdoptionItem.updateOne(
+    { jobId: String(job._id), brownstoreProductId: productId },
+    {
+      $set: {
+        ...inspectionItemFields(inspection, job, productId, fallbackSku),
+        status,
+        rejectionReason: status === "eligible" ? "" : inspection.blockers?.[0] || status,
+      },
+    },
+    { upsert: true }
+  );
+  return status;
+}
+
+async function runRecoveryPreview(jobId) {
+  const job = await GiniBulkBaselineAdoption.findById(jobId).lean();
+  if (!job) return;
+  const previewContext = await loadPreviewContext(job.merchantId, { liveDuplicateGroups: true });
+  const identities = await loadIdentities(job.merchantId);
+  const selected = job.recoverySelection?.pairs || [];
+  for (const pair of selected) {
+    const live = await GiniBulkBaselineAdoption.findById(jobId).lean();
+    if (!live) return;
+    if (live.cancelRequested) {
+      await GiniBulkBaselineAdoption.updateOne(
+        { _id: jobId },
+        { $set: { status: "cancelled", finishedAt: new Date(), lastError: "Adoption recovery preview was cancelled." } }
+      );
+      return;
+    }
+    if (live.pauseRequested) {
+      await GiniBulkBaselineAdoption.updateOne(
+        { _id: jobId },
+        { $set: { status: "preview_paused", pauseReason: "Adoption recovery preview was paused.", pauseRequested: false } }
+      );
+      return;
+    }
+    const productId = String(pair.productId);
+    let inspection;
+    try {
+      inspection = await inspectCandidate(productId, { previewContext, identities });
+    } catch (err) {
+      inspection = {
+        merchantId: live.merchantId,
+        brownstoreProductId: productId,
+        sku: String(pair.sku || ""),
+        result: "blocked",
+        blockers: [err.code || "inspection_failed"],
+        fingerprint: "",
+        evidence: { lookupFailed: err.code === "lookup_failed" },
+      };
+    }
+    if (inspection.evidence?.remoteReason === "rate_limited" || (inspection.blockers || []).includes("rate_limited")) {
+      await GiniBulkBaselineAdoption.updateOne(
+        { _id: jobId },
+        {
+          $set: {
+            status: "preview_paused",
+            pauseReason: "Gini rate-limited the read-only adoption recovery preview.",
+            pauseRequested: false,
+            lastError: "",
+          },
+        }
+      );
+      return;
+    }
+    await writeRecoveredInspection(live, productId, pair.sku, inspection);
+    await GiniBulkBaselineAdoption.updateOne(
+      { _id: jobId },
+      {
+        $set: {
+          lastSkuNormalized: normalizeGiniSku(pair.sku),
+          lastBrownstoreProductId: productId,
+          heartbeatAt: new Date(),
+          lastActivityAt: new Date(),
+        },
+      }
+    );
+    await sleepImpl();
+  }
+  const counts = await recountJob(jobId);
+  await GiniBulkBaselineAdoption.updateOne(
+    { _id: jobId },
+    {
+      $set: {
+        status: "previewed",
+        finishedAt: new Date(),
+        lastError: "",
+        remainingCount: 0,
+        scannedCount: selected.length,
+        ...counts,
+      },
+    }
+  );
+}
+
+async function runRecoveryInventory(jobId) {
+  const started = await GiniBulkBaselineAdoption.findById(jobId).lean();
+  if (!started) return;
+  const previewContext = await loadPreviewContext(started.merchantId, { liveDuplicateGroups: true });
+  let identities = null;
+  while (true) {
+    const live = await GiniBulkBaselineAdoption.findById(jobId).lean();
+    if (!live) return;
+    if (live.cancelRequested) {
+      await GiniBulkBaselineAdoption.updateOne(
+        { _id: jobId },
+        { $set: { status: "cancelled", finishedAt: new Date(), lastError: "Adoption recovery inventory was cancelled." } }
+      );
+      return;
+    }
+    if (live.pauseRequested) {
+      await GiniBulkBaselineAdoption.updateOne(
+        { _id: jobId },
+        { $set: { status: "preview_paused", pauseReason: "Adoption recovery inventory was paused.", pauseRequested: false } }
+      );
+      return;
+    }
+    const rows = await GiniBulkBaselineAdoptionItem.find({
+      jobId: String(live.sourceAdoptionJobId),
+      status: "eligible",
+      ...(live.lastSkuNormalized || live.lastBrownstoreProductId
+        ? {
+            $or: [
+              { skuNormalized: { $gt: live.lastSkuNormalized || "" } },
+              {
+                skuNormalized: live.lastSkuNormalized || "",
+                brownstoreProductId: { $gt: live.lastBrownstoreProductId || "" },
+              },
+            ],
+          }
+        : {}),
+    })
+      .sort({ skuNormalized: 1, brownstoreProductId: 1 })
+      .limit(PAGE_SIZE)
+      .lean();
+    if (!rows.length) {
+      const counts = await recountJob(jobId);
+      await GiniBulkBaselineAdoption.updateOne(
+        { _id: jobId },
+        {
+          $set: {
+            status: "previewed",
+            finishedAt: new Date(),
+            lastError: "",
+            remainingCount: 0,
+            ...counts,
+          },
+        }
+      );
+      return;
+    }
+    if (!identities) identities = await loadIdentities(live.merchantId);
+    for (const row of rows) {
+      const productId = String(row.brownstoreProductId);
+      const existing = await classifyExistingMerchantAdoption(live.merchantId, productId, row.sku);
+      if (existing.adopted) {
+        await writeRecoveredOwnership(live, row, existing);
+        continue;
+      }
+      let inspection;
+      try {
+        inspection = await inspectCandidate(productId, { previewContext, identities });
+      } catch (err) {
+        inspection = {
+          merchantId: live.merchantId,
+          brownstoreProductId: productId,
+          sku: String(row.sku || ""),
+          result: "blocked",
+          blockers: [err.code || "inspection_failed"],
+          fingerprint: "",
+          evidence: { lookupFailed: err.code === "lookup_failed" },
+        };
+      }
+      if (inspection.evidence?.remoteReason === "rate_limited" || (inspection.blockers || []).includes("rate_limited")) {
+        await GiniBulkBaselineAdoption.updateOne(
+          { _id: jobId },
+          {
+            $set: {
+              status: "preview_paused",
+              pauseReason: "Gini rate-limited the read-only adoption recovery inventory.",
+              pauseRequested: false,
+              lastError: "",
+            },
+          }
+        );
+        return;
+      }
+      await writeRecoveredInspection(live, productId, row.sku, inspection);
+    }
+    const last = rows[rows.length - 1];
+    await GiniBulkBaselineAdoption.updateOne(
+      { _id: jobId },
+      {
+        $inc: { scannedCount: rows.length },
+        $set: {
+          lastSkuNormalized: last.skuNormalized || "",
+          lastBrownstoreProductId: String(last.brownstoreProductId),
+          heartbeatAt: new Date(),
+          lastActivityAt: new Date(),
+        },
+      }
+    );
+    await sleepImpl();
+  }
+}
+
+export async function startGiniBulkBaselineAdoptionRecoveryPreview(input = {}, administrator = {}) {
+  if (input.confirm !== true) fail("Administrator confirmation is required.", 400, "confirmation_required");
+  const merchant = await currentMerchant();
+  if (!merchant.connected) fail("Test the Gini connection before baseline adoption.", 409, "not_connected");
+  const sourceJobId = String(input.sourceJobId || "").trim();
+  if (!sourceJobId) fail("Select the preserved adoption preview to recover.", 400, "recovery_source_required");
+  const source = await GiniBulkBaselineAdoption.findOne({ _id: sourceJobId, merchantId: merchant.merchantId }).lean();
+  if (!source) fail("The preserved adoption preview was not found.", 404, "missing_adoption_job");
+  if (source.status !== "completed_with_issues") {
+    fail("Failed-pilot recovery requires the preserved failed adoption job.", 409, "recovery_source_unavailable");
+  }
+  const approvedIds = failedPilotScopeIds(source);
+  if (!approvedIds.size) {
+    fail("The failed pilot has no approved recovery scope.", 409, "recovery_scope_required");
+  }
+  const productIds = listedStrings(input.productIds);
+  const skus = listedStrings(input.skus);
+  if (!productIds.length || productIds.length !== skus.length) {
+    fail("Select the recovery candidates explicitly.", 400, "adoption_scope_required");
+  }
+  if (productIds.length > ADOPTION_PILOT_MAX_PARENT_PRODUCTS) {
+    fail("A recovery preview cannot exceed 5 products.", 409, "adoption_scope_limit");
+  }
+  const pairs = [];
+  for (let index = 0; index < productIds.length; index += 1) {
+    const item = await GiniBulkBaselineAdoptionItem.findOne({
+      jobId: String(source._id),
+      brownstoreProductId: productIds[index],
+    }).lean();
+    if (!approvedIds.has(productIds[index])) {
+      fail("Recovery candidates must belong to the failed pilot approved scope.", 409, "recovery_candidate_outside_scope");
+    }
+    if (!item || item.status !== "rejected") {
+      fail("Failed-pilot recovery accepts only rejected items from the approved pilot scope.", 409, "recovery_candidate_not_rejected");
+    }
+    if (normalizeGiniSku(item.sku) !== normalizeGiniSku(skus[index])) {
+      fail("Each recovery product ID must match its preserved preview SKU.", 409, "adoption_pair_mismatch");
+    }
+    pairs.push({ productId: productIds[index], sku: String(item.sku || skus[index]) });
+  }
+  await assertNoActiveAdoptionJob(merchant.merchantId, { allowJobId: source._id });
+  const created = await GiniBulkBaselineAdoption.create({
+    merchantId: merchant.merchantId,
+    merchantName: merchant.merchantName,
+    previewJobId: source.previewJobId,
+    catalogSnapshotId: source.catalogSnapshotId,
+    sourceAdoptionJobId: String(source._id),
+    evidenceVersion: ADOPTION_EVIDENCE_VERSION,
+    recoverySelection: { pairs },
+    phase: "recovery_preview",
+    status: "previewing",
+    remoteWrites: 0,
+    noRemoteWrite: true,
+    catalogAuditUsed: false,
+    startedAt: new Date(),
+    heartbeatAt: new Date(),
+    lastActivityAt: new Date(),
+    administratorId: String(administrator.id || ""),
+    administratorEmail: String(administrator.email || ""),
+    audit: [
+      {
+        at: new Date(),
+        action: "recovery_preview_started",
+        administratorId: String(administrator.id || ""),
+        administratorEmail: String(administrator.email || ""),
+        details: {
+          sourceAdoptionJobId: String(source._id),
+          count: pairs.length,
+          evidenceVersion: ADOPTION_EVIDENCE_VERSION,
+        },
+      },
+    ],
+  });
+  startWorker(created._id, runRecoveryPreview);
+  return { job: publicJob(created.toObject()) };
+}
+
+export async function startGiniBulkBaselineAdoptionRecoveryInventory(input = {}, administrator = {}) {
+  if (input.confirm !== true) fail("Administrator confirmation is required.", 400, "confirmation_required");
+  const merchant = await currentMerchant();
+  const pilot = await latestCompletedAdoptionPilot(merchant.merchantId);
+  if (!pilot?.sourceAdoptionJobId) {
+    fail("A successful replacement adoption pilot is required before inventory revalidation.", 409, "adoption_pilot_required");
+  }
+  await assertPilotSuccessfullyVerified(pilot);
+  const source = await GiniBulkBaselineAdoption.findOne({
+    _id: pilot.sourceAdoptionJobId,
+    merchantId: merchant.merchantId,
+  }).lean();
+  if (!source) fail("The preserved adoption preview was not found.", 404, "missing_adoption_job");
+  await assertNoActiveAdoptionJob(merchant.merchantId, { allowJobId: source._id });
+  const created = await GiniBulkBaselineAdoption.create({
+    merchantId: merchant.merchantId,
+    merchantName: merchant.merchantName,
+    previewJobId: source.previewJobId,
+    catalogSnapshotId: source.catalogSnapshotId,
+    sourceAdoptionJobId: String(source._id),
+    predecessorPilotJobId: String(pilot._id),
+    evidenceVersion: ADOPTION_EVIDENCE_VERSION,
+    phase: "recovery_inventory",
+    status: "previewing",
+    remoteWrites: 0,
+    noRemoteWrite: true,
+    catalogAuditUsed: false,
+    startedAt: new Date(),
+    heartbeatAt: new Date(),
+    lastActivityAt: new Date(),
+    administratorId: String(administrator.id || ""),
+    administratorEmail: String(administrator.email || ""),
+    audit: [
+      {
+        at: new Date(),
+        action: "recovery_inventory_started",
+        administratorId: String(administrator.id || ""),
+        administratorEmail: String(administrator.email || ""),
+        details: {
+          sourceAdoptionJobId: String(source._id),
+          predecessorPilotJobId: String(pilot._id),
+          evidenceVersion: ADOPTION_EVIDENCE_VERSION,
+        },
+      },
+    ],
+  });
+  startWorker(created._id, runRecoveryInventory);
+  return { job: publicJob(created.toObject()) };
 }

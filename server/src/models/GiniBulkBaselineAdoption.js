@@ -22,6 +22,10 @@ const giniBulkBaselineAdoptionSchema = new mongoose.Schema(
     merchantName: { type: String, default: "" },
     previewJobId: { type: String, default: "", index: true },
     catalogSnapshotId: { type: String, default: "" },
+    sourceAdoptionJobId: { type: String, default: "" },
+    predecessorPilotJobId: { type: String, default: "" },
+    evidenceVersion: { type: Number, default: 1 },
+    recoverySelection: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
     phase: { type: String, default: "preview", index: true },
     status: {
       type: String,

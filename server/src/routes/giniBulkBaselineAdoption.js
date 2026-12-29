@@ -10,6 +10,8 @@ import {
   resumeGiniBulkBaselineAdoption,
   startGiniBulkBaselineAdoption,
   startGiniBulkBaselineAdoptionPreview,
+  startGiniBulkBaselineAdoptionRecoveryInventory,
+  startGiniBulkBaselineAdoptionRecoveryPreview,
 } from "../services/giniBulkBaselineAdoption.js";
 import { assertNoGiniSecretLeak } from "../utils/giniRedact.js";
 import { sendGiniRouteError } from "../utils/giniRouteError.js";
@@ -48,6 +50,22 @@ giniBulkBaselineAdoptionRouter.post("/platforms/gini/baseline-adoption/preview",
     res.json(assertNoGiniSecretLeak(await startGiniBulkBaselineAdoptionPreview(administrator(req)), ""));
   } catch (err) {
     fail(res, err, "Failed to start the read-only baseline adoption preview");
+  }
+});
+
+giniBulkBaselineAdoptionRouter.post("/platforms/gini/baseline-adoption/recovery/preview", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await startGiniBulkBaselineAdoptionRecoveryPreview(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to start the read-only adoption recovery preview");
+  }
+});
+
+giniBulkBaselineAdoptionRouter.post("/platforms/gini/baseline-adoption/recovery/inventory", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await startGiniBulkBaselineAdoptionRecoveryInventory(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to start the read-only adoption recovery inventory");
   }
 });
 

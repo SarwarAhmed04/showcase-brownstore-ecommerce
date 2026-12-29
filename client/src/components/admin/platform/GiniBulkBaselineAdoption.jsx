@@ -89,6 +89,20 @@ export default function GiniBulkBaselineAdoption({ t }) {
 
   const confirmReady = ackNoRemote && ackLocal && ackScope && live.status === "prepared";
   const startReady = live.status === "confirmed" && backup?.ok === true && gate?.baselineAdoptionAuthorized === true;
+  const recoverySource = live.status === "completed_with_issues";
+  const failedPilotScope = new Set((live.approvalScope?.productIds || live.approvalScope?.pairs?.map((pair) => pair.productId) || []).map(String));
+  const recoverySelectable = (row) => {
+    if (recoverySource) {
+      return row.status === "rejected" && failedPilotScope.has(String(row.brownstoreProductId));
+    }
+    return row.status === "eligible";
+  };
+  const recoveryPilotReady =
+    Boolean(live.sourceAdoptionJobId) && live.phase === "adoption_pilot" && live.status === "completed" && live.adoptedCount === 5 && live.rejectedCount === 0;
+  const bulkReady =
+    live.phase === "recovery_inventory" && live.status === "previewed"
+      ? true
+      : Boolean(live.pilotCompletedAt) && !live.sourceAdoptionJobId;
 
   return (
     <section className="rounded-3xl bg-white p-6 shadow-sm ring-1 ring-brown/5">
@@ -100,6 +114,23 @@ export default function GiniBulkBaselineAdoption({ t }) {
       <div className="mt-4 flex flex-wrap gap-2">
         <button type="button" className={BUTTON} disabled={busy || running} onClick={() => run(() => api.startGiniBulkBaselineAdoptionPreview())}>
           {t.giniBulkAdoptionPreview}
+        </button>
+        <button
+          type="button"
+          className={GHOST}
+          disabled={busy || running || !recoverySource || !selected.length}
+          onClick={() =>
+            run(() =>
+              api.startGiniBulkBaselineAdoptionRecoveryPreview({
+                confirm: true,
+                sourceJobId: live.id,
+                productIds: selected.map((row) => row.brownstoreProductId),
+                skus: selected.map((row) => row.sku),
+              })
+            )
+          }
+        >
+          {t.giniBulkAdoptionRecoveryPreview}
         </button>
         <button
           type="button"
@@ -119,7 +150,15 @@ export default function GiniBulkBaselineAdoption({ t }) {
         <button
           type="button"
           className={GHOST}
-          disabled={busy || !live.pilotCompletedAt}
+          disabled={busy || running || !recoveryPilotReady}
+          onClick={() => run(() => api.startGiniBulkBaselineAdoptionRecoveryInventory({ confirm: true }))}
+        >
+          {t.giniBulkAdoptionRecoveryInventory}
+        </button>
+        <button
+          type="button"
+          className={GHOST}
+          disabled={busy || !bulkReady}
           onClick={() => run(() => api.prepareGiniBulkBaselineAdoptionBulk({}))}
         >
           {t.giniBulkAdoptionPrepareBulk}
@@ -155,6 +194,13 @@ export default function GiniBulkBaselineAdoption({ t }) {
       <p className="mt-3 text-sm font-semibold text-brown">
         {t.giniChangedSync}: {live.status || "idle"} · {live.phase || "preview"}
       </p>
+      {live.sourceAdoptionJobId ? (
+        <p className="mt-1 text-sm text-brown/55">
+          {t.giniBulkAdoptionRecoverySource}: {live.sourceAdoptionJobId}
+        </p>
+      ) : null}
+      {recoverySource ? <p className="mt-1 text-sm text-brown/55">{t.giniBulkAdoptionRecoveryHint}</p> : null}
+      {recoverySource ? <p className="mt-1 text-sm text-brown/55">{t.giniBulkAdoptionRecoverySelectionHint}</p> : null}
       {live.lastError ? <p className="mt-1 text-sm text-red-700">{live.lastError}</p> : null}
       {error ? <p className="mt-1 text-sm text-red-700">{error}</p> : null}
       {live.approvalScope?.scopeFingerprint ? (
@@ -244,7 +290,7 @@ export default function GiniBulkBaselineAdoption({ t }) {
                 <td className="px-2 py-2">
                   <input
                     type="checkbox"
-                    disabled={row.status !== "eligible"}
+                    disabled={!recoverySelectable(row)}
                     checked={selected.some((item) => item.brownstoreProductId === row.brownstoreProductId)}
                     onChange={() => toggle(row)}
                   />
