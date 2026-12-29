@@ -9,6 +9,7 @@ const BLOCKED_PLATFORM_SECTIONS = [
   /^\/platforms\/gini\/attributes(?:\/|$)/,
   /^\/platforms\/gini\/commissions(?:\/|$)/,
   /^\/platforms\/gini\/sync-one(?:\/|$)/,
+  /^\/platforms\/gini\/baseline-adoption(?:\/|$)/,
   /^\/platforms\/gini\/full-sync-preview(?:\/|$)/,
   /^\/platforms\/gini\/full-sync(?:\/|$)/,
   /^\/platforms\/[^/]+\/availability(?:\/|$)/,

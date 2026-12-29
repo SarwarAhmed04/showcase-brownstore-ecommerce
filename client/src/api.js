@@ -561,6 +561,55 @@ export const api = {
     request(`/api/admin/platforms/gini/audit/products/${encodeURIComponent(id)}`),
   downloadGiniAuditCsv: () =>
     downloadFile("/api/admin/platforms/gini/audit/export", "gini-old-products-audit.csv"),
+  giniBulkBaselineAdoption: () => request("/api/admin/platforms/gini/baseline-adoption"),
+  giniBulkBaselineAdoptionItems: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value == null || value === "") continue;
+      query.set(key, String(value));
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/admin/platforms/gini/baseline-adoption/items${suffix}`);
+  },
+  startGiniBulkBaselineAdoptionPreview: () =>
+    request("/api/admin/platforms/gini/baseline-adoption/preview", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  prepareGiniBulkBaselineAdoptionPilot: (body) =>
+    request("/api/admin/platforms/gini/baseline-adoption/pilot/prepare", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  prepareGiniBulkBaselineAdoptionBulk: (body) =>
+    request("/api/admin/platforms/gini/baseline-adoption/bulk/prepare", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  confirmGiniBulkBaselineAdoption: (body) =>
+    request("/api/admin/platforms/gini/baseline-adoption/confirm", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  startGiniBulkBaselineAdoption: (body) =>
+    request("/api/admin/platforms/gini/baseline-adoption/start", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  pauseGiniBulkBaselineAdoption: () =>
+    request("/api/admin/platforms/gini/baseline-adoption/pause", {
+      method: "POST",
+    }),
+  resumeGiniBulkBaselineAdoption: () =>
+    request("/api/admin/platforms/gini/baseline-adoption/resume", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  cancelGiniBulkBaselineAdoption: () =>
+    request("/api/admin/platforms/gini/baseline-adoption/cancel", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
   giniVendorMapping: () => request("/api/admin/platforms/gini/vendor-mapping"),
   giniVendorMappingGroups: (params = {}) => {
     const query = new URLSearchParams();

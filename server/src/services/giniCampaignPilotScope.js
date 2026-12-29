@@ -6,7 +6,7 @@ import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
 import { GiniSyncSnapshot } from "../models/GiniSyncSnapshot.js";
 import { GiniClientError, giniListProducts } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
-import { isFreshAdoptedBaseline, latestAdoptedBaseline } from "./giniBaselineAdoption.js";
+import { isFreshAdoptedBaseline, latestAdoptedBaseline, revalidateAdoptedBaselineFreshness } from "./giniBaselineAdoption.js";
 import {
   findUnresolvedCreateEvidence,
   isOperationallyExcludedSku,
@@ -293,6 +293,18 @@ export function identityOnlyAdoptionAllowed(adoption, identity, pair = {}) {
   });
 }
 
+export async function identityOnlyAdoptionAllowedLive(adoption, identity, pair = {}) {
+  if (!adoption || adoption.result !== "identity_only") {
+    return { ok: false, reason: "missing_adoption_evidence" };
+  }
+  return revalidateAdoptedBaselineFreshness(adoption, {
+    merchantId: identity?.merchantId,
+    productId: pair.productId || identity?.brownstoreProductId,
+    sku: pair.sku || identity?.sku,
+    giniProductId: identity?.giniProductId,
+  });
+}
+
 async function lookupRemoteSkuRows(sku) {
   const credentials = await resolveGiniCredentials();
   const listed = await withGiniReadRetry(() => giniListProducts({ ...credentials, timeoutMs: 15000 }, { sku, per_page: 5 }));
@@ -448,7 +460,7 @@ export async function assertPilotPairBindings(
     }
     if (!snapshot || snapshot.status !== "verified") {
       const adoption = await latestAdoptedBaseline(merchantId, pair.productId);
-      const allowed = identityOnlyAdoptionAllowed(adoption, identity, pair);
+      const allowed = await identityOnlyAdoptionAllowedLive(adoption, identity, pair);
       if (!allowed.ok) {
         fail(
           "Pilot products require a verified snapshot or fresh approved identity-only baseline adoption evidence.",

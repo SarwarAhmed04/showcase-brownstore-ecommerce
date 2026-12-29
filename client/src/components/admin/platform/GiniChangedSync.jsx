@@ -417,6 +417,8 @@ export default function GiniChangedSync({ t }) {
             <Stat label={t.giniZeroCommission} value={summary.zeroCommissionProducts ?? campaign.zeroCommissionCount} />
             <Stat label={t.giniPreviouslyVerifiedExclusions} value={summary.previouslyVerifiedExclusions ?? campaign.excludedCount} />
             <Stat label={t.giniManualReviewProducts} value={summary.manualReviewProducts ?? campaign.manualReviewCount} />
+            <Stat label={t.giniOwnershipRejections} value={summary.ownershipRejections ?? campaign.ownershipRejectionCount ?? 0} />
+            <Stat label={t.giniUpdatesWithoutIdentity} value={campaign.ownershipDiagnostics?.noIdentity ?? 0} />
             <Stat label={t.giniBatchLimit} value={summary.batchLimit ?? campaign.batchLimit} />
             <Stat label={t.giniWriteConcurrency} value={summary.writeConcurrency || 1} />
           </div>

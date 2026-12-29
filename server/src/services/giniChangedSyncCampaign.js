@@ -42,6 +42,7 @@ import {
   assertPilotPairBindings,
   assertPreviewUsableForScopedPilot,
   evaluatePilotCandidate,
+  identityOnlyAdoptionAllowedLive,
   isCatalogCampaignScope,
   isCreatePilotScope,
   isFrozenPilotScope,
@@ -106,6 +107,39 @@ function emptyPreparationStats() {
     loadedFullIdentitySet: false,
     pageSize: PAGE_SIZE,
   };
+}
+
+const OWNERSHIP_REJECTION_REASONS = new Set([
+  "unowned_remote_sku",
+  "missing_verified_identity",
+  "identity_mismatch",
+  "missing_adoption_evidence",
+  "stale_adoption_evidence",
+  "snapshot_identity_mismatch",
+  "uncertain_snapshot",
+  "stale_identity",
+  "remote_sku_mismatch",
+  "ambiguous_remote_identity",
+  "normalization_collision",
+]);
+
+function emptyOwnershipDiagnostics() {
+  return {
+    checkedUpdates: 0,
+    noIdentity: 0,
+    withIdentity: 0,
+    matchingRemoteId: 0,
+    matchingVerifiedSnapshot: 0,
+    eligibleUpdates: 0,
+    eligibleCreates: 0,
+    ownershipRejections: 0,
+    reasons: {},
+  };
+}
+
+function bumpReason(map, reason) {
+  const key = String(reason || "unknown");
+  map[key] = (map[key] || 0) + 1;
 }
 
 export function setGiniChangedCampaignPreparationGate(fn) {
@@ -239,6 +273,9 @@ function publicCampaign(campaign, extras = {}) {
     zeroCommissionCount: campaign.zeroCommissionCount || 0,
     excludedCount: campaign.excludedCount || 0,
     manualReviewCount: campaign.manualReviewCount || 0,
+    ownershipRejectionCount: campaign.ownershipRejectionCount || 0,
+    ownershipDiagnostics: campaign.ownershipDiagnostics || {},
+    exclusionReasons: campaign.exclusionReasons || {},
     blockedCount: campaign.blockedCount || 0,
     unsupportedCount: campaign.unsupportedCount || 0,
     catalogSnapshotId: campaign.catalogSnapshotId || campaign.approvalScope?.catalogSnapshotId || "",
@@ -801,7 +838,7 @@ async function reserveSkusForPage(campaign, items) {
   }
 }
 
-function evaluateCandidate(row, { product, identity, snapshot, adoption, verified, context, campaign }) {
+async function evaluateCandidate(row, { product, identity, snapshot, adoption, verified, context, campaign }) {
   if (verified) return { include: false, reason: "already_verified_for_preview" };
   if (!product) return { include: false, reason: "missing_source_product" };
   if (isAnyOperationallyExcludedSku([row.sku, ...outboundSkus(row).variants])) {
@@ -814,7 +851,17 @@ function evaluateCandidate(row, { product, identity, snapshot, adoption, verifie
     adoption,
     scope: campaign.approvalScope || {},
   });
-  if (!pilot.ok) return { include: false, reason: pilot.reason };
+  if (!pilot.ok) {
+    if (pilot.reason === "stale_adoption_evidence") {
+      const allowed = await identityOnlyAdoptionAllowedLive(adoption, identity, {
+        productId: String(row.brownstoreProductId || product?._id || ""),
+        sku: String(row.sku || ""),
+      });
+      if (!allowed.ok) return { include: false, reason: allowed.reason || "stale_adoption_evidence" };
+    } else {
+      return { include: false, reason: pilot.reason };
+    }
+  }
   const liveFingerprint = sourceFingerprint(product);
   const previousSku = String(row.freshness?.effectiveSku || row.sku || "");
   if (
@@ -918,7 +965,7 @@ async function prepareScopedPilotCampaign(campaignId) {
     const adoptions = isPilotScope(live.approvalScope) ? await adoptionsForPage(live.merchantId, [pair.productId]) : new Map();
     const pageProducts = await productsForPage([pair.productId]);
     const protection = await pageProtectionContext(live.merchantId, pageProducts, context);
-    const decision = evaluateCandidate(freshRow, {
+    const decision = await evaluateCandidate(freshRow, {
       product: protection.productsById.get(pair.productId) || pair.product,
       identity: protection.identitiesByProduct.get(pair.productId) || null,
       snapshot: snapshots.get(pair.productId) || null,
@@ -998,6 +1045,8 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
   const previewContext = await loadCatalogPreviewContext(live.merchantId);
   await primeUnresolvedCreateEvidenceCache(live.merchantId);
   const collected = [];
+  const ownershipDiagnostics = emptyOwnershipDiagnostics();
+  const exclusionReasons = {};
   let cursor = { lastSkuNormalized: live.lastSkuNormalized || "", lastBrownstoreProductId: live.lastBrownstoreProductId || "" };
   try {
   while (true) {
@@ -1048,12 +1097,29 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
     const verified = await verifiedIdsForPage(live.merchantId, live.previewJobId, productIds);
     let excluded = 0;
     let manualReview = 0;
+    let ownershipRejected = 0;
     const pendingItems = [];
     for (const row of rows) {
       const productId = String(row.brownstoreProductId);
       if (allowedIds && !allowedIds.has(productId)) continue;
+      const identity = catalogContext.identitiesByProduct.get(productId) || protection.identitiesByProduct.get(productId) || null;
+      const snapshot = catalogContext.snapshots.get(productId) || null;
+      if (String(row.proposedAction || "") === "READY_TO_UPDATE_SIMPLE") {
+        ownershipDiagnostics.checkedUpdates += 1;
+        if (!identity?.giniProductId) ownershipDiagnostics.noIdentity += 1;
+        else {
+          ownershipDiagnostics.withIdentity += 1;
+          if (row.remoteGiniId && String(identity.giniProductId) === String(row.remoteGiniId)) {
+            ownershipDiagnostics.matchingRemoteId += 1;
+          }
+          if (snapshot?.status === "verified" && String(snapshot.giniProductId || "") === String(identity.giniProductId)) {
+            ownershipDiagnostics.matchingVerifiedSnapshot += 1;
+          }
+        }
+      }
       if (verified.has(productId)) {
         excluded += 1;
+        bumpReason(exclusionReasons, "already_verified_for_preview");
         continue;
       }
       const product = protection.productsById.get(productId) || null;
@@ -1068,22 +1134,31 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
       });
       if (!decision.include) {
         excluded += 1;
+        bumpReason(exclusionReasons, decision.reason);
         if (decision.manualReview || isManualReviewReason(decision.reason)) manualReview += 1;
+        if (OWNERSHIP_REJECTION_REASONS.has(String(decision.reason || ""))) {
+          ownershipRejected += 1;
+          ownershipDiagnostics.ownershipRejections += 1;
+          bumpReason(ownershipDiagnostics.reasons, decision.reason);
+        }
         continue;
       }
       const vendor = vendorEligibility(product, protection);
       if (!vendor.eligible) {
         excluded += 1;
+        bumpReason(exclusionReasons, vendor.reason || "vendor_blocked");
         continue;
       }
       const collection = collectionStillValid(product, protection);
       if (!collection.eligible) {
         excluded += 1;
+        bumpReason(exclusionReasons, collection.reason || "unmapped_collection");
         continue;
       }
       const skuConflict = outboundSkuConflict(row, product, protection);
       if (skuConflict) {
         excluded += 1;
+        bumpReason(exclusionReasons, skuConflict);
         if (isManualReviewReason(skuConflict) || skuConflict.includes("sku")) manualReview += 1;
         continue;
       }
@@ -1102,7 +1177,13 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
         if (isCreate && creates >= CATALOG_CANARY_MAX_PARENT_PRODUCTS) continue;
         if (!isCreate && updates >= CATALOG_CANARY_MAX_PARENT_PRODUCTS) continue;
         collected.push(item);
-      } else pendingItems.push(item);
+        if (isCreate) ownershipDiagnostics.eligibleCreates += 1;
+        else ownershipDiagnostics.eligibleUpdates += 1;
+      } else {
+        pendingItems.push(item);
+        if (String(item.requestedAction || "").startsWith("READY_TO_CREATE")) ownershipDiagnostics.eligibleCreates += 1;
+        else ownershipDiagnostics.eligibleUpdates += 1;
+      }
     }
     if (!collectOnly && pendingItems.length) await insertCatalogItems(live, pendingItems);
     const last = rows[rows.length - 1];
@@ -1120,13 +1201,21 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
           lastActivityAt: new Date(),
           lastSkuNormalized: cursor.lastSkuNormalized,
           lastBrownstoreProductId: cursor.lastBrownstoreProductId,
+          ownershipDiagnostics,
+          exclusionReasons,
         },
         $inc: collectOnly
-          ? { scannedEligibleCount: rows.length }
+          ? {
+              scannedEligibleCount: rows.length,
+              excludedCount: excluded,
+              manualReviewCount: manualReview,
+              ownershipRejectionCount: ownershipRejected,
+            }
           : {
               scannedEligibleCount: rows.length,
               excludedCount: excluded,
               manualReviewCount: manualReview,
+              ownershipRejectionCount: ownershipRejected,
               approvedCount: pendingItems.length,
               approvedCreateCount: created,
               approvedUpdateCount: updated,
@@ -1178,13 +1267,29 @@ async function prepareCatalogCampaign(campaignId) {
     const creates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_CREATE"));
     const updates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_UPDATE"));
     if (!creates.length || !updates.length) {
-      fail("The mixed catalog canary requires at least one eligible create and one eligible update.", 409, "catalog_canary_mixed_required");
+      const diagnostics = afterCollect?.ownershipDiagnostics || {};
+      fail(
+        `The mixed catalog canary requires at least one eligible create and one eligible update. Eligible creates: ${creates.length}. Eligible updates: ${updates.length}. Ownership rejections: ${afterCollect?.ownershipRejectionCount || diagnostics.ownershipRejections || 0}. Checked updates: ${diagnostics.checkedUpdates || 0}. Updates without identity: ${diagnostics.noIdentity || 0}.`,
+        409,
+        "catalog_canary_mixed_required"
+      );
     }
     const selected = selectCanaryItems(creates, updates);
     const allowedIds = new Set(selected.map((item) => String(item.brownstoreProductId)));
     await GiniChangedSyncCampaign.updateOne(
       { _id: campaignId },
-      { $set: { lastSkuNormalized: "", lastBrownstoreProductId: "", scannedEligibleCount: 0 } }
+      {
+        $set: {
+          lastSkuNormalized: "",
+          lastBrownstoreProductId: "",
+          scannedEligibleCount: 0,
+          excludedCount: 0,
+          manualReviewCount: 0,
+          ownershipRejectionCount: 0,
+          ownershipDiagnostics: {},
+          exclusionReasons: {},
+        },
+      }
     );
     const refreshed = await GiniChangedSyncCampaign.findById(campaignId).lean();
     await scanCatalogCandidates(refreshed, { allowedIds });
@@ -1305,7 +1410,7 @@ async function runPreparation(campaignId) {
       for (const row of rows) {
         const productId = String(row.brownstoreProductId);
         const product = protection.productsById.get(productId) || null;
-        const decision = evaluateCandidate(row, {
+        const decision = await evaluateCandidate(row, {
           product,
           identity: protection.identitiesByProduct.get(productId) || null,
           snapshot: snapshots.get(productId) || null,
@@ -1460,6 +1565,8 @@ async function confirmationSummary(campaign, preview) {
     zeroCommissionProducts: campaign?.zeroCommissionCount || 0,
     previouslyVerifiedExclusions: campaign?.excludedCount || 0,
     manualReviewProducts: campaign?.manualReviewCount || 0,
+    ownershipRejections: campaign?.ownershipRejectionCount || 0,
+    ownershipDiagnostics: campaign?.ownershipDiagnostics || {},
     batchLimit: campaign?.batchLimit || DEFAULT_BATCH_LIMIT,
     writeConcurrency: 1,
   };

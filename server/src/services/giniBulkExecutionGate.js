@@ -26,6 +26,10 @@ export function isGiniCatalogExecutionFlagEnabled() {
   return process.env.GINI_CAMPAIGN_CATALOG_EXECUTION_ENABLED === "1";
 }
 
+export function isGiniBaselineAdoptionFlagEnabled() {
+  return process.env.GINI_BASELINE_ADOPTION_ENABLED === "1";
+}
+
 export function isIsolatedGiniTestHarness() {
   return process.env.NODE_TEST_CONTEXT != null;
 }
@@ -89,6 +93,14 @@ export function isGiniCatalogExecutionAuthorized() {
   return isGiniRealBulkExecutionEnabled() && isGiniCatalogExecutionFlagEnabled();
 }
 
+export function isGiniBaselineAdoptionAuthorized() {
+  if (isProductionRuntime()) {
+    return isGiniBaselineAdoptionFlagEnabled();
+  }
+  if (isIsolatedGiniTestExecutionEnabled()) return true;
+  return isGiniBaselineAdoptionFlagEnabled();
+}
+
 export function assertGiniCreatePilotAllowed() {
   if (!isGiniCreatePilotAuthorized()) {
     fail(
@@ -119,6 +131,16 @@ export function assertGiniCatalogExecutionAllowed() {
   }
 }
 
+export function assertGiniBaselineAdoptionAllowed() {
+  if (!isGiniBaselineAdoptionAuthorized()) {
+    fail(
+      "Local baseline adoption persistence stays disabled until GINI_BASELINE_ADOPTION_ENABLED is explicitly approved. Catalog, canary, or campaign execution flags cannot unlock adoption.",
+      403,
+      "baseline_adoption_not_authorized"
+    );
+  }
+}
+
 export function assertGiniCampaignScopeExecutionAllowed(scope = {}) {
   assertGiniBulkExecutionAllowed();
   if (scope?.mode === "create_pilot") assertGiniCreatePilotAllowed();
@@ -139,6 +161,8 @@ export function giniBulkExecutionGateStatus() {
     catalogCanaryAuthorized: isGiniCatalogCanaryAuthorized(),
     catalogExecutionFlagEnabled: isGiniCatalogExecutionFlagEnabled(),
     catalogExecutionAuthorized: isGiniCatalogExecutionAuthorized(),
+    baselineAdoptionFlagEnabled: isGiniBaselineAdoptionFlagEnabled(),
+    baselineAdoptionAuthorized: isGiniBaselineAdoptionAuthorized(),
     isolatedTestEnabled,
     realBulkExecutionEnabled: isGiniRealBulkExecutionEnabled(),
     legacyBulkWritesAllowed: isLegacyGiniBulkWriteAllowed(),

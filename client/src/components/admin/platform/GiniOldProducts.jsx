@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../../../api";
+import GiniBulkBaselineAdoption from "./GiniBulkBaselineAdoption";
 
 const BUTTON =
   "rounded-full bg-brown px-4 py-2.5 text-sm font-semibold text-cream disabled:opacity-50";
@@ -515,6 +516,8 @@ export default function GiniOldProducts({ t }) {
           </dl>
         </section>
       ) : null}
+
+      <GiniBulkBaselineAdoption t={t} />
     </div>
   );
 }

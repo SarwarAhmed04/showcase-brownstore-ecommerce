@@ -10,7 +10,7 @@ import {
   sourceFingerprint,
 } from "./giniFullSyncReadiness.js";
 import { scopedMappingStamp } from "./giniScopedPilotRevalidation.js";
-import { snapshotsForPage, identityOnlyAdoptionAllowed } from "./giniCampaignPilotScope.js";
+import { snapshotsForPage, identityOnlyAdoptionAllowedLive } from "./giniCampaignPilotScope.js";
 import { adoptionsForPage, latestAdoptedBaseline } from "./giniBaselineAdoption.js";
 import { findUnresolvedCreateEvidence, isAnyOperationallyExcludedSku } from "./giniOperationalExclusions.js";
 import { CATALOG_SIMPLE_ACTIONS } from "./giniCatalogCampaignScope.js";
@@ -193,7 +193,7 @@ export async function evaluateCatalogCandidate({
     const snapshotBlocker = snapshotOwnershipBlocker(snapshot, identity);
     if (snapshotBlocker) return { include: false, reason: snapshotBlocker, manualReview: true };
     if (!snapshot || snapshot.status !== "verified") {
-      const allowed = identityOnlyAdoptionAllowed(adoption, identity, {
+      const allowed = await identityOnlyAdoptionAllowedLive(adoption, identity, {
         productId: String(product._id),
         sku,
       });
@@ -310,7 +310,7 @@ export async function revalidateCatalogCampaignItem(
       ? await latestAdoptedBaseline(merchantId, item.brownstoreProductId)
       : null;
     if ((!snapshot || snapshot.status !== "verified") && item.verificationEvidence?.identityOnlyBaseline) {
-      const allowed = identityOnlyAdoptionAllowed(adoption, identity, {
+      const allowed = await identityOnlyAdoptionAllowedLive(adoption, identity, {
         productId: String(item.brownstoreProductId),
         sku: item.sku,
       });
