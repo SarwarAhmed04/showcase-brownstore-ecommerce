@@ -50,6 +50,7 @@ const giniBulkBaselineAdoptionSchema = new mongoose.Schema(
     rejectionReasons: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
     lastSkuNormalized: { type: String, default: "" },
     lastBrownstoreProductId: { type: String, default: "" },
+    performance: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
     lastError: { type: String, default: "" },
     pauseReason: { type: String, default: "" },
     pauseRequested: { type: Boolean, default: false },

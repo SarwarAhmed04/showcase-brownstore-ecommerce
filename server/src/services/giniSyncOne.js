@@ -402,8 +402,8 @@ export async function validateGiniSyncOneSelected(productId, mode = "") {
   return validateGiniSyncOneProduct(productId);
 }
 
-export async function verifyGiniSyncOneRemote(productId) {
-  const product = await loadProduct(productId);
+export async function verifyGiniSyncOneRemote(productId, options = {}) {
+  const product = options.product || (await loadProduct(productId));
   if (isSupportedVariantShape(classifyProductShape(product))) {
     const { verifyGiniSyncOneVariantUpdateRemote } = await import("./giniSyncOneUpdateVariants.js");
     const identity = await (await import("../models/GiniProductIdentity.js")).GiniProductIdentity.findOne({
@@ -413,9 +413,10 @@ export async function verifyGiniSyncOneRemote(productId) {
       return verifyGiniSyncOneVariantUpdateRemote(productId);
     }
   }
-  const local = await validateGiniSyncOneProduct(productId);
+  const local = options.local || (await validateGiniSyncOneProduct(productId));
   const credentials = await resolveGiniCredentials();
   const sku = local.sku;
+  let remoteGetCount = 0;
   if (!sku) {
     return {
       ...local,
@@ -433,10 +434,13 @@ export async function verifyGiniSyncOneRemote(productId) {
   let lookupError = null;
   try {
     listed = await withGiniReadRetry(() => giniListProducts({ ...credentials, timeoutMs: 15000 }, { sku, per_page: 5 }));
+    remoteGetCount += 1;
   } catch (err) {
     lookupError = err;
+    remoteGetCount += 1;
     return {
       ...local,
+      remoteGetCount,
       remoteIdentity: {
         verified: false,
         confirmedAbsent: false,
@@ -459,6 +463,7 @@ export async function verifyGiniSyncOneRemote(productId) {
   if (!Array.isArray(listed.json?.data) && !Array.isArray(listed.json)) {
     return {
       ...local,
+      remoteGetCount,
       remoteIdentity: {
         verified: false,
         confirmedAbsent: false,
@@ -501,6 +506,7 @@ export async function verifyGiniSyncOneRemote(productId) {
     const remoteId = String(listedMatch.id || "");
     if (audit?.giniProductId && String(audit.giniProductId) !== remoteId) {
       const byAuditId = await readRemoteById(credentials, audit.giniProductId);
+      remoteGetCount += 1;
       if (byAuditId && String(byAuditId.id) !== remoteId) {
         status = "mismatch";
         reason = "remote_identity_mismatch";
@@ -508,6 +514,7 @@ export async function verifyGiniSyncOneRemote(productId) {
     }
     if (status === "verified") {
       detail = (await readRemoteById(credentials, remoteId)) || listedMatch;
+      remoteGetCount += 1;
       if (!detail) {
         status = "missing";
         reason = "missing_remote_product";
@@ -525,6 +532,7 @@ export async function verifyGiniSyncOneRemote(productId) {
   } else if (audit?.giniProductId && status === "missing") {
     try {
       const byAuditId = await readRemoteById(credentials, audit.giniProductId);
+      remoteGetCount += 1;
       if (byAuditId) {
         status = "mismatch";
         reason = "remote_identity_mismatch";
@@ -547,6 +555,7 @@ export async function verifyGiniSyncOneRemote(productId) {
 
   return {
     ...local,
+    remoteGetCount,
     remoteIdentity: {
       verified: status === "verified",
       confirmedAbsent,

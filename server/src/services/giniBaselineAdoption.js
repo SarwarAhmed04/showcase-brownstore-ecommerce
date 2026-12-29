@@ -1,16 +1,27 @@
 import { GiniBaselineAdoption } from "../models/GiniBaselineAdoption.js";
+import { GiniConnection } from "../models/GiniConnection.js";
 import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
 import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
 import { GiniSyncSnapshot } from "../models/GiniSyncSnapshot.js";
 import { GiniClientError } from "./giniClient.js";
-import { validateGiniSyncOneProduct, verifyGiniSyncOneRemote } from "./giniSyncOne.js";
-import { loadPreviewContext, PRODUCT_SELECT, sourceFingerprint } from "./giniFullSyncReadiness.js";
+import { verifyGiniSyncOneRemote } from "./giniSyncOne.js";
+import { PRODUCT_SELECT, refreshAdoptionInspectionContext, sourceFingerprint } from "./giniFullSyncReadiness.js";
 import { persistIdentityIfSafe, persistVerifiedSyncOneUpdate } from "./giniVerifiedPersistence.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
 import { assertGiniBaselineAdoptionAllowed } from "./giniBulkExecutionGate.js";
 import { isOperationallyExcludedSku } from "./giniOperationalExclusions.js";
+import { inspectCollectionMapping } from "./giniCollectionMapping.js";
+import { evaluateProductVendorEligibility } from "./giniVendorMapping.js";
 import { Product } from "../models/Product.js";
-import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
+import { loadGiniCommissionRules, previewGiniProductPrice } from "../utils/giniPricing.js";
+import {
+  effectiveParentSku,
+  productAvailability,
+  productImage,
+  productStock,
+} from "../utils/giniSkuGroups.js";
+import { productHasGenuineVariants } from "../utils/giniVariantPlan.js";
+import { normalizeGiniSku, productDisplayName, vendorFromProduct } from "../utils/giniSkuMatch.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import {
   ADOPTION_EVIDENCE_VERSION,
@@ -106,13 +117,192 @@ async function ownershipBlockers(merchantId, productId, remoteId, sku) {
   return ownershipBlockersFromRows(identities, productId, remoteId, sku);
 }
 
+let adoptionInspectionStats = emptyAdoptionInspectionStats();
+
+function emptyAdoptionInspectionStats() {
+  return {
+    localValidations: 0,
+    contextReuses: 0,
+    contextReloads: 0,
+    remoteGets: 0,
+  };
+}
+
+export function adoptionInspectionPerformanceStats() {
+  return { ...adoptionInspectionStats };
+}
+
+export function resetAdoptionInspectionPerformanceStats() {
+  adoptionInspectionStats = emptyAdoptionInspectionStats();
+}
+
+function localizedText(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value.trim();
+  return String(value.en || value.ku || value.ar || "").trim();
+}
+
+async function currentAdoptionMerchant() {
+  const stored = await GiniConnection.findOne({ singletonKey: "default" }).lean();
+  const merchantId = String(stored?.merchantId || "").trim();
+  return {
+    merchantId,
+    merchantName: String(stored?.merchantName || ""),
+    connected: stored?.lastStatus === "connected" && stored?.lastAuthOk === true,
+  };
+}
+
+function collectionEligibilityFromContext(product, context) {
+  const collectionId = String(product?.collectionName?._id || product?.collectionId || "").trim();
+  if (!collectionId) {
+    return { eligible: false, blocked: true, reason: "missing_collection", review: "manual" };
+  }
+  if (!context?.merchantId) {
+    return { eligible: false, blocked: true, reason: "not_connected" };
+  }
+  const mapping = context.eligibility?.collectionById?.get(collectionId) || null;
+  if (!mapping || mapping.status === "cleared") {
+    return { eligible: false, blocked: true, reason: "unmapped_collection" };
+  }
+  const source = context.brownCollections?.get?.(collectionId) || null;
+  const inspected = inspectCollectionMapping(mapping, source, context.categorySnapshot);
+  if (!inspected.eligible) {
+    return {
+      eligible: false,
+      blocked: true,
+      reason: inspected.reasons.includes("mixed_hierarchy_review_required")
+        ? "mixed_hierarchy_review_required"
+        : inspected.reasons.includes("collection_mapping_unverified")
+          ? "collection_mapping_unverified"
+          : "stale_collection_mapping",
+      staleReasons: inspected.reasons,
+    };
+  }
+  return {
+    eligible: true,
+    blocked: false,
+    reason: "mapped_collection",
+    giniCategoryId: mapping.giniCategoryId,
+    giniSubcategoryId: mapping.giniSubcategoryId,
+    revision: mapping.revision || 1,
+  };
+}
+
+function mappedTaxonomyFromContext(product, collection, context) {
+  const snapshot = context?.categorySnapshot || null;
+  const category = (snapshot?.categories || []).find((row) => String(row.id) === String(collection?.giniCategoryId || ""));
+  const subcategory = (category?.subcategories || []).find(
+    (row) => String(row.id) === String(collection?.giniSubcategoryId || "")
+  );
+  return {
+    giniCategoryId: collection?.giniCategoryId || "",
+    giniCategoryName: category?.name || "",
+    giniSubcategoryId: collection?.giniSubcategoryId || "",
+    giniSubcategoryName: subcategory?.name || "",
+    brownCollectionId: String(product?.collectionName?._id || ""),
+  };
+}
+
+async function validateAdoptionLocalProduct(product, merchant, context) {
+  adoptionInspectionStats.localValidations += 1;
+  const sku = effectiveParentSku(product);
+  const availability = productAvailability(product);
+  const stock = productStock(product);
+  const image = productImage(product);
+  const genuineVariants = productHasGenuineVariants(product);
+  const rules = Array.isArray(context?.rules) ? context.rules : await loadGiniCommissionRules({ activeOnly: true });
+  const pricing = previewGiniProductPrice(product, rules);
+  const checks = [];
+  const add = (id, ok, reason = "") => {
+    checks.push({ id, ok: Boolean(ok), reason: ok ? "" : reason });
+  };
+
+  add("api_connection", merchant.connected, "not_connected");
+  let vendor;
+  try {
+    vendor = evaluateProductVendorEligibility(product, context?.eligibility || {});
+  } catch (err) {
+    vendor = { eligible: false, reason: err.code || "vendor_mapping" };
+  }
+  add("vendor_mapping", vendor.eligible, vendor.reason || "vendor_mapping");
+
+  let collection;
+  try {
+    collection = collectionEligibilityFromContext(product, context);
+  } catch (err) {
+    collection = { eligible: false, reason: err.code || "collection_mapping" };
+  }
+  add("collection_mapping", collection.eligible, collection.reason || "collection_mapping");
+  add("availability", availability.available, "unavailable");
+  add("sku", Boolean(sku), "missing_sku");
+  add("price", !pricing.priceReview && Number(pricing.finalPrice) > 0, pricing.priceReviewReason || "invalid_price");
+  add(
+    "stock",
+    Number.isInteger(Number(stock)) && Number(stock) >= 0 && Number(stock) <= 500000,
+    "invalid_stock"
+  );
+  add("image", Boolean(image), "missing_image");
+  add("simple_product", !genuineVariants, "genuine_variants");
+  add("commission", !pricing.priceReview, pricing.priceReviewReason || "price_review");
+
+  const vendorCard = vendorFromProduct(product);
+  return {
+    merchant,
+    product: {
+      productId: String(product._id),
+      ibsherId: String(product.ibsherId || ""),
+      name: productDisplayName(product),
+      sku,
+      itemCode: String(product.itemCode || ""),
+      vendorId: vendorCard.vendorId,
+      vendorName: vendorCard.vendorName,
+      image,
+      stock,
+      available: availability.available,
+      isActive: availability.isActive,
+      description: localizedText(product?.overrides?.description || product.description),
+      title: productDisplayName(product),
+    },
+    sku,
+    stock: Number(stock),
+    image,
+    genuineVariants,
+    vendor,
+    collection,
+    taxonomy: mappedTaxonomyFromContext(product, collection, context),
+    pricing,
+    noRuleApplies: Boolean(pricing.noRuleApplies),
+    requiresNoRuleAcknowledgment: Boolean(pricing.noRuleApplies),
+    checks,
+    blocked: checks.some((check) => !check.ok),
+    colorMappingRequired: false,
+    sizeMappingRequired: false,
+  };
+}
+
 export async function inspectGiniBaselineAdoption(productId, options = {}) {
   return inspectBaseline(productId, options);
 }
 
 async function inspectBaseline(productId, options = {}) {
-  const local = await validateGiniSyncOneProduct(productId);
-  const merchantId = String(local.merchant?.merchantId || "");
+  const merchant = await currentAdoptionMerchant();
+  const merchantId = String(merchant.merchantId || "");
+  if (!merchantId) fail("Test the Gini connection before baseline adoption.", 409, "not_connected");
+  const product = await Product.findById(productId).select(PRODUCT_SELECT).lean();
+  if (!product) fail("BrownStore product was not found.", 404, "missing_product");
+
+  const previousStamp = options.previewContext?.adoptionBaseStamp || "";
+  const context = merchantId
+    ? await refreshAdoptionInspectionContext(merchantId, options.previewContext || null)
+    : options.previewContext || {};
+  if (options.contextHolder) options.contextHolder.previewContext = context;
+  if (previousStamp && context.adoptionBaseStamp === previousStamp) adoptionInspectionStats.contextReuses += 1;
+  else adoptionInspectionStats.contextReloads += 1;
+  const startGeneration = Number(context.adoptionGeneration || 0);
+  const startStamp = String(context.adoptionStamp || "");
+  const startSource = sourceFingerprint(product);
+
+  const local = await validateAdoptionLocalProduct(product, merchant, context);
   const blockers = [];
   if (!merchantId) blockers.push("not_connected");
   if (local.merchant?.connected !== true) blockers.push("not_connected");
@@ -122,15 +312,12 @@ async function inspectBaseline(productId, options = {}) {
     if (!check.ok) blockers.push(check.reason || check.id);
   }
 
-  const product = await Product.findById(local.product.productId).select(PRODUCT_SELECT).lean();
-  const context =
-    options.previewContext ||
-    (merchantId ? await loadPreviewContext(merchantId, { liveDuplicateGroups: true }) : {});
   const liveSourceFingerprint = product ? sourceFingerprint(product) : "";
 
   let remote = null;
   if (local.sku && !isOperationallyExcludedSku(local.sku)) {
-    remote = await verifyGiniSyncOneRemote(productId);
+    remote = await verifyGiniSyncOneRemote(productId, { local, product });
+    adoptionInspectionStats.remoteGets += Number(remote?.remoteGetCount || 0);
   }
 
   const remoteIdentity = remote?.remoteIdentity || {};
@@ -147,9 +334,32 @@ async function inspectBaseline(productId, options = {}) {
   }
 
   const remoteId = String(remoteIdentity.remoteProductId || remoteDetail?.id || "");
+  const liveContext = merchantId
+    ? await refreshAdoptionInspectionContext(merchantId, context)
+    : context;
+  if (options.contextHolder) options.contextHolder.previewContext = liveContext;
+  const productAfter = await Product.findById(productId).select(PRODUCT_SELECT).lean();
+  const dependenciesChanged =
+    !productAfter ||
+    liveContext.adoptionReliable !== true ||
+    Number(liveContext.adoptionGeneration || 0) !== startGeneration ||
+    String(liveContext.adoptionStamp || "") !== startStamp ||
+    sourceFingerprint(productAfter) !== startSource;
+  if (dependenciesChanged) {
+    if (options.freshnessRetry === true) {
+      blockers.push("adoption_context_changed");
+    } else {
+      return inspectBaseline(productId, {
+        previewContext: liveContext,
+        contextHolder: options.contextHolder,
+        freshnessRetry: true,
+      });
+    }
+  }
+  const identityRows = liveContext.identities || context.identities || null;
   const ownership = merchantId
-    ? options.identities
-      ? ownershipBlockersFromRows(options.identities, local.product.productId, remoteId, local.sku)
+    ? identityRows
+      ? ownershipBlockersFromRows(identityRows, local.product.productId, remoteId, local.sku)
       : await ownershipBlockers(merchantId, local.product.productId, remoteId, local.sku)
     : { blockers: ["not_connected"] };
   blockers.push(...ownership.blockers);
@@ -171,8 +381,8 @@ async function inspectBaseline(productId, options = {}) {
   const verifiedAt = new Date();
   const remoteSku = String(remoteDetail?.sku || remoteIdentity.remoteSku || "");
   const scoped = buildScopedAdoptionEvidence({
-    product: product || { _id: local.product.productId },
-    context,
+    product: productAfter || product || { _id: local.product.productId },
+    context: liveContext,
     merchantId,
     brownstoreProductId: String(local.product.productId),
     sku: String(local.sku || ""),
@@ -227,6 +437,7 @@ async function inspectBaseline(productId, options = {}) {
       provisionalCatalogEvidence: false,
       priceAndStockMatch,
       remoteWrites: 0,
+      remoteGetCount: Number(remote?.remoteGetCount || 0),
       evidenceVersion: ADOPTION_EVIDENCE_VERSION,
       scopedDependencies: scoped.dependencies,
     },

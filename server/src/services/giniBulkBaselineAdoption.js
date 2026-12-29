@@ -8,7 +8,7 @@ import { GiniBaselineAdoption } from "../models/GiniBaselineAdoption.js";
 import { GiniBulkBaselineAdoption } from "../models/GiniBulkBaselineAdoption.js";
 import { GiniBulkBaselineAdoptionItem } from "../models/GiniBulkBaselineAdoptionItem.js";
 import { GiniClientError } from "./giniClient.js";
-import { loadPreviewContext } from "./giniFullSyncReadiness.js";
+import { loadPreviewContext, refreshAdoptionInspectionContext } from "./giniFullSyncReadiness.js";
 import { completedChangedPreviewForCatalog } from "./giniChangedSyncCampaign.js";
 import {
   inspectGiniBaselineAdoption,
@@ -28,6 +28,7 @@ import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 
 export const ADOPTION_PILOT_MAX_PARENT_PRODUCTS = 5;
+export const RECOVERY_INVENTORY_CONCURRENCY = 2;
 const PAGE_SIZE = 25;
 const ACTIVE_STATUSES = ["previewing", "running", "pausing"];
 const OPEN_STATUSES = [
@@ -115,6 +116,7 @@ function publicJob(job) {
     rejectionReasons: job.rejectionReasons || {},
     lastError: job.lastError || "",
     pauseReason: job.pauseReason || "",
+    performance: job.performance || {},
     remoteWrites: 0,
     noRemoteWrite: true,
     catalogAuditUsed: false,
@@ -271,15 +273,86 @@ function itemStatusForInspection(inspection) {
   return "eligible";
 }
 
-async function inspectCandidate(productId, { previewContext, identities }) {
-  const inspection = await inspectGiniBaselineAdoption(productId, { previewContext, identities });
+async function inspectCandidate(productId, { previewContext, identities, contextHolder }) {
+  const inspection = await inspectGiniBaselineAdoption(productId, { previewContext, identities, contextHolder });
   return inspection;
 }
 
+async function inspectRecoveryCandidate(productId, { previewContext, contextHolder }) {
+  return inspectGiniBaselineAdoption(productId, { previewContext, contextHolder });
+}
+
+function emptyInventoryPerformance() {
+  return {
+    concurrency: RECOVERY_INVENTORY_CONCURRENCY,
+    processedCount: 0,
+    getRequestCount: 0,
+    totalDurationMs: 0,
+    rateLimitCount: 0,
+    productsPerMinute: 0,
+    getRequestsPerProduct: 0,
+    averageDurationMs: 0,
+    remainingCount: 0,
+    estimatedRemainingMs: 0,
+    updatedAt: null,
+  };
+}
+
+function summarizeInventoryPerformance(stats, remainingCount) {
+  const processedCount = Number(stats.processedCount || 0);
+  const totalDurationMs = Number(stats.totalDurationMs || 0);
+  const elapsedMs = Math.max(1, Date.now() - Number(stats.startedAtMs || Date.now()));
+  const productsPerMinute = processedCount > 0 ? (processedCount * 60000) / elapsedMs : 0;
+  const averageDurationMs = processedCount > 0 ? totalDurationMs / processedCount : 0;
+  const remaining = Math.max(0, Number(remainingCount || 0));
+  return {
+    concurrency: RECOVERY_INVENTORY_CONCURRENCY,
+    processedCount,
+    getRequestCount: Number(stats.getRequestCount || 0),
+    totalDurationMs,
+    rateLimitCount: Number(stats.rateLimitCount || 0),
+    productsPerMinute: Number(productsPerMinute.toFixed(2)),
+    getRequestsPerProduct: processedCount > 0 ? Number((Number(stats.getRequestCount || 0) / processedCount).toFixed(2)) : 0,
+    averageDurationMs: Number(averageDurationMs.toFixed(2)),
+    remainingCount: remaining,
+    estimatedRemainingMs: productsPerMinute > 0 ? Math.round((remaining * 60000) / productsPerMinute) : 0,
+    updatedAt: new Date(),
+  };
+}
+
+async function persistInventoryPerformance(jobId, stats, remainingCount) {
+  const performance = summarizeInventoryPerformance(stats, remainingCount);
+  await GiniBulkBaselineAdoption.updateOne({ _id: jobId }, { $set: { performance, remainingCount: performance.remainingCount } });
+  return performance;
+}
+
+async function mapWithConcurrency(items, concurrency, workerFn, shouldStop) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  let stopped = false;
+  async function run() {
+    while (true) {
+      if (stopped || (typeof shouldStop === "function" && (await shouldStop()))) {
+        stopped = true;
+        return;
+      }
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      results[index] = await workerFn(items[index], index);
+      if (results[index]?.stop) stopped = true;
+    }
+  }
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => run());
+  await Promise.all(workers);
+  return { results, stopped };
+}
+
 async function runPreview(jobId) {
-  const previewContext = await loadPreviewContext(
-    (await GiniBulkBaselineAdoption.findById(jobId).lean())?.merchantId,
-    { liveDuplicateGroups: true }
+  const merchantId = (await GiniBulkBaselineAdoption.findById(jobId).lean())?.merchantId;
+  const previewContext = await refreshAdoptionInspectionContext(
+    merchantId,
+    await loadPreviewContext(merchantId, { liveDuplicateGroups: true })
   );
   let identities = null;
   while (true) {
@@ -524,7 +597,10 @@ async function adoptOneItem(job, item, administrator) {
     owner,
   });
   try {
-    const previewContext = await loadPreviewContext(job.merchantId, { liveDuplicateGroups: true });
+    const previewContext = await refreshAdoptionInspectionContext(
+      job.merchantId,
+      await loadPreviewContext(job.merchantId, { liveDuplicateGroups: true })
+    );
     const identities = await loadIdentities(job.merchantId);
     const persisted = await persistInspectedBaselineAdoption({
       expected: claimed,
@@ -1345,7 +1421,10 @@ async function writeRecoveredInspection(job, productId, fallbackSku, inspection)
 async function runRecoveryPreview(jobId) {
   const job = await GiniBulkBaselineAdoption.findById(jobId).lean();
   if (!job) return;
-  const previewContext = await loadPreviewContext(job.merchantId, { liveDuplicateGroups: true });
+  const previewContext = await refreshAdoptionInspectionContext(
+    job.merchantId,
+    await loadPreviewContext(job.merchantId, { liveDuplicateGroups: true })
+  );
   const identities = await loadIdentities(job.merchantId);
   const selected = job.recoverySelection?.pairs || [];
   for (const pair of selected) {
@@ -1424,22 +1503,54 @@ async function runRecoveryPreview(jobId) {
   );
 }
 
+async function sourceEligibleCount(sourceJobId) {
+  return GiniBulkBaselineAdoptionItem.countDocuments({
+    jobId: String(sourceJobId),
+    status: "eligible",
+  });
+}
+
+async function inventoryStopState(jobId) {
+  const live = await GiniBulkBaselineAdoption.findById(jobId).lean();
+  if (!live) return { live: null, stop: true, cancel: false, pause: false };
+  return {
+    live,
+    stop: live.cancelRequested === true || live.pauseRequested === true,
+    cancel: live.cancelRequested === true,
+    pause: live.pauseRequested === true,
+  };
+}
+
 async function runRecoveryInventory(jobId) {
   const started = await GiniBulkBaselineAdoption.findById(jobId).lean();
   if (!started) return;
-  const previewContext = await loadPreviewContext(started.merchantId, { liveDuplicateGroups: true });
-  let identities = null;
+  const contextHolder = {
+    previewContext: await refreshAdoptionInspectionContext(
+      started.merchantId,
+      await loadPreviewContext(started.merchantId, { liveDuplicateGroups: true })
+    ),
+  };
+  const totalCandidates = await sourceEligibleCount(started.sourceAdoptionJobId);
+  const stats = {
+    ...emptyInventoryPerformance(),
+    startedAtMs: Date.now(),
+    processedCount: Number(started.performance?.processedCount || 0),
+    getRequestCount: Number(started.performance?.getRequestCount || 0),
+    totalDurationMs: Number(started.performance?.totalDurationMs || 0),
+    rateLimitCount: Number(started.performance?.rateLimitCount || 0),
+  };
   while (true) {
-    const live = await GiniBulkBaselineAdoption.findById(jobId).lean();
+    const stopState = await inventoryStopState(jobId);
+    const live = stopState.live;
     if (!live) return;
-    if (live.cancelRequested) {
+    if (stopState.cancel) {
       await GiniBulkBaselineAdoption.updateOne(
         { _id: jobId },
         { $set: { status: "cancelled", finishedAt: new Date(), lastError: "Adoption recovery inventory was cancelled." } }
       );
       return;
     }
-    if (live.pauseRequested) {
+    if (stopState.pause) {
       await GiniBulkBaselineAdoption.updateOne(
         { _id: jobId },
         { $set: { status: "preview_paused", pauseReason: "Adoption recovery inventory was paused.", pauseRequested: false } }
@@ -1466,6 +1577,7 @@ async function runRecoveryInventory(jobId) {
       .lean();
     if (!rows.length) {
       const counts = await recountJob(jobId);
+      const performance = summarizeInventoryPerformance(stats, 0);
       await GiniBulkBaselineAdoption.updateOne(
         { _id: jobId },
         {
@@ -1474,50 +1586,119 @@ async function runRecoveryInventory(jobId) {
             finishedAt: new Date(),
             lastError: "",
             remainingCount: 0,
+            performance,
             ...counts,
           },
         }
       );
       return;
     }
-    if (!identities) identities = await loadIdentities(live.merchantId);
-    for (const row of rows) {
-      const productId = String(row.brownstoreProductId);
-      const existing = await classifyExistingMerchantAdoption(live.merchantId, productId, row.sku);
-      if (existing.adopted) {
-        await writeRecoveredOwnership(live, row, existing);
+    contextHolder.previewContext = await refreshAdoptionInspectionContext(live.merchantId, contextHolder.previewContext);
+    const page = await mapWithConcurrency(
+      rows,
+      RECOVERY_INVENTORY_CONCURRENCY,
+      async (row) => {
+        const productId = String(row.brownstoreProductId);
+        const startedAt = Date.now();
+        const existing = await classifyExistingMerchantAdoption(live.merchantId, productId, row.sku);
+        if (existing.adopted) {
+          return {
+            row,
+            kind: "ownership",
+            existing,
+            durationMs: Date.now() - startedAt,
+            getRequestCount: 0,
+          };
+        }
+        let inspection;
+        try {
+          inspection = await inspectRecoveryCandidate(productId, {
+            previewContext: contextHolder.previewContext,
+            contextHolder,
+          });
+        } catch (err) {
+          inspection = {
+            merchantId: live.merchantId,
+            brownstoreProductId: productId,
+            sku: String(row.sku || ""),
+            result: "blocked",
+            blockers: [err.code || "inspection_failed"],
+            fingerprint: "",
+            evidence: { lookupFailed: err.code === "lookup_failed" },
+          };
+        }
+        const rateLimited =
+          inspection.evidence?.remoteReason === "rate_limited" || (inspection.blockers || []).includes("rate_limited");
+        return {
+          row,
+          kind: "inspection",
+          inspection,
+          rateLimited,
+          stop: rateLimited,
+          durationMs: Date.now() - startedAt,
+          getRequestCount: Number(inspection.evidence?.remoteGetCount || 0),
+        };
+      },
+      async () => {
+        const current = await inventoryStopState(jobId);
+        return current.stop;
+      }
+    );
+
+    let rateLimited = false;
+    let completed = 0;
+    for (const result of page.results) {
+      if (!result) continue;
+      if (result.rateLimited) {
+        rateLimited = true;
+        stats.rateLimitCount += 1;
         continue;
       }
-      let inspection;
-      try {
-        inspection = await inspectCandidate(productId, { previewContext, identities });
-      } catch (err) {
-        inspection = {
-          merchantId: live.merchantId,
-          brownstoreProductId: productId,
-          sku: String(row.sku || ""),
-          result: "blocked",
-          blockers: [err.code || "inspection_failed"],
-          fingerprint: "",
-          evidence: { lookupFailed: err.code === "lookup_failed" },
-        };
+      if (result.kind === "ownership") {
+        await writeRecoveredOwnership(live, result.row, result.existing);
+      } else {
+        await writeRecoveredInspection(live, String(result.row.brownstoreProductId), result.row.sku, result.inspection);
       }
-      if (inspection.evidence?.remoteReason === "rate_limited" || (inspection.blockers || []).includes("rate_limited")) {
+      completed += 1;
+      stats.processedCount += 1;
+      stats.getRequestCount += Number(result.getRequestCount || 0);
+      stats.totalDurationMs += Number(result.durationMs || 0);
+    }
+
+    const writtenCount = await GiniBulkBaselineAdoptionItem.countDocuments({ jobId: String(jobId) });
+    await persistInventoryPerformance(jobId, stats, Math.max(0, totalCandidates - writtenCount));
+
+    if (rateLimited) {
+      await GiniBulkBaselineAdoption.updateOne(
+        { _id: jobId },
+        {
+          $set: {
+            status: "preview_paused",
+            pauseReason: "Gini rate-limited the read-only adoption recovery inventory.",
+            pauseRequested: false,
+            lastError: "",
+          },
+        }
+      );
+      return;
+    }
+
+    const after = await inventoryStopState(jobId);
+    if (after.cancel || after.pause || completed !== rows.length) {
+      if (after.cancel) {
         await GiniBulkBaselineAdoption.updateOne(
           { _id: jobId },
-          {
-            $set: {
-              status: "preview_paused",
-              pauseReason: "Gini rate-limited the read-only adoption recovery inventory.",
-              pauseRequested: false,
-              lastError: "",
-            },
-          }
+          { $set: { status: "cancelled", finishedAt: new Date(), lastError: "Adoption recovery inventory was cancelled." } }
         );
-        return;
+      } else {
+        await GiniBulkBaselineAdoption.updateOne(
+          { _id: jobId },
+          { $set: { status: "preview_paused", pauseReason: "Adoption recovery inventory was paused.", pauseRequested: false } }
+        );
       }
-      await writeRecoveredInspection(live, productId, row.sku, inspection);
+      return;
     }
+
     const last = rows[rows.length - 1];
     await GiniBulkBaselineAdoption.updateOne(
       { _id: jobId },

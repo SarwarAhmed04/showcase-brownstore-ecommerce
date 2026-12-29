@@ -287,6 +287,8 @@ export function resetPreviewContextCache() {
   previewContextLoads = 0;
   previewContextHits = 0;
   previewContextIdentityRefreshes = 0;
+  publishedAdoptionContext = null;
+  adoptionGeneration = 0;
 }
 
 export function setPreviewContextCacheEnabled(value) {
@@ -354,6 +356,133 @@ async function previewContextStampParts(merchantId) {
   const identityStamp = `${parts[14] || ""}|${parts[15] || ""}`;
   const baseStamp = [...parts.slice(0, 14), ...parts.slice(16)].join("|");
   return { stamp, baseStamp, identityStamp };
+}
+
+let adoptionRefreshChain = Promise.resolve();
+let publishedAdoptionContext = null;
+let adoptionGeneration = 0;
+
+async function adoptionCatalogProductStamp() {
+  const rows = await Product.aggregate([
+    {
+      $group: {
+        _id: null,
+        count: { $sum: 1 },
+        latest: { $max: "$updatedAt" },
+        stampSum: { $sum: { $ifNull: [{ $toLong: "$updatedAt" }, 0] } },
+      },
+    },
+  ]);
+  if (!rows[0] && (await Product.countDocuments()) > 0) return null;
+  const products = rows[0] || {};
+  return [products.count || 0, products.latest || "", products.stampSum || 0].join(":");
+}
+
+async function adoptionIdentityStamp(merchantId) {
+  const rows = await GiniProductIdentity.aggregate([
+    { $match: { merchantId: String(merchantId || "") } },
+    {
+      $group: {
+        _id: null,
+        count: { $sum: 1 },
+        latest: { $max: "$updatedAt" },
+        stampSum: { $sum: { $ifNull: [{ $toLong: "$updatedAt" }, 0] } },
+      },
+    },
+  ]);
+  const identities = rows[0] || {};
+  return [identities.count || 0, identities.latest || "", identities.stampSum || 0].join(":");
+}
+
+export async function adoptionInspectionStampParts(merchantId) {
+  const preview = await previewContextStampParts(merchantId);
+  try {
+    const productStamp = await adoptionCatalogProductStamp();
+    const identityStamp = await adoptionIdentityStamp(merchantId);
+    if (productStamp == null || identityStamp == null) {
+      return { ...preview, reliable: false };
+    }
+    return {
+      reliable: true,
+      stamp: `${preview.stamp}|${productStamp}|${identityStamp}`,
+      baseStamp: `${preview.baseStamp}|${productStamp}`,
+      identityStamp,
+    };
+  } catch {
+    return { ...preview, reliable: false };
+  }
+}
+
+function stampAdoptionContext(context, parts, generation) {
+  if (!context) return context;
+  context.adoptionStamp = parts.stamp;
+  context.adoptionBaseStamp = parts.baseStamp;
+  context.adoptionIdentityStamp = parts.identityStamp;
+  context.adoptionGeneration = generation;
+  context.adoptionReliable = parts.reliable === true;
+  return context;
+}
+
+function cloneAdoptionContext(context) {
+  if (!context) return context;
+  return {
+    ...context,
+    eligibility: context.eligibility ? { ...context.eligibility } : context.eligibility,
+  };
+}
+
+async function refreshAdoptionIdentities(merchantId, context) {
+  const identities = await GiniProductIdentity.find({ merchantId }).lean();
+  context.identities = identities;
+  context.identityByProduct = new Map(identities.map((row) => [String(row.brownstoreProductId), row]));
+  context.identityBySku = new Map(identities.map((row) => [normalizeGiniSku(row.sku), row]));
+  context.identityByRemoteId = new Map(identities.map((row) => [String(row.giniProductId), row]));
+  if (context.eligibility) context.eligibility.identityBySku = context.identityBySku;
+  return context;
+}
+
+async function refreshAdoptionInspectionContextLocked(merchantId, context = null) {
+  const key = String(merchantId || "");
+  if (!key) return context || {};
+  const parts = await adoptionInspectionStampParts(key);
+  const current =
+    publishedAdoptionContext && String(publishedAdoptionContext.merchantId || "") === key
+      ? publishedAdoptionContext
+      : context && String(context.merchantId || "") === key
+        ? context
+        : null;
+
+  if (parts.reliable && current?.adoptionStamp === parts.stamp && current?.adoptionGeneration) {
+    return current;
+  }
+
+  if (
+    parts.reliable &&
+    current &&
+    current.adoptionBaseStamp === parts.baseStamp &&
+    current.adoptionIdentityStamp !== parts.identityStamp
+  ) {
+    const next = cloneAdoptionContext(current);
+    await refreshAdoptionIdentities(key, next);
+    adoptionGeneration += 1;
+    publishedAdoptionContext = stampAdoptionContext(next, parts, adoptionGeneration);
+    return publishedAdoptionContext;
+  }
+
+  const fresh = await loadPreviewContext(key, { liveDuplicateGroups: true, bypassCache: true });
+  adoptionGeneration += 1;
+  publishedAdoptionContext = stampAdoptionContext(fresh, parts.reliable ? parts : { ...parts, stamp: parts.stamp, baseStamp: parts.baseStamp, identityStamp: parts.identityStamp }, adoptionGeneration);
+  if (!parts.reliable) publishedAdoptionContext.adoptionReliable = false;
+  return publishedAdoptionContext;
+}
+
+export async function refreshAdoptionInspectionContext(merchantId, context = null) {
+  const run = adoptionRefreshChain.then(() => refreshAdoptionInspectionContextLocked(merchantId, context));
+  adoptionRefreshChain = run.then(
+    () => {},
+    () => {}
+  );
+  return run;
 }
 
 export async function syncPreviewIdentityStamp(merchantId) {
@@ -484,6 +613,7 @@ async function loadPreviewContextUncached(merchantId, { liveDuplicateGroups = tr
 export async function loadPreviewContext(merchantId, options = {}) {
   const { stamp, baseStamp, identityStamp } = await previewContextStampParts(merchantId);
   if (
+    options.bypassCache !== true &&
     previewContextCacheEnabled &&
     previewContextCache &&
     previewContextCache.merchantId === String(merchantId) &&
@@ -502,7 +632,7 @@ export async function loadPreviewContext(merchantId, options = {}) {
   }
   previewContextLoads += 1;
   const context = await loadPreviewContextUncached(merchantId, options);
-  if (previewContextCacheEnabled) {
+  if (previewContextCacheEnabled && options.bypassCache !== true) {
     previewContextCache = { merchantId: String(merchantId), stamp, baseStamp, identityStamp, context };
   }
   return context;
