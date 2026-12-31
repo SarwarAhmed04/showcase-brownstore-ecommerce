@@ -488,6 +488,12 @@ function previewFingerprint(verified) {
 
 export async function previewGiniSyncOneUpdateVariants(productId, administrator = {}) {
   const verified = await verifyGiniSyncOneVariantUpdateRemote(productId);
+  const { assertRejectedAdoptionWriteAllowed } = await import("./giniAdoptionCompletionReview.js");
+  await assertRejectedAdoptionWriteAllowed(verified.merchant?.merchantId, {
+    productId,
+    sku: verified.sku,
+    remoteGiniId: verified.remoteIdentity?.giniProductId || "",
+  });
   const upToDate = verified.resolution.ok && verified.resolution.rows.every((row) => !row.changed);
   const blocked = verified.blocked || !verified.remoteIdentity.verified;
   const payload = {
@@ -773,6 +779,12 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
     });
     claimedPreview = await claimReadyGiniPreview(preview._id);
     preview = claimedPreview;
+    const { assertRejectedAdoptionWriteAllowed } = await import("./giniAdoptionCompletionReview.js");
+    await assertRejectedAdoptionWriteAllowed(preview.merchantId, {
+      productId: preview.brownstoreProductId,
+      sku: preview.sku,
+      remoteGiniId: preview.remoteGiniId || preview.giniProductId || "",
+    });
     const verified = await verifyGiniSyncOneVariantUpdateRemote(preview.brownstoreProductId);
     if (verified.remoteIdentity?.lookupFailed) {
       await expireGiniPreviewAfterLookupFailure(claimedPreview);

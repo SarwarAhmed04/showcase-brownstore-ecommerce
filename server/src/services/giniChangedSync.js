@@ -810,6 +810,30 @@ async function runSnapshotComparison(job, context, snapshot) {
   return { stopped: "" };
 }
 
+async function applyRejectedAdoptionPreviewExclusions(merchantId, jobId) {
+  const { loadRejectedAdoptionExclusions } = await import("./giniAdoptionCompletionReview.js");
+  const exclusions = await loadRejectedAdoptionExclusions(merchantId);
+  if (!exclusions.items.length) return;
+  const clauses = [];
+  if (exclusions.productIds.size) clauses.push({ brownstoreProductId: { $in: [...exclusions.productIds] } });
+  if (exclusions.skus.size) clauses.push({ skuNormalized: { $in: [...exclusions.skus] } });
+  if (exclusions.remoteIds.size) clauses.push({ remoteGiniId: { $in: [...exclusions.remoteIds] } });
+  if (!clauses.length) return;
+  await GiniFullSyncPreviewResult.updateMany(
+    { merchantId, jobId: String(jobId), $or: clauses },
+    {
+      $set: {
+        proposedAction: "BLOCKED",
+        primaryBlocker: "adoption_rejected_excluded",
+        localEligible: false,
+        remoteComplete: true,
+        changeType: "adoption_rejected_excluded",
+      },
+      $addToSet: { blockers: "adoption_rejected_excluded" },
+    }
+  );
+}
+
 async function runChangedPreview(jobId) {
   let secrets = [];
   try {
@@ -897,6 +921,7 @@ async function runChangedPreview(jobId) {
     await touchJob(jobId, { exceptionEligibleCount, exceptionProcessedCount: 0 });
     const remote = await runRemoteVerification(await GiniFullSyncPreviewJob.findById(jobId).lean(), context, credentials);
     if (remote.stopped) return;
+    await applyRejectedAdoptionPreviewExclusions(job.merchantId, jobId);
     const remaining = await GiniFullSyncPreviewResult.countDocuments({
       merchantId: job.merchantId,
       jobId: String(jobId),

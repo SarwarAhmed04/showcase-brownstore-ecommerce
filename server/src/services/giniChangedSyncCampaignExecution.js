@@ -33,6 +33,12 @@ import {
 } from "./giniBulkExecutionGate.js";
 import { assertGiniSafetyIndexes } from "./giniSafetyIndexes.js";
 import { assertFrozenPilotScope, isCatalogCampaignScope, isCreatePilotScope } from "./giniCampaignPilotScope.js";
+import { isCatalogCanaryScope, isCatalogScope } from "./giniCatalogCampaignScope.js";
+import {
+  assertBulkCatalogItemsExcludeCanaryCreates,
+  assertSuccessfulMixedCanaryForBulk,
+  recordSuccessfulCanaryProvenance,
+} from "./giniCatalogCanaryAuthorization.js";
 import { assertGiniCreatePilotAllowed } from "./giniBulkExecutionGate.js";
 import { loadCatalogPreviewContext, revalidateCatalogCampaignItem } from "./giniCatalogCampaignRevalidation.js";
 import { Product } from "../models/Product.js";
@@ -109,6 +115,12 @@ function fingerprintOf(parts) {
 
 function assertExecutionAllowed(scope = {}) {
   assertGiniCampaignScopeExecutionAllowed(scope);
+}
+
+async function assertCatalogCanaryBeforeBulk(campaign) {
+  if (!isCatalogScope(campaign?.approvalScope)) return;
+  const valid = await assertSuccessfulMixedCanaryForBulk(campaign.merchantId);
+  await assertBulkCatalogItemsExcludeCanaryCreates(campaign, valid.provenance);
 }
 
 function conservativeCooldownMs(retryAfter, remaining) {
@@ -253,6 +265,9 @@ async function assertResumeGuards(campaign, merchant) {
   if (Number(config?.concurrency || 1) !== 1) fail("Write concurrency must remain 1.", 409, "invalid_concurrency");
   await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
   assertExecutionAllowed(campaign.approvalScope);
+  await assertCatalogCanaryBeforeBulk(campaign);
+  const { assertCampaignItemsExcludeRejectedAdoption } = await import("./giniAdoptionCompletionReview.js");
+  await assertCampaignItemsExcludeRejectedAdoption(campaign);
   if (isCreatePilotScope(campaign.approvalScope)) assertGiniCreatePilotAllowed();
   await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });
   await assertGiniSafetyIndexes();
@@ -718,6 +733,7 @@ async function runCampaignExecution(campaignId) {
       try {
         await assertCampaignAuthorizationCurrent(live, live.merchantId);
         assertExecutionAllowed(live.approvalScope);
+        await assertCatalogCanaryBeforeBulk(live);
         if (isCreatePilotScope(live.approvalScope)) assertGiniCreatePilotAllowed();
         await assertFrozenPilotScope(live, { liveRemoteCheck: isCreatePilotScope(live.approvalScope) });
       } catch (err) {
@@ -859,6 +875,9 @@ async function runCampaignExecution(campaignId) {
         },
       }
     );
+    if (isCatalogCanaryScope((await GiniChangedSyncCampaign.findById(campaignId).lean())?.approvalScope)) {
+      await recordSuccessfulCanaryProvenance(campaignId);
+    }
   } catch (err) {
     const lostOwnership = /ownership was lost/i.test(err?.message || "") || ["lost_lock_ownership", "lost_worker_ownership"].includes(err?.code);
     await GiniChangedSyncCampaign.updateOne(
@@ -896,6 +915,9 @@ export async function startGiniChangedSyncCampaignExecution(input = {}, administ
   }
   if (Number(campaign.frozenConcurrency || 1) !== 1) fail("Write concurrency must remain 1.", 409, "invalid_concurrency");
   assertExecutionAllowed(campaign.approvalScope);
+  await assertCatalogCanaryBeforeBulk(campaign);
+  const { assertCampaignItemsExcludeRejectedAdoption } = await import("./giniAdoptionCompletionReview.js");
+  await assertCampaignItemsExcludeRejectedAdoption(campaign);
   await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
   if (isCreatePilotScope(campaign.approvalScope)) assertGiniCreatePilotAllowed();
   await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });

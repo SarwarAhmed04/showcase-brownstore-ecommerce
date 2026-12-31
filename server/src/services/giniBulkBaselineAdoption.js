@@ -835,9 +835,56 @@ export async function getGiniBulkBaselineAdoptionStatus() {
   const merchant = await currentMerchant().catch(() => null);
   const gate = giniBulkExecutionGateStatus();
   if (!merchant?.merchantId) return { job: publicJob(null), gate, backup: null };
-  const job = await latestJob(merchant.merchantId);
+  let job = await GiniBulkBaselineAdoption.findOne({ merchantId: String(merchant.merchantId) })
+    .select("-approvalScope.pairs")
+    .sort({ createdAt: -1 })
+    .lean();
+  const scopeSize = Math.max(
+    Number(job?.remainingCount || 0),
+    Number(job?.eligibleCount || 0),
+    Number(job?.adoptedCount || 0) + Number(job?.rejectedCount || 0),
+    Number(job?.scannedCount || 0)
+  );
+  if (job && (job.phase !== "adoption_bulk" || scopeSize <= 20)) {
+    job = await latestJob(merchant.merchantId);
+  }
   const backup = await evaluateGiniBackupPreflight(merchant.merchantId);
-  return { job: publicJob(job), gate, backup };
+  const { getAdoptionCompletionReviewStatus, loadRejectedAdoptionExclusions } = await import("./giniAdoptionCompletionReview.js");
+  const { catalogReadinessStatus } = await import("./giniCatalogCanaryAuthorization.js");
+  const review = await getAdoptionCompletionReviewStatus(merchant.merchantId);
+  const exclusions = await loadRejectedAdoptionExclusions(merchant.merchantId);
+  const catalogReadiness = await catalogReadinessStatus(merchant.merchantId, review);
+  const validationOk = review.validation?.ok === true;
+  return {
+    job: publicJob(job),
+    gate,
+    backup,
+    review: {
+      adoptionReadinessState: review.adoptionReadinessState,
+      changedSyncReadinessState: catalogReadiness.adoptionReadinessState || review.adoptionReadinessState,
+      reviewRequired: review.reviewRequired === true,
+      reviewId: review.review?._id ? String(review.review._id) : "",
+      reviewedAt: review.review?.reviewedAt || null,
+      reviewReason: review.review?.reviewReason || "",
+      approvedCount: validationOk ? review.validation?.approvedCount || 0 : null,
+      adoptedCount: validationOk ? review.validation?.adoptedCount || 0 : null,
+      rejectedCount: validationOk ? review.validation?.rejectedCount || 0 : null,
+      remainingCount: validationOk ? review.validation?.remainingCount || 0 : null,
+      unverifiedApprovedCount: job?.approvalScope?.pairs?.length || job?.eligibleCount || 0,
+      unverifiedAdoptedCount: job?.adoptedCount || 0,
+      unverifiedRejectedCount: job?.rejectedCount || 0,
+      unverifiedRemainingCount: job?.remainingCount || 0,
+      countersVerified: validationOk,
+      rejectedByReason: review.rejectedByReason || {},
+      excludedSkus: [...exclusions.skus],
+      validationOk,
+      validationReason: review.validation?.reason || "",
+      repairRequired: review.repairRequired === true || review.validation?.reason === "adoption_partial_persistence",
+      blockingReason: review.validation?.ok === true ? review.adoptionReadinessState : review.validation?.reason || review.adoptionReadinessState,
+      scopeFingerprint: review.job?.scopeFingerprint || review.job?.approvalScope?.scopeFingerprint || "",
+      adoptionJobId: review.job?._id ? String(review.job._id) : "",
+    },
+  };
 }
 
 export async function listGiniBulkBaselineAdoptionItems(query = {}) {
@@ -1724,7 +1771,7 @@ export async function startGiniBulkBaselineAdoptionRecoveryPreview(input = {}, a
   if (!sourceJobId) fail("Select the preserved adoption preview to recover.", 400, "recovery_source_required");
   const source = await GiniBulkBaselineAdoption.findOne({ _id: sourceJobId, merchantId: merchant.merchantId }).lean();
   if (!source) fail("The preserved adoption preview was not found.", 404, "missing_adoption_job");
-  if (source.status !== "completed_with_issues") {
+  if (source.status !== "completed_with_issues" || source.phase !== "adoption_pilot") {
     fail("Failed-pilot recovery requires the preserved failed adoption job.", 409, "recovery_source_unavailable");
   }
   const approvedIds = failedPilotScopeIds(source);

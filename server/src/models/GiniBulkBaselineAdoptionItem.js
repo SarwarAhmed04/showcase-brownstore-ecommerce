@@ -57,6 +57,7 @@ const giniBulkBaselineAdoptionItemSchema = new mongoose.Schema(
 giniBulkBaselineAdoptionItemSchema.index({ jobId: 1, brownstoreProductId: 1 }, { unique: true });
 giniBulkBaselineAdoptionItemSchema.index({ jobId: 1, skuNormalized: 1, brownstoreProductId: 1 });
 giniBulkBaselineAdoptionItemSchema.index({ jobId: 1, status: 1, skuNormalized: 1 });
+giniBulkBaselineAdoptionItemSchema.index({ jobId: 1, status: 1, giniProductId: 1 });
 
 export const GiniBulkBaselineAdoptionItem = mongoose.model(
   "GiniBulkBaselineAdoptionItem",

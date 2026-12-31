@@ -62,6 +62,7 @@ import { resetGiniSyncOneLocks } from "./services/giniSyncOne.js";
 import { setGiniImageFetch } from "./utils/giniImageDownload.js";
 import { setGiniImageIntegrityFetch } from "./utils/giniImageIntegrity.js";
 import { setGiniRetrySleep } from "./utils/giniRetry.js";
+import { authorizeCatalogBulkWithMixedCanary } from "./testHelpers/giniMixedCanaryAuthorization.js";
 import { translations } from "../../client/src/i18n.js";
 import {
   campaignConfirmVisible,
@@ -319,7 +320,37 @@ async function confirmCampaign(campaignId, extra = {}) {
   });
 }
 
+async function authorizeBulkCatalog() {
+  await authorizeCatalogBulkWithMixedCanary({
+    call,
+    createNew: (sku) => createProduct({ ibsherId: sku, extras: { stock: 2 } }),
+    createUpdate: (sku) => createProduct({ ibsherId: sku, extras: { stock: 4, price: 100000 } }),
+    seedUpdate: async (product, remoteId) => {
+      const remote = {
+        id: remoteId,
+        sku: product.itemCode,
+        name: product.itemCode,
+        description: "Local description",
+        price: 10,
+        quantity: 1,
+        is_visible: 1,
+        variants: [],
+      };
+      remoteProducts.push(remote);
+      await seedOwnedRemote(product, remote);
+    },
+    mapCollection,
+    runChangedPreview,
+    waitForPreparation: waitForGiniChangedCampaignPreparation,
+    waitForExecution: waitForGiniChangedCampaignExecution,
+    waitForFullSync: waitForGiniFullSyncWorker,
+  });
+  createCount = 0;
+  writes.length = 0;
+}
+
 async function prepareAndConfirmCampaign() {
+  await authorizeBulkCatalog();
   const prepared = await prepareCampaign();
   const confirmed = await confirmCampaign(prepared.campaign.id);
   assert.equal(confirmed.status, 200);
@@ -344,7 +375,7 @@ async function campaignStatus() {
   return call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
 }
 
-describe("Gini Phase 14E bulk Changed Sync UI and integration", { concurrency: 1, timeout: 180000 }, () => {
+describe("Gini Phase 14E bulk Changed Sync UI and integration", { concurrency: 1, timeout: 300000 }, () => {
   before(async () => {
     memory = await MongoMemoryServer.create();
     await mongoose.connect(memory.getUri("brownstore-gini-phase14e"));
@@ -683,8 +714,8 @@ describe("Gini Phase 14E bulk Changed Sync UI and integration", { concurrency: 1
     await createProduct({ ibsherId: "RECON-UI-2", extras: { stock: 2 } });
     await mapCollection();
     await runChangedPreview();
-    writeMode = "uncertain";
     const campaign = await prepareAndConfirmCampaign();
+    writeMode = "uncertain";
     writes.length = 0;
     await startCampaign(campaign.id);
     await waitForGiniChangedCampaignExecution();

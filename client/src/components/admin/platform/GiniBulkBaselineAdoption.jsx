@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../../api";
 
 const BUTTON =
@@ -31,20 +31,42 @@ export default function GiniBulkBaselineAdoption({ t }) {
   const [ackNoRemote, setAckNoRemote] = useState(false);
   const [ackLocal, setAckLocal] = useState(false);
   const [ackScope, setAckScope] = useState(false);
+  const [review, setReview] = useState(null);
+  const [reviewReason, setReviewReason] = useState("");
+  const [reviewConfirm, setReviewConfirm] = useState(false);
+  const [recoveryReason, setRecoveryReason] = useState("");
+  const [recoveryConfirm, setRecoveryConfirm] = useState(false);
+  const [repairReason, setRepairReason] = useState("");
+  const [repairConfirm, setRepairConfirm] = useState(false);
+  const loadBusy = useRef(false);
+  const loadQueued = useRef(false);
 
   const live = job || {};
   const running = ["previewing", "running", "pausing"].includes(live.status);
 
   async function load(nextPage = page) {
-    const [status, listed] = await Promise.all([
-      api.giniBulkBaselineAdoption(),
-      api.giniBulkBaselineAdoptionItems({ page: nextPage, limit: 25, status: statusFilter }),
-    ]);
-    setJob(status.job || null);
-    setGate(status.gate || null);
-    setBackup(status.backup || null);
-    setItems(listed.items || []);
-    setPagination(listed.pagination || { page: nextPage, limit: 25, total: 0, pages: 0 });
+    if (loadBusy.current) {
+      loadQueued.current = true;
+      return;
+    }
+    loadBusy.current = true;
+    try {
+      do {
+        loadQueued.current = false;
+        const [status, listed] = await Promise.all([
+          api.giniBulkBaselineAdoption(),
+          api.giniBulkBaselineAdoptionItems({ page: nextPage, limit: 25, status: statusFilter }),
+        ]);
+        setJob(status.job || null);
+        setGate(status.gate || null);
+        setBackup(status.backup || null);
+        setReview(status.review || null);
+        setItems(listed.items || []);
+        setPagination(listed.pagination || { page: nextPage, limit: 25, total: 0, pages: 0 });
+      } while (loadQueued.current);
+    } finally {
+      loadBusy.current = false;
+    }
   }
 
   useEffect(() => {
@@ -89,12 +111,14 @@ export default function GiniBulkBaselineAdoption({ t }) {
 
   const confirmReady = ackNoRemote && ackLocal && ackScope && live.status === "prepared";
   const startReady = live.status === "confirmed" && backup?.ok === true && gate?.baselineAdoptionAuthorized === true;
-  const recoverySource = live.status === "completed_with_issues";
+  const recoverySource = live.status === "completed_with_issues" && live.phase === "adoption_pilot";
+  const bulkRejectedRecovery = live.status === "completed_with_issues" && live.phase === "adoption_bulk" && Boolean(review?.reviewId);
   const failedPilotScope = new Set((live.approvalScope?.productIds || live.approvalScope?.pairs?.map((pair) => pair.productId) || []).map(String));
   const recoverySelectable = (row) => {
     if (recoverySource) {
       return row.status === "rejected" && failedPilotScope.has(String(row.brownstoreProductId));
     }
+    if (bulkRejectedRecovery) return row.status === "rejected";
     return row.status === "eligible";
   };
   const recoveryPilotReady =
@@ -323,6 +347,179 @@ export default function GiniBulkBaselineAdoption({ t }) {
           </button>
         </div>
       </div>
+
+      {live.status === "completed_with_issues" || live.status === "completed" ? (
+        <div className="mt-5 rounded-2xl bg-cream/70 p-4">
+          <p className="text-sm font-semibold text-brown">{t.giniAdoptionReviewTitle}</p>
+          <p className="mt-1 text-sm text-brown/70">
+            {t.giniAdoptionReviewJobId}: {review?.adoptionJobId || live.id || "—"}
+          </p>
+          <p className="mt-1 break-all text-sm text-brown/55">
+            {t.giniBulkAdoptionScopeFingerprint}: {review?.scopeFingerprint || live.scopeFingerprint || "—"}
+          </p>
+          {review?.countersVerified === false ? (
+            <p className="mt-3 text-sm font-semibold text-red-700">{t.giniAdoptionReviewCountersUnverified}</p>
+          ) : null}
+          <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <Stat
+              label={t.giniAdoptionReviewApproved}
+              value={review?.countersVerified === false ? review?.unverifiedApprovedCount || 0 : review?.approvedCount || 0}
+            />
+            <Stat
+              label={t.giniBulkAdoptionAdopted}
+              value={review?.countersVerified === false ? review?.unverifiedAdoptedCount || 0 : review?.adoptedCount || 0}
+            />
+            <Stat
+              label={t.giniBulkAdoptionRejected}
+              value={review?.countersVerified === false ? review?.unverifiedRejectedCount || 0 : review?.rejectedCount || 0}
+            />
+            <Stat
+              label={t.giniAdoptionReviewRemaining}
+              value={review?.countersVerified === false ? review?.unverifiedRemainingCount || 0 : review?.remainingCount || 0}
+            />
+          </div>
+          {review?.blockingReason ? (
+            <p className="mt-2 text-sm text-brown/70">
+              {t.giniAdoptionReviewBlockingReason}: {review.blockingReason}
+            </p>
+          ) : null}
+          <p className="mt-3 text-sm text-brown/70">
+            {t.giniAdoptionReviewStatus}: {review?.adoptionReadinessState || live.status}
+          </p>
+          <p className="mt-1 text-sm text-brown/70">
+            {t.giniChangedSyncReadiness}: {review?.changedSyncReadinessState || review?.adoptionReadinessState || "—"}
+          </p>
+          {review?.reviewId ? (
+            <p className="mt-1 text-sm text-brown/70">
+              {t.giniAdoptionReviewAuthorization}: {review.reviewId}
+            </p>
+          ) : null}
+          {(review?.excludedSkus || []).length ? (
+            <p className="mt-1 text-sm text-brown/70">
+              {t.giniAdoptionReviewApprovedExclusions}: {(review.excludedSkus || []).join(", ")}
+            </p>
+          ) : null}
+          {Object.keys(review?.rejectedByReason || {}).length ? (
+            <div className="mt-3 text-sm text-brown/70">
+              <p className="font-semibold text-brown">{t.giniAdoptionReviewRejectedReasons}</p>
+              <ul className="mt-1 list-disc pl-5">
+                {Object.entries(review.rejectedByReason).map(([reason, rows]) => (
+                  <li key={reason}>
+                    {reason}: {(rows || []).length}
+                    {(rows || []).some((row) => row.evidenceDrift && Object.keys(row.evidenceDrift).length) ? ` · ${t.giniAdoptionReviewEvidenceDrift}` : ""}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {live.status === "completed_with_issues" && review?.repairRequired ? (
+            <div className="mt-4 space-y-2">
+              <p className="text-sm text-brown/70">{t.giniAdoptionRepairHint}</p>
+              <textarea
+                className="w-full rounded-2xl border border-brown/10 bg-white px-4 py-2.5 text-sm text-brown"
+                value={repairReason}
+                onChange={(event) => setRepairReason(event.target.value)}
+                placeholder={t.giniAdoptionRepairReason}
+              />
+              <label className="flex items-start gap-2 text-sm text-brown">
+                <input type="checkbox" checked={repairConfirm} onChange={(event) => setRepairConfirm(event.target.checked)} />
+                {t.giniAdoptionRepairConfirm}
+              </label>
+              <button
+                type="button"
+                className={GHOST}
+                disabled={busy || !selected.length || !repairReason.trim() || !repairConfirm}
+                onClick={() =>
+                  run(() =>
+                    api.repairGiniRejectedAdoptionPersistence({
+                      confirm: true,
+                      reason: repairReason.trim(),
+                      productIds: selected.map((row) => row.brownstoreProductId),
+                      skus: selected.map((row) => row.sku),
+                    })
+                  )
+                }
+              >
+                {t.giniAdoptionRepairSubmit}
+              </button>
+            </div>
+          ) : null}
+          {live.status === "completed_with_issues" && review?.reviewRequired && !review?.repairRequired ? (
+            <div className="mt-4 space-y-2">
+              <p className="text-sm text-brown/70">{t.giniAdoptionReviewHint}</p>
+              <textarea
+                className="w-full rounded-2xl border border-brown/10 bg-white px-4 py-2.5 text-sm text-brown"
+                value={reviewReason}
+                onChange={(event) => setReviewReason(event.target.value)}
+                placeholder={t.giniAdoptionReviewReason}
+              />
+              <label className="flex items-start gap-2 text-sm text-brown">
+                <input type="checkbox" checked={reviewConfirm} onChange={(event) => setReviewConfirm(event.target.checked)} />
+                {t.giniAdoptionReviewConfirm}
+              </label>
+              <button
+                type="button"
+                className={BUTTON}
+                disabled={busy || !reviewConfirm || !reviewReason.trim()}
+                onClick={() =>
+                  run(() =>
+                    api.reviewGiniBulkBaselineAdoption({
+                      confirm: true,
+                      jobId: live.id,
+                      reason: reviewReason.trim(),
+                    })
+                  )
+                }
+              >
+                {t.giniAdoptionReviewSubmit}
+              </button>
+            </div>
+          ) : null}
+          {live.status === "completed_with_issues" && review?.reviewId ? (
+            <div className="mt-4 space-y-2">
+              <p className="text-sm text-brown/70">{t.giniAdoptionRecoveryHint}</p>
+              <button
+                type="button"
+                className={GHOST}
+                disabled={busy}
+                onClick={() => {
+                  setStatusFilter("rejected");
+                  setPage(1);
+                }}
+              >
+                {t.giniAdoptionReviewShowRejected}
+              </button>
+              <textarea
+                className="w-full rounded-2xl border border-brown/10 bg-white px-4 py-2.5 text-sm text-brown"
+                value={recoveryReason}
+                onChange={(event) => setRecoveryReason(event.target.value)}
+                placeholder={t.giniAdoptionRecoveryReason}
+              />
+              <label className="flex items-start gap-2 text-sm text-brown">
+                <input type="checkbox" checked={recoveryConfirm} onChange={(event) => setRecoveryConfirm(event.target.checked)} />
+                {t.giniAdoptionRecoveryConfirm}
+              </label>
+              <button
+                type="button"
+                className={GHOST}
+                disabled={busy || !selected.length || !recoveryReason.trim() || !recoveryConfirm}
+                onClick={() =>
+                  run(() =>
+                    api.recoverGiniRejectedAdoptionProducts({
+                      confirm: true,
+                      reason: recoveryReason.trim(),
+                      productIds: selected.map((row) => row.brownstoreProductId),
+                      skus: selected.map((row) => row.sku),
+                    })
+                  )
+                }
+              >
+                {t.giniAdoptionRecoverySubmit}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {(live.audit || []).length ? (
         <div className="mt-5">

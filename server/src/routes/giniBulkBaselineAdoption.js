@@ -13,6 +13,11 @@ import {
   startGiniBulkBaselineAdoptionRecoveryInventory,
   startGiniBulkBaselineAdoptionRecoveryPreview,
 } from "../services/giniBulkBaselineAdoption.js";
+import {
+  recoverRejectedAdoptionProducts,
+  repairPartialRejectedAdoptionPersistence,
+  submitAdoptionCompletionReview,
+} from "../services/giniAdoptionCompletionReview.js";
 import { assertNoGiniSecretLeak } from "../utils/giniRedact.js";
 import { sendGiniRouteError } from "../utils/giniRouteError.js";
 
@@ -114,6 +119,30 @@ giniBulkBaselineAdoptionRouter.post("/platforms/gini/baseline-adoption/resume", 
     res.json(assertNoGiniSecretLeak(await resumeGiniBulkBaselineAdoption(administrator(req)), ""));
   } catch (err) {
     fail(res, err, "Failed to resume baseline adoption");
+  }
+});
+
+giniBulkBaselineAdoptionRouter.post("/platforms/gini/baseline-adoption/review", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await submitAdoptionCompletionReview(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to record the adoption completion review");
+  }
+});
+
+giniBulkBaselineAdoptionRouter.post("/platforms/gini/baseline-adoption/rejected-recovery", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await recoverRejectedAdoptionProducts(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to recover rejected adoption products");
+  }
+});
+
+giniBulkBaselineAdoptionRouter.post("/platforms/gini/baseline-adoption/rejected-repair", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await repairPartialRejectedAdoptionPersistence(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to repair partial rejected adoption persistence");
   }
 });
 

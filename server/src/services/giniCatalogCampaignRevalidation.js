@@ -13,6 +13,7 @@ import { scopedMappingStamp } from "./giniScopedPilotRevalidation.js";
 import { snapshotsForPage, identityOnlyAdoptionAllowedLive } from "./giniCampaignPilotScope.js";
 import { adoptionsForPage, latestAdoptedBaseline } from "./giniBaselineAdoption.js";
 import { findUnresolvedCreateEvidence, isAnyOperationallyExcludedSku } from "./giniOperationalExclusions.js";
+import { rejectedAdoptionExclusionMatch } from "./giniAdoptionCompletionReview.js";
 import { CATALOG_SIMPLE_ACTIONS } from "./giniCatalogCampaignScope.js";
 import { collectProductSkuEntries, effectiveParentSku } from "../utils/giniSkuGroups.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
@@ -147,12 +148,23 @@ export async function evaluateCatalogCandidate({
   pageContext,
   mappingDocumentStamp,
   campaign,
+  exclusionContext = null,
 }) {
   if (!product) return { include: false, reason: "missing_source_product" };
   const sku = effectiveParentSku(product);
   if (isAnyOperationallyExcludedSku([sku, row.sku])) {
     return { include: false, reason: "operational_sku_excluded" };
   }
+  const rejected = await rejectedAdoptionExclusionMatch(
+    merchantId,
+    {
+      productId: String(product._id),
+      sku,
+      remoteGiniId: row.remoteGiniId || "",
+    },
+    exclusionContext
+  );
+  if (rejected.excluded) return { include: false, reason: "adoption_rejected_excluded", manualReview: true };
   const liveFingerprint = sourceFingerprint(product);
   const local = evaluateLocalReadiness(product, previewContext);
   if (String(local.productType || row.productType || "simple") !== "simple") {
@@ -267,10 +279,21 @@ export async function revalidateCatalogCampaignItem(
     product: providedProduct = null,
     identity: providedIdentity,
     snapshot: providedSnapshot,
+    exclusionContext = null,
   } = {}
 ) {
   const product = providedProduct || (await Product.findById(item.brownstoreProductId).select(PRODUCT_SELECT).lean());
   if (!product) return { ok: false, reason: "missing_source_product" };
+  const rejected = await rejectedAdoptionExclusionMatch(
+    merchantId,
+    {
+      productId: String(item.brownstoreProductId),
+      sku: item.sku,
+      remoteGiniId: item.remoteGiniId,
+    },
+    exclusionContext
+  );
+  if (rejected.excluded) return { ok: false, reason: "adoption_rejected_excluded" };
   const previewContext = providedContext || (await loadPreviewContext(merchantId, { liveDuplicateGroups: true }));
   if (mappingDocumentStamp && item.verificationEvidence?.mappingDocumentStamp && mappingDocumentStamp !== item.verificationEvidence.mappingDocumentStamp) {
     return { ok: false, reason: "mapping_changed", campaignStop: true };

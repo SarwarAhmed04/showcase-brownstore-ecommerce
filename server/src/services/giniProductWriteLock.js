@@ -1,5 +1,6 @@
 import { GiniClientError } from "./giniClient.js";
 import { GiniProductWriteLock } from "../models/GiniProductWriteLock.js";
+import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 
 const DEFAULT_LOCK_MS = 5 * 60 * 1000;
 let LOCK_MS = DEFAULT_LOCK_MS;
@@ -30,19 +31,35 @@ export async function acquireGiniProductWriteLock({
   if (!merchant || !productId || !lockOwner) {
     fail("A product write lock requires merchant, product, and owner.", 400, "invalid_lock");
   }
+  const skuNormalized = normalizeGiniSku(sku);
   const now = new Date();
   await GiniProductWriteLock.deleteMany({
     merchantId: merchant,
     brownstoreProductId: productId,
     expiresAt: { $lte: now },
   });
+  if (skuNormalized) {
+    await GiniProductWriteLock.deleteMany({
+      merchantId: merchant,
+      skuNormalized,
+      expiresAt: { $lte: now },
+    });
+  }
   const existing = await GiniProductWriteLock.findOne({ merchantId: merchant, brownstoreProductId: productId });
   if (existing) {
     if (existing.owner === lockOwner) {
       existing.expiresAt = new Date(Date.now() + LOCK_MS);
       existing.sku = sku || existing.sku;
+      existing.skuNormalized = skuNormalized || existing.skuNormalized;
       existing.jobId = jobId || existing.jobId;
-      await existing.save();
+      try {
+        await existing.save();
+      } catch (err) {
+        if (err?.code === 11000) {
+          fail("This product or SKU is already being written by another Gini workflow.", 409, "concurrent_write");
+        }
+        throw err;
+      }
       existing.created = false;
       return existing;
     }
@@ -53,6 +70,7 @@ export async function acquireGiniProductWriteLock({
       merchantId: merchant,
       brownstoreProductId: productId,
       sku: String(sku || ""),
+      skuNormalized,
       owner: lockOwner,
       jobId: String(jobId || ""),
       status: "held",
@@ -62,7 +80,7 @@ export async function acquireGiniProductWriteLock({
     return created;
   } catch (err) {
     if (err?.code === 11000) {
-      fail("This product is already being written by another Gini workflow.", 409, "concurrent_write");
+      fail("This product or SKU is already being written by another Gini workflow.", 409, "concurrent_write");
     }
     throw err;
   }

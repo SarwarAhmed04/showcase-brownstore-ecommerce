@@ -65,6 +65,7 @@ import { setGiniImageIntegrityFetch } from "./utils/giniImageIntegrity.js";
 import { setGiniRetrySleep } from "./utils/giniRetry.js";
 import { translations } from "../../client/src/i18n.js";
 import { campaignControls, prepareCampaignBlockedReason } from "../../client/src/lib/giniChangedSyncDisplay.js";
+import { authorizeCatalogBulkWithMixedCanary } from "./testHelpers/giniMixedCanaryAuthorization.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-phase15h-secret";
 
@@ -309,6 +310,21 @@ async function recordBackup() {
   assert.equal(recorded.status, 200);
 }
 
+async function authorizeBulkCatalog() {
+  await authorizeCatalogBulkWithMixedCanary({
+    call,
+    createNew: (sku) => createSimpleProduct({ sku, stock: 2 }),
+    createUpdate: (sku) => createSimpleProduct({ sku, stock: 4, price: 100000 }),
+    seedUpdate: (product, remoteId) => seedExistingRemote(product, { remoteId, remotePrice: 10, remoteStock: 1, visible: 1 }),
+    mapCollection,
+    runChangedPreview,
+    waitForPreparation: waitForGiniChangedCampaignPreparation,
+    waitForExecution: waitForGiniChangedCampaignExecution,
+    waitForFullSync: waitForGiniFullSyncWorker,
+  });
+  writes.length = 0;
+}
+
 async function prepareCatalog(body = { mode: "catalog" }) {
   const prepared = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/prepare", { body });
   assert.equal(prepared.status, 202, JSON.stringify(prepared.json));
@@ -326,7 +342,7 @@ async function startCampaign(campaignId) {
   return call("POST", "/api/admin/platforms/gini/changed-sync/campaign/start", { body: { campaignId } });
 }
 
-describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, timeout: 300000 }, () => {
+describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, timeout: 480000 }, () => {
   before(async () => {
     memory = await MongoMemoryServer.create();
     await mongoose.connect(memory.getUri("brownstore-gini-phase15h"));
@@ -443,6 +459,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
       await seedExistingRemote(product, { remoteId: 83000 + index, remotePrice: 80000, remoteStock: 2, visible: index === 1 ? 0 : 1 });
     }
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     assert.equal(prepared.json.campaign.approvedCount, 12, prepared.json.campaign.lastError);
@@ -471,6 +488,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     const keep = await createSimpleProduct({ sku: "KEEP-OK", stock: 3 });
     await createSimpleProduct({ sku: "UNRELATED-A", stock: 2 });
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     assert.equal(prepared.json.campaign.status, "prepared", prepared.json.campaign.lastError);
@@ -509,6 +527,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     const product = await createSimpleProduct({ sku: "DRIFT-CAT", stock: 3, price: 100000 });
     await createSimpleProduct({ sku: "STABLE-CAT", stock: 2 });
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     const confirmed = await confirmCampaign(prepared.json.campaign.id);
@@ -528,6 +547,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     await recordBackup();
     await createSimpleProduct({ sku: "MAP-CAT", stock: 2 });
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     const confirmed = await confirmCampaign(prepared.json.campaign.id);
@@ -544,6 +564,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     await createSimpleProduct({ sku: "EXP-1", stock: 2 });
     const second = await createSimpleProduct({ sku: "EXP-2", stock: 3, price: 100000 });
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     const confirmed = await confirmCampaign(prepared.json.campaign.id);
@@ -596,6 +617,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
       await createSimpleProduct({ sku: `SAFE-${index}`, stock: 2 });
     }
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     await confirmCampaign(prepared.json.campaign.id);
@@ -633,6 +655,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     for (let index = 1; index <= 6; index += 1) {
       await createSimpleProduct({ sku: `CANCEL-${index}`, stock: 2 });
     }
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const cancelPrepared = await prepareCatalog();
     assert.equal(cancelPrepared.json.campaign.status, "prepared", cancelPrepared.json.campaign.lastError);
@@ -670,6 +693,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     await recordBackup();
     await createSimpleProduct({ sku: "RATE-CAT", stock: 2 });
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     await confirmCampaign(prepared.json.campaign.id);
@@ -686,6 +710,8 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     await GiniChangedSyncCampaignConfirmation.deleteMany({});
     await GiniFullSyncJob.deleteMany({});
     await GiniFullSyncItem.deleteMany({});
+    writeMode = "ok";
+    await authorizeBulkCatalog();
     writeMode = "uncertain";
     await runChangedPreview();
     const uncertainPrepared = await prepareCatalog();
@@ -775,6 +801,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
       await seedExistingRemote(product, { remoteId: 85000 + index, remotePrice: 80000, remoteStock: 2, visible: 1 });
     }
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     assert.equal(prepared.json.campaign.approvedCreateCount, 20, prepared.json.campaign.lastError);
@@ -836,6 +863,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
       await createSimpleProduct({ sku: `LONG-${index}`, stock: 2 });
     }
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     await confirmCampaign(prepared.json.campaign.id);
@@ -864,6 +892,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     await recordBackup();
     await createSimpleProduct({ sku: "DUP-CAT", stock: 2 });
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     await confirmCampaign(prepared.json.campaign.id);
@@ -918,6 +947,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
       body: { productId: String(created._id), mode: "create_new", securityStock: 1 },
     });
     assert.equal(standalone.status, 200, JSON.stringify(standalone.json));
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     assert.equal(prepared.json.campaign.status, "prepared", prepared.json.campaign.lastError);
@@ -948,9 +978,9 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     const prepared = await prepareCatalog({ mode: "catalog_canary" });
     assert.equal(prepared.json.campaign.status, "prepared", prepared.json.campaign.lastError);
     assert.equal(prepared.json.campaign.approvalScope.mode, "catalog_canary");
-    assert.equal(prepared.json.campaign.approvedCount <= 10, true);
-    assert.equal(prepared.json.campaign.approvedCreateCount >= 1, true);
-    assert.equal(prepared.json.campaign.approvedUpdateCount >= 1, true);
+    assert.equal(prepared.json.campaign.approvedCount, 10);
+    assert.equal(prepared.json.campaign.approvedCreateCount, 5);
+    assert.equal(prepared.json.campaign.approvedUpdateCount, 5);
     const previousEnv = process.env.NODE_ENV;
     try {
       process.env.NODE_ENV = "production";
@@ -976,6 +1006,11 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     await createSimpleProduct({ sku: "GATE-CAT-NEW", stock: 2 });
     const update = await createSimpleProduct({ sku: "GATE-CAT-UPD", stock: 3, price: 100000 });
     await seedExistingRemote(update, { remoteId: 88001, remotePrice: 10, remoteStock: 1, visible: 1 });
+    for (let index = 1; index <= 5; index += 1) {
+      await createSimpleProduct({ sku: `GATE-CANARY-NEW-${index}`, stock: 2 });
+      const canaryUpdate = await createSimpleProduct({ sku: `GATE-CANARY-UPD-${index}`, stock: 4, price: 100000 });
+      await seedExistingRemote(canaryUpdate, { remoteId: 88100 + index, remotePrice: 70000, remoteStock: 1, visible: 1 });
+    }
     await mapCollection();
     await runChangedPreview();
     const catalogPrepared = await prepareCatalog({ mode: "catalog" });
@@ -1008,9 +1043,9 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     const canaryPrepared = await prepareCatalog({ mode: "catalog_canary" });
     assert.equal(canaryPrepared.json.campaign.status, "prepared", canaryPrepared.json.campaign.lastError);
     assert.equal(canaryPrepared.json.campaign.approvalScope.mode, "catalog_canary");
-    assert.equal(canaryPrepared.json.campaign.approvedCount <= 10, true);
-    assert.equal(canaryPrepared.json.campaign.approvedCreateCount >= 1, true);
-    assert.equal(canaryPrepared.json.campaign.approvedUpdateCount >= 1, true);
+    assert.equal(canaryPrepared.json.campaign.approvedCount, 10);
+    assert.equal(canaryPrepared.json.campaign.approvedCreateCount, 5);
+    assert.equal(canaryPrepared.json.campaign.approvedUpdateCount, 5);
     const canaryConfirmed = await confirmCampaign(canaryPrepared.json.campaign.id);
     assert.equal(canaryConfirmed.status, 200);
     const previousCanaryEnv = process.env.NODE_ENV;
@@ -1078,7 +1113,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     await waitForGiniChangedCampaignPreparation();
     const status = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
     assert.equal(status.json.campaign.status, "failed");
-    assert.match(String(status.json.campaign.lastError || ""), /eligible create and one eligible update/);
+    assert.match(String(status.json.campaign.lastError || ""), /exactly 5 eligible simple creates and 5 eligible simple updates/);
   });
 
   it("isolates production Resume and pre-write enforcement from canary-only authorization", async () => {
@@ -1088,6 +1123,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     const update = await createSimpleProduct({ sku: "RESUME-CAT-UPD", stock: 3, price: 100000 });
     await seedExistingRemote(update, { remoteId: 89001, remotePrice: 10, remoteStock: 1, visible: 1 });
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog({ mode: "catalog" });
     await confirmCampaign(prepared.json.campaign.id);
@@ -1138,6 +1174,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
       await createSimpleProduct({ sku: `GATE-STOP-${index}`, stock: 2 });
     }
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     await confirmCampaign(prepared.json.campaign.id);
@@ -1175,6 +1212,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     const updated = await createSimpleProduct({ sku: "ZERO-UPD", stock: 0, price: 100000 });
     await seedExistingRemote(updated, { remoteId: 89101, remotePrice: 80000, remoteStock: 4, visible: 1 });
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     assert.equal(prepared.json.campaign.status, "prepared", prepared.json.campaign.lastError);
@@ -1214,6 +1252,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     }
     const drift = await Product.findOne({ itemCode: "WIN-NEW-24" }).lean();
     await mapCollection();
+    await authorizeBulkCatalog();
     await runChangedPreview();
     const prepared = await prepareCatalog();
     assert.equal(prepared.json.campaign.approvedCount, 40, prepared.json.campaign.lastError);
@@ -1310,7 +1349,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     );
     assert.equal(campaignControls({ status: "confirmed", approvalScope: { mode: "catalog" } }, true, { catalogExecutionAuthorized: false }).start, false);
     for (const lang of ["en", "ku", "ar"]) {
-      for (const key of ["giniCatalogCampaignHint", "giniCatalogCanaryMode", "giniCatalogExecutionGateStatus", "giniManualReviewProducts"]) {
+      for (const key of ["giniCatalogCampaignHint", "giniCatalogCanaryMode", "giniCatalogExecutionGateStatus", "giniManualReviewProducts", "giniCanaryCreateCount", "giniBulkExecutionBlockedReasons"]) {
         assert.equal(typeof translations[lang][key], "string");
       }
     }

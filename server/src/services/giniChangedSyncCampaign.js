@@ -55,9 +55,15 @@ import {
 import {
   CATALOG_CANARY_MAX_PARENT_PRODUCTS,
   isCatalogCanaryScope,
+  isCatalogScope,
   loadCompletedCatalogSnapshot,
   selectCanaryItems,
 } from "./giniCatalogCampaignScope.js";
+import {
+  assertPostAdoptionCatalogReadiness,
+  assertFreshPreviewAfterSuccessfulCanary,
+  catalogReadinessStatus,
+} from "./giniCatalogCanaryAuthorization.js";
 import {
   catalogPageContext,
   evaluateCatalogCandidate,
@@ -512,6 +518,10 @@ export async function assertCampaignAuthorizationCurrent(campaign, merchantId) {
     if (campaign.catalogSnapshotId && String(snapshot._id) !== String(campaign.catalogSnapshotId)) {
       fail("The remote catalog snapshot changed after campaign preparation.", 409, "catalog_snapshot_incomplete");
     }
+    await assertPostAdoptionCatalogReadiness(merchantId, preview, snapshot);
+    if (isCatalogScope(campaign.approvalScope)) {
+      await assertFreshPreviewAfterSuccessfulCanary(merchantId, preview);
+    }
     return { preview, context, snapshot, scoped: false, catalog: true };
   }
   const { preview } = await completedChangedPreview(merchantId);
@@ -838,12 +848,23 @@ async function reserveSkusForPage(campaign, items) {
   }
 }
 
-async function evaluateCandidate(row, { product, identity, snapshot, adoption, verified, context, campaign }) {
+async function evaluateCandidate(row, { product, identity, snapshot, adoption, verified, context, campaign, exclusionContext = null }) {
   if (verified) return { include: false, reason: "already_verified_for_preview" };
   if (!product) return { include: false, reason: "missing_source_product" };
   if (isAnyOperationallyExcludedSku([row.sku, ...outboundSkus(row).variants])) {
     return { include: false, reason: "operational_sku_excluded" };
   }
+  const { rejectedAdoptionExclusionMatch } = await import("./giniAdoptionCompletionReview.js");
+  const rejected = await rejectedAdoptionExclusionMatch(
+    campaign.merchantId || row.merchantId,
+    {
+      productId: String(row.brownstoreProductId || product?._id || ""),
+      sku: row.sku,
+      remoteGiniId: row.remoteGiniId || identity?.giniProductId || "",
+    },
+    exclusionContext
+  );
+  if (rejected.excluded) return { include: false, reason: "adoption_rejected_excluded" };
   const pilot = evaluatePilotCandidate(row, {
     product,
     identity,
@@ -940,6 +961,8 @@ async function prepareScopedPilotCampaign(campaignId) {
     mappingDocumentStamp: context.mappingDocumentStamp,
   });
   const pendingItems = [];
+  const { loadRejectedAdoptionExclusionContext } = await import("./giniAdoptionCompletionReview.js");
+  const exclusionContext = await loadRejectedAdoptionExclusionContext(live.merchantId);
   for (const pair of scoped.livePairs) {
     const freshRow = {
       ...pair.local,
@@ -977,6 +1000,7 @@ async function prepareScopedPilotCampaign(campaignId) {
         mappingRevisionStamp: pair.scopedMappingStamp,
         commissionRevisionStamp: pair.commissionRevisionStamp,
       },
+      exclusionContext,
     });
     if (!decision.include) {
       fail("The selected pilot product is not eligible for the approved scoped operation.", 409, decision.reason || "scoped_pilot_ineligible");
@@ -1044,6 +1068,8 @@ async function insertCatalogItems(live, pendingItems) {
 async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = null } = {}) {
   const previewContext = await loadCatalogPreviewContext(live.merchantId);
   await primeUnresolvedCreateEvidenceCache(live.merchantId);
+  const { loadRejectedAdoptionExclusionContext } = await import("./giniAdoptionCompletionReview.js");
+  const exclusionContext = await loadRejectedAdoptionExclusionContext(live.merchantId);
   const collected = [];
   const ownershipDiagnostics = emptyOwnershipDiagnostics();
   const exclusionReasons = {};
@@ -1131,6 +1157,7 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
         pageContext: catalogContext,
         mappingDocumentStamp: live.mappingDocumentStamp,
         campaign: live,
+        exclusionContext,
       });
       if (!decision.include) {
         excluded += 1;
@@ -1242,6 +1269,7 @@ async function prepareCatalogCampaign(campaignId) {
   const live = await GiniChangedSyncCampaign.findById(campaignId).lean();
   if (!live) return;
   const { preview, context, snapshot } = await completedChangedPreviewForCatalog(live.merchantId);
+  await assertPostAdoptionCatalogReadiness(live.merchantId, preview, snapshot);
   if (String(preview._id) !== String(live.previewJobId)) {
     fail("This campaign belongs to a previous Changed Preview.", 409, "stale_preview");
   }
@@ -1266,12 +1294,12 @@ async function prepareCatalogCampaign(campaignId) {
     if (!afterCollect || ["cancelled", "interrupted"].includes(afterCollect.status)) return;
     const creates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_CREATE"));
     const updates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_UPDATE"));
-    if (!creates.length || !updates.length) {
+    if (creates.length < 5 || updates.length < 5) {
       const diagnostics = afterCollect?.ownershipDiagnostics || {};
       fail(
-        `The mixed catalog canary requires at least one eligible create and one eligible update. Eligible creates: ${creates.length}. Eligible updates: ${updates.length}. Ownership rejections: ${afterCollect?.ownershipRejectionCount || diagnostics.ownershipRejections || 0}. Checked updates: ${diagnostics.checkedUpdates || 0}. Updates without identity: ${diagnostics.noIdentity || 0}.`,
+        `The mixed catalog canary requires exactly 5 eligible simple creates and 5 eligible simple updates. Eligible creates: ${creates.length}. Eligible updates: ${updates.length}. Ownership rejections: ${afterCollect?.ownershipRejectionCount || diagnostics.ownershipRejections || 0}. Checked updates: ${diagnostics.checkedUpdates || 0}. Updates without identity: ${diagnostics.noIdentity || 0}.`,
         409,
-        "catalog_canary_mixed_required"
+        "catalog_canary_exact_mix_required"
       );
     }
     const selected = selectCanaryItems(creates, updates);
@@ -1320,6 +1348,20 @@ async function runPreparation(campaignId) {
       if (isCatalogCanaryScope(preparedCampaign?.approvalScope) && counts.approvedCount > 10) {
         fail("The mixed catalog canary cannot exceed 10 parent products.", 409, "catalog_canary_limit");
       }
+      if (
+        isCatalogCanaryScope(preparedCampaign?.approvalScope) &&
+        (counts.approvedCount !== 10 || counts.approvedCreateCount !== 5 || counts.approvedUpdateCount !== 5)
+      ) {
+        fail(
+          `The mixed catalog canary requires exactly 5 eligible simple creates and 5 eligible simple updates. Approved creates: ${counts.approvedCreateCount || 0}. Approved updates: ${counts.approvedUpdateCount || 0}.`,
+          409,
+          "catalog_canary_exact_mix_required"
+        );
+      }
+      if (isCatalogScope(preparedCampaign?.approvalScope)) {
+        const latestPreview = await GiniFullSyncPreviewJob.findById(preparedCampaign.previewJobId).lean();
+        await assertFreshPreviewAfterSuccessfulCanary(preparedCampaign.merchantId, latestPreview);
+      }
       await touchCampaign(campaignId, {
         status: "prepared",
         manifestFrozen: true,
@@ -1360,6 +1402,10 @@ async function runPreparation(campaignId) {
       });
       return;
     }
+    const { loadRejectedAdoptionExclusionContext } = await import("./giniAdoptionCompletionReview.js");
+    const exclusionContext = await loadRejectedAdoptionExclusionContext(
+      (await GiniChangedSyncCampaign.findById(campaignId).lean())?.merchantId
+    );
     while (true) {
       const live = await GiniChangedSyncCampaign.findById(campaignId).lean();
       if (!live) return;
@@ -1418,6 +1464,7 @@ async function runPreparation(campaignId) {
           verified: verified.has(productId),
           context: protection,
           campaign: live,
+          exclusionContext,
         });
         if (!decision.include) {
           excluded += 1;
@@ -1617,6 +1664,7 @@ export async function getGiniChangedSyncCampaignStatus() {
     legacyBulkWritesAllowed: gate.legacyBulkWritesAllowed === true,
     batchLimit,
     concurrency: 1,
+    catalogReadiness: await catalogReadinessStatus(merchant.merchantId),
   };
 }
 
@@ -1706,6 +1754,9 @@ export async function prepareGiniChangedSyncCampaign(administrator = {}, input =
   const scopedPilot = wantsCreatePilotScope(input) || wantsPilotScope(input);
   const catalogPrepare = !scopedPilot;
   const catalogPreview = catalogPrepare ? await completedChangedPreviewForCatalog(merchant.merchantId) : null;
+  if (catalogPrepare) {
+    await assertPostAdoptionCatalogReadiness(merchant.merchantId, catalogPreview.preview, catalogPreview.snapshot);
+  }
   const preview = scopedPilot
     ? await candidateChangedPreview(merchant.merchantId)
     : catalogPreview.preview;
@@ -1714,6 +1765,9 @@ export async function prepareGiniChangedSyncCampaign(administrator = {}, input =
   const approvalScope = resolvePrepareScope(input, preview._id, {
     catalogSnapshotId: catalogPreview?.snapshot?._id || "",
   });
+  if (isCatalogScope(approvalScope)) {
+    await assertFreshPreviewAfterSuccessfulCanary(merchant.merchantId, preview);
+  }
   if (isFrozenPilotScope(approvalScope)) {
     assertPreviewUsableForScopedPilot(preview);
     await assertPilotPairBindings(merchant.merchantId, approvalScope, {
@@ -1830,6 +1884,8 @@ export async function confirmGiniChangedSyncCampaign(input = {}, administrator =
   if (isFrozenPilotScope(campaign.approvalScope) || isCatalogCampaignScope(campaign.approvalScope)) {
     await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });
   }
+  const { assertCampaignItemsExcludeRejectedAdoption } = await import("./giniAdoptionCompletionReview.js");
+  await assertCampaignItemsExcludeRejectedAdoption(campaign);
   const frozen = await freezeManifest(campaign._id);
   if (frozen.fingerprint !== campaign.manifestFingerprint || frozen.count !== campaign.approvedCount) {
     fail("The frozen campaign manifest changed after preparation.", 409, "manifest_changed");

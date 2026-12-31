@@ -596,6 +596,21 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body || {}),
     }),
+  reviewGiniBulkBaselineAdoption: (body) =>
+    request("/api/admin/platforms/gini/baseline-adoption/review", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  recoverGiniRejectedAdoptionProducts: (body) =>
+    request("/api/admin/platforms/gini/baseline-adoption/rejected-recovery", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
+  repairGiniRejectedAdoptionPersistence: (body) =>
+    request("/api/admin/platforms/gini/baseline-adoption/rejected-repair", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
   confirmGiniBulkBaselineAdoption: (body) =>
     request("/api/admin/platforms/gini/baseline-adoption/confirm", {
       method: "POST",

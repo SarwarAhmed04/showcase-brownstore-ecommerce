@@ -99,6 +99,7 @@ function publicAttempt(row) {
     approvedFields: row.approvedFields || [],
     before: row.before || {},
     after: row.after || {},
+    verificationEvidence: row.verificationEvidence || {},
     requestStatus: row.requestStatus,
     operation: row.operation || "update_existing",
     verificationResult: row.verificationResult || "",
@@ -690,6 +691,12 @@ async function buildFingerprint(local, remote) {
 
 export async function previewGiniSyncOneProduct(productId, administrator = {}, options = {}) {
   const verified = await verifyGiniSyncOneRemote(productId);
+  const { assertRejectedAdoptionWriteAllowed } = await import("./giniAdoptionCompletionReview.js");
+  await assertRejectedAdoptionWriteAllowed(verified.merchant?.merchantId, {
+    productId: verified.product?.productId || productId,
+    sku: verified.sku,
+    remoteGiniId: verified.remoteIdentity?.giniProductId || verified.remoteDetail?.id || "",
+  });
   const requestedMode = options.mode || verified.remoteIdentity?.operatingMode || "blocked";
   if (requestedMode === "update_variants") {
     const { previewGiniSyncOneUpdateVariants } = await import("./giniSyncOneUpdateVariants.js");
@@ -880,6 +887,12 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
     });
     claimedPreview = await claimReadyGiniPreview(preview._id);
     preview = claimedPreview;
+    const { assertRejectedAdoptionWriteAllowed } = await import("./giniAdoptionCompletionReview.js");
+    await assertRejectedAdoptionWriteAllowed(preview.merchantId, {
+      productId: preview.brownstoreProductId,
+      sku: preview.sku,
+      remoteGiniId: preview.remoteGiniId || preview.giniProductId || "",
+    });
     const local = await validateGiniSyncOneProduct(preview.brownstoreProductId);
     if (local.blocked) fail("Local validation failed. Generate a new preview.", 409, "validation_failed");
     if (local.noRuleApplies && input.acknowledgeNoCommissionRule !== true) {
@@ -986,6 +999,16 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
             preserved: readback.preserved || null,
           };
         }
+        if (readback.ok) {
+          attempt.verificationEvidence = {
+            before: {
+              price: attempt.before?.price ?? null,
+              quantity: attempt.before?.quantity ?? null,
+              visibility: attempt.before?.visibility ?? null,
+            },
+            after: attempt.after || {},
+          };
+        }
         await attempt.save();
         claimedPreview.status = attempt.requestStatus;
         await claimedPreview.save();
@@ -1035,6 +1058,14 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
         visibility: readback.detail.is_visible,
         preserved: readback.preserved || null,
       };
+      attempt.verificationEvidence = {
+        before: {
+          price: attempt.before?.price ?? null,
+          quantity: attempt.before?.quantity ?? null,
+          visibility: attempt.before?.visibility ?? null,
+        },
+        after: attempt.after,
+      };
     } else if (writeResult?.httpStatus === 202) {
       attempt.requestStatus = "accepted_or_queued";
       attempt.verificationResult = "queued_unverified";
@@ -1048,6 +1079,16 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
         ...(attempt.after || {}),
         acceptedPrice: acceptedPrice ?? null,
         acceptedQuantity: acceptedQty ?? null,
+      };
+    }
+    if (attempt.requestStatus === "verified_success") {
+      attempt.verificationEvidence = {
+        before: {
+          price: attempt.before?.price ?? null,
+          quantity: attempt.before?.quantity ?? null,
+          visibility: attempt.before?.visibility ?? null,
+        },
+        after: attempt.after || {},
       };
     }
     attempt.finishedAt = new Date();

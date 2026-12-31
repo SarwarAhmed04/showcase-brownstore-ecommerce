@@ -4,6 +4,7 @@ import { GiniChangedSyncCampaignItem } from "../models/GiniChangedSyncCampaignIt
 import { GiniClientError } from "./giniClient.js";
 import { snapshotCanProveAbsence } from "./giniRemoteCatalogSnapshot.js";
 import { GINI_OPERATIONAL_EXCLUSION_POLICY } from "./giniOperationalExclusions.js";
+import { loadRejectedAdoptionExclusions } from "./giniAdoptionCompletionReview.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 
 export const CATALOG_SIMPLE_ACTIONS = ["READY_TO_CREATE_SIMPLE", "READY_TO_UPDATE_SIMPLE"];
@@ -49,6 +50,9 @@ export function catalogScopeFingerprint(scope = {}) {
     simpleCreatesAndUpdatesOnly: scope.simpleCreatesAndUpdatesOnly === true,
     requireVerifiedOwnership: scope.requireVerifiedOwnership === true,
     unrestrictedLiveExecution: scope.unrestrictedLiveExecution === true,
+    mixedCreateUpdateCanary: scope.mixedCreateUpdateCanary === true,
+    requiredCreateCount: Number(scope.requiredCreateCount || 0),
+    requiredUpdateCount: Number(scope.requiredUpdateCount || 0),
   });
 }
 
@@ -80,6 +84,8 @@ export function catalogCanaryApprovalScope(previewJobId, extras = {}) {
     mode: "catalog_canary",
     maxParentProducts: CATALOG_CANARY_MAX_PARENT_PRODUCTS,
     mixedCreateUpdateCanary: true,
+    requiredCreateCount: CATALOG_CANARY_MIX_TARGET,
+    requiredUpdateCount: CATALOG_CANARY_MIX_TARGET,
     unrestrictedLiveExecution: false,
   };
   scope.scopeFingerprint = catalogScopeFingerprint(scope);
@@ -122,8 +128,17 @@ export async function assertCatalogCampaignScope(campaign) {
   if (isCatalogCanaryScope(scope) && itemCount > CATALOG_CANARY_MAX_PARENT_PRODUCTS) {
     fail("The mixed catalog canary cannot exceed 10 parent products.", 409, "catalog_canary_limit");
   }
-  if (isCatalogCanaryScope(scope) && (createCount < 1 || updateCount < 1)) {
-    fail("The mixed catalog canary requires at least one eligible create and one eligible update.", 409, "catalog_canary_mixed_required");
+  if (
+    isCatalogCanaryScope(scope) &&
+    (itemCount !== CATALOG_CANARY_MAX_PARENT_PRODUCTS ||
+      createCount !== CATALOG_CANARY_MIX_TARGET ||
+      updateCount !== CATALOG_CANARY_MIX_TARGET)
+  ) {
+    fail(
+      `The mixed catalog canary requires exactly 5 eligible simple creates and 5 eligible simple updates. Approved creates: ${createCount}. Approved updates: ${updateCount}.`,
+      409,
+      "catalog_canary_exact_mix_required"
+    );
   }
   const excludedNormalized = GINI_OPERATIONAL_EXCLUSION_POLICY.skus.map((row) => row.skuNormalized).filter(Boolean);
   const excludedItem = await GiniChangedSyncCampaignItem.findOne({
@@ -135,18 +150,32 @@ export async function assertCatalogCampaignScope(campaign) {
   if (excludedItem) {
     fail(`SKU ${excludedItem.sku || ""} is excluded from live campaign execution.`, 409, "operational_sku_excluded");
   }
+  const rejected = await loadRejectedAdoptionExclusions(campaign.merchantId);
+  if (rejected.skus.size || rejected.productIds.size) {
+    const rejectedItem = await GiniChangedSyncCampaignItem.findOne({
+      ...match,
+      $or: [
+        { brownstoreProductId: { $in: [...rejected.productIds] } },
+        { skuNormalized: { $in: [...rejected.skus] } },
+        { remoteGiniId: { $in: [...rejected.remoteIds] } },
+      ],
+    })
+      .select("sku")
+      .lean();
+    if (rejectedItem) {
+      fail(`SKU ${rejectedItem.sku || ""} remains excluded after baseline adoption rejection.`, 409, "adoption_rejected_excluded");
+    }
+  }
   return scope;
 }
 
 export function selectCanaryItems(creates = [], updates = []) {
-  const selected = [];
-  const createTake = Math.min(CATALOG_CANARY_MIX_TARGET, creates.length);
-  const updateTake = Math.min(CATALOG_CANARY_MIX_TARGET, updates.length);
-  selected.push(...creates.slice(0, createTake), ...updates.slice(0, updateTake));
-  const remaining = CATALOG_CANARY_MAX_PARENT_PRODUCTS - selected.length;
-  if (remaining > 0) {
-    const extras = [...creates.slice(createTake), ...updates.slice(updateTake)];
-    selected.push(...extras.slice(0, remaining));
+  if (creates.length < CATALOG_CANARY_MIX_TARGET || updates.length < CATALOG_CANARY_MIX_TARGET) {
+    fail(
+      `The mixed catalog canary requires exactly 5 eligible simple creates and 5 eligible simple updates. Eligible creates: ${creates.length}. Eligible updates: ${updates.length}.`,
+      409,
+      "catalog_canary_exact_mix_required"
+    );
   }
-  return selected.slice(0, CATALOG_CANARY_MAX_PARENT_PRODUCTS);
+  return [...creates.slice(0, CATALOG_CANARY_MIX_TARGET), ...updates.slice(0, CATALOG_CANARY_MIX_TARGET)];
 }

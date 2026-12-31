@@ -50,21 +50,42 @@ export function campaignScopeExecutionEnabled(campaign = {}, gate = {}, executio
   return executionEnabled;
 }
 
-export function campaignControls(campaign = {}, executionEnabled = false, gate = {}) {
+export function catalogBlockReasonLabel(t, reason) {
+  const keys = {
+    catalog_canary_required: "giniBlockCatalogCanaryRequired",
+    catalog_canary_connection_mismatch: "giniBlockCatalogCanaryConnectionMismatch",
+    newer_canary_requires_review: "giniBlockNewerCanaryRequiresReview",
+    adoption_incomplete: "giniBlockAdoptionIncomplete",
+    adoption_review_required: "giniBlockAdoptionReviewRequired",
+    adoption_review_invalid: "giniBlockAdoptionReviewInvalid",
+    adoption_rejected_excluded: "giniBlockAdoptionRejectedExcluded",
+    adoption_partial_persistence: "giniBlockAdoptionPartialPersistence",
+    adoption_recovery_unresolved: "giniBlockAdoptionRecoveryUnresolved",
+    stale_pre_adoption_preview: "giniBlockStalePreAdoptionPreview",
+    stale_pre_adoption_catalog: "giniBlockStalePreAdoptionCatalog",
+    stale_post_canary_preview: "giniBlockStalePostCanaryPreview",
+  };
+  return t?.[keys[reason]] || reason;
+}
+
+export function campaignControls(campaign = {}, executionEnabled = false, gate = {}, catalogReadiness = null) {
   const status = campaign.status || "idle";
   const scopeEnabled = campaignScopeExecutionEnabled(campaign, gate, executionEnabled);
+  const mode = campaign?.approvalScope?.mode || "catalog";
+  const bulkBlocked = mode === "catalog" && catalogReadiness && catalogReadiness.bulkExecutionEligible !== true;
   return {
     pause: ["queued", "running", "pausing"].includes(status),
     resume:
       scopeEnabled &&
       ["paused", "interrupted"].includes(status) &&
-      !campaign.resumeBlockedReason,
+      !campaign.resumeBlockedReason &&
+      !bulkBlocked,
     cancel: ["preparing", "prepared", "confirmed", "queued", "running", "pausing", "paused", "interrupted", "reconciliation_required"].includes(
       status
     ),
     recover: ["interrupted", "failed"].includes(status),
     reconcile: status === "reconciliation_required" || Number(campaign.reconciliationRequiredCount || 0) > 0,
-    start: scopeEnabled && status === "confirmed",
+    start: scopeEnabled && status === "confirmed" && !bulkBlocked,
   };
 }
 

@@ -643,6 +643,12 @@ async function remoteSkuChecks(credentials, parentSku, variantSkus) {
 
 async function previewCreateVariantsFromSource(productId, administrator, options, { persist = true } = {}) {
   const verified = await verifyGiniSyncOneRemote(productId);
+  const { assertRejectedAdoptionWriteAllowed } = await import("./giniAdoptionCompletionReview.js");
+  await assertRejectedAdoptionWriteAllowed(verified.merchant?.merchantId, {
+    productId,
+    sku: verified.sku,
+    remoteGiniId: verified.remoteIdentity?.giniProductId || "",
+  });
   const local = await validateGiniSyncOneVariantCreate(productId);
   const source = await loadSourceProduct(productId);
   const nameMap = localizedMap(source?.overrides?.name || source?.name);
@@ -1130,6 +1136,12 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
   try {
   claimedPreview = await claimReadyGiniPreview(preview._id);
   preview = claimedPreview;
+  const { assertRejectedAdoptionWriteAllowed } = await import("./giniAdoptionCompletionReview.js");
+  await assertRejectedAdoptionWriteAllowed(preview.merchantId, {
+    productId: preview.brownstoreProductId,
+    sku: preview.sku,
+    remoteGiniId: preview.remoteGiniId || "",
+  });
   const rebuilt = await previewCreateVariantsFromSource(
     preview.brownstoreProductId,
     administrator,
@@ -1486,6 +1498,12 @@ export async function resumeGiniSyncOneCreateVariants(input = {}, administrator 
     jobId: options.jobId || "",
   });
   try {
+  const { assertRejectedAdoptionWriteAllowed } = await import("./giniAdoptionCompletionReview.js");
+  await assertRejectedAdoptionWriteAllowed(preview.merchantId, {
+    productId: preview.brownstoreProductId,
+    sku: preview.sku,
+    remoteGiniId: identity.giniProductId || "",
+  });
   await acquireCreateLock(preview.merchantId, preview.sku, String(preview._id), preview.idempotencyKey, lockOwner);
     const existingVariants = await readVariants(credentials, remoteId);
     const expected = (preview.createPayload || preview.payload).variants.variants;

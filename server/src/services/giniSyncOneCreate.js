@@ -85,6 +85,7 @@ function publicAttempt(row) {
     approvedFields: row.approvedFields || [],
     before: row.before || {},
     after: row.after || {},
+    verificationEvidence: row.verificationEvidence || {},
     requestStatus: row.requestStatus,
     verificationResult: row.verificationResult || "",
     errorMessage: row.errorMessage || "",
@@ -214,6 +215,12 @@ async function loadSourceProduct(productId) {
 }
 
 async function previewCreateFromVerified(verified, administrator, options, { persist = true } = {}) {
+  const { assertRejectedAdoptionWriteAllowed } = await import("./giniAdoptionCompletionReview.js");
+  await assertRejectedAdoptionWriteAllowed(verified.merchant?.merchantId, {
+    productId: verified.product?.productId,
+    sku: verified.sku,
+    remoteGiniId: verified.remoteIdentity?.giniProductId || "",
+  });
   const source = await loadSourceProduct(verified.product.productId);
   const nameMap = localizedMap(source?.overrides?.name || source?.name);
   const descriptionMap = localizedMap(source?.overrides?.description || source?.description);
@@ -456,6 +463,12 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
   try {
   claimedPreview = await claimReadyGiniPreview(preview._id);
   preview = claimedPreview;
+  const { assertRejectedAdoptionWriteAllowed } = await import("./giniAdoptionCompletionReview.js");
+  await assertRejectedAdoptionWriteAllowed(preview.merchantId, {
+    productId: preview.brownstoreProductId,
+    sku: preview.sku,
+    remoteGiniId: preview.remoteGiniId || "",
+  });
   const verified = await verifyGiniSyncOneRemote(preview.brownstoreProductId);
   if (verified.remoteIdentity?.lookupFailed) {
     await expireGiniPreviewAfterLookupFailure(claimedPreview);
@@ -645,6 +658,15 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
     if (readback.ok) {
       attempt.requestStatus = "verified_success";
       attempt.verificationResult = "verified";
+      attempt.after = {
+        price: readback.detail.price,
+        quantity: readback.detail.quantity,
+        visibility: readback.detail.is_visible,
+      };
+      attempt.verificationEvidence = {
+        after: attempt.after,
+        hidden: readback.detail.is_visible === 0 || readback.detail.is_visible === false || readback.detail.is_visible === "0",
+      };
     } else if (readback.pendingImages) {
       attempt.requestStatus = "accepted_or_queued";
       attempt.verificationResult = "images_pending";

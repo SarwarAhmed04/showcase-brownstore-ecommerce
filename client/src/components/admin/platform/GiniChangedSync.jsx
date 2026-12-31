@@ -7,6 +7,7 @@ import {
   campaignEtaLabel,
   campaignProgressPercentage,
   campaignStatusLabel,
+  catalogBlockReasonLabel,
   prepareCampaignBlockedMessage,
   prepareCampaignBlockedReason,
   resumeBlockedMessage,
@@ -99,6 +100,8 @@ export default function GiniChangedSync({ t }) {
   const [ackCreatePilot, setAckCreatePilot] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const actionLock = useRef(false);
+  const loadBusy = useRef(false);
+  const loadQueued = useRef(false);
 
   const preview = status?.preview || {};
   const campaign = campaignStatus?.campaign || {};
@@ -132,7 +135,13 @@ export default function GiniChangedSync({ t }) {
   const createPilotFlagEnabled = campaignStatus?.gate?.createPilotFlagEnabled === true;
   const catalogCanaryFlagEnabled = campaignStatus?.gate?.catalogCanaryFlagEnabled === true;
   const catalogExecutionFlagEnabled = campaignStatus?.gate?.catalogExecutionFlagEnabled === true;
-  const controls = campaignControls(campaign, executionEnabled, campaignStatus?.gate || {});
+  const catalogReadiness = campaignStatus?.catalogReadiness || {};
+  const authorizingCanary = catalogReadiness.authorizingCanary || catalogReadiness.canary || {};
+  const latestCanaryAttempt = catalogReadiness.latestCanaryAttempt || {};
+  const canaryReadiness = authorizingCanary;
+  const showLatestCanaryAttempt =
+    catalogReadiness.latestCanaryDiffers === true && Boolean(latestCanaryAttempt.campaignId);
+  const controls = campaignControls(campaign, executionEnabled, campaignStatus?.gate || {}, catalogReadiness);
   const showConfirm = campaignConfirmVisible(campaign) && !confirming;
   const zeroCommissionRequired = Number(summary.zeroCommissionProducts || campaign.zeroCommissionCount || 0) > 0;
   const canPrepareCampaign = previewReady && !prepareBlockedReason;
@@ -141,18 +150,30 @@ export default function GiniChangedSync({ t }) {
   const gate = campaignStatus?.gate || {};
 
   async function load(page = pagination.page || 1, campaignPage = campaignPagination.page || 1) {
-    const [nextStatus, listed, nextCampaign, listedCampaign] = await Promise.all([
-      api.giniChangedSync(),
-      api.giniChangedPreviewProducts({ page, limit: 25, q, proposedAction, productType }),
-      api.giniChangedSyncCampaign(),
-      api.giniChangedSyncCampaignItems({ page: campaignPage, limit: 25 }),
-    ]);
-    setStatus(nextStatus);
-    setProducts(listed.products || []);
-    setPagination(listed.pagination || { page: 1, pages: 0, total: 0 });
-    setCampaignStatus(nextCampaign);
-    setCampaignItems(listedCampaign.items || []);
-    setCampaignPagination(listedCampaign.pagination || { page: 1, pages: 0, total: 0 });
+    if (loadBusy.current) {
+      loadQueued.current = true;
+      return;
+    }
+    loadBusy.current = true;
+    try {
+      do {
+        loadQueued.current = false;
+        const [nextStatus, listed, nextCampaign, listedCampaign] = await Promise.all([
+          api.giniChangedSync(),
+          api.giniChangedPreviewProducts({ page, limit: 25, q, proposedAction, productType }),
+          api.giniChangedSyncCampaign(),
+          api.giniChangedSyncCampaignItems({ page: campaignPage, limit: 25 }),
+        ]);
+        setStatus(nextStatus);
+        setProducts(listed.products || []);
+        setPagination(listed.pagination || { page: 1, pages: 0, total: 0 });
+        setCampaignStatus(nextCampaign);
+        setCampaignItems(listedCampaign.items || []);
+        setCampaignPagination(listedCampaign.pagination || { page: 1, pages: 0, total: 0 });
+      } while (loadQueued.current);
+    } finally {
+      loadBusy.current = false;
+    }
   }
 
   async function run(action) {
@@ -251,6 +272,55 @@ export default function GiniChangedSync({ t }) {
         </p>
         <p className="mt-1 text-sm text-brown/55">{t.giniEnvRestartRequired}</p>
         {!executionEnabled ? <p className="mt-1 text-sm text-brown/55">{t.giniCampaignExecutionDisabled}</p> : null}
+        <p className="mt-3 text-sm text-brown/70">
+          {t.giniAuthorizingCanaryId}: {canaryReadiness.campaignId || t.giniCanaryVerificationMissing}
+        </p>
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <Stat label={t.giniCanaryCreateCount} value={canaryReadiness.createCount ?? 0} />
+          <Stat label={t.giniCanaryUpdateCount} value={canaryReadiness.updateCount ?? 0} />
+          <Stat label={t.giniCanaryVerifiedSuccesses} value={canaryReadiness.verifiedSuccesses ?? 0} />
+          <Stat label={t.giniCanaryFailures} value={canaryReadiness.failedCount ?? 0} />
+          <Stat label={t.giniCanaryUnresolved} value={canaryReadiness.unresolvedCount ?? 0} />
+        </div>
+        <p className="mt-3 text-sm text-brown/70">
+          {t.giniCanaryVerificationStatus}:{" "}
+          {canaryReadiness.verificationStatus === "verified_success"
+            ? canaryReadiness.verificationStatus
+            : canaryReadiness.verificationStatus || t.giniCanaryVerificationMissing}
+        </p>
+        {showLatestCanaryAttempt ? (
+          <div className="mt-3 rounded-2xl bg-cream/70 p-3 text-sm text-brown/70">
+            <p className="font-semibold text-brown">{t.giniLatestCanaryAttempt}</p>
+            <p className="mt-1">
+              {t.giniLatestCanaryAttemptId}: {latestCanaryAttempt.campaignId}
+            </p>
+            <p className="mt-1">
+              {t.giniLatestCanaryAttemptStatus}: {latestCanaryAttempt.status || "—"}
+            </p>
+            <p className="mt-1">
+              {t.giniCanaryCreateCount}: {latestCanaryAttempt.createCount ?? 0} · {t.giniCanaryUpdateCount}:{" "}
+              {latestCanaryAttempt.updateCount ?? 0} · {t.giniCanaryVerifiedSuccesses}: {latestCanaryAttempt.verifiedSuccesses ?? 0} ·{" "}
+              {t.giniCanaryFailures}: {latestCanaryAttempt.failedCount ?? 0} · {t.giniCanaryUnresolved}:{" "}
+              {latestCanaryAttempt.unresolvedCount ?? 0}
+            </p>
+          </div>
+        ) : null}
+        <p className="mt-1 text-sm text-brown/70">
+          {t.giniChangedSyncReadiness}: {catalogReadiness.adoptionReadinessState || "—"}
+        </p>
+        <p className="mt-1 text-sm text-brown/70">
+          {t.giniBulkExecutionEligibility}: {catalogReadiness.bulkExecutionEligible ? t.giniBulkExecutionEligible : t.giniBulkExecutionBlocked}
+        </p>
+        {(catalogReadiness.bulkBlockedReasons || []).length ? (
+          <div className="mt-1 text-sm text-brown/55">
+            <p>{t.giniBulkExecutionBlockedReasons}</p>
+            <ul className="mt-1 list-disc pl-5">
+              {(catalogReadiness.bulkBlockedReasons || []).map((reason) => (
+                <li key={reason}>{catalogBlockReasonLabel(t, reason)}</li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
         {indexes.ok === false ? <p className="mt-1 text-sm text-red-700">{t.giniMissingIndexBlocker}</p> : null}
         {exclusions.length ? (
           <div className="mt-1 text-sm text-brown/55">

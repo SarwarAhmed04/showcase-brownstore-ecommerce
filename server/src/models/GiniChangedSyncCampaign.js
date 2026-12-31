@@ -88,6 +88,7 @@ const giniChangedSyncCampaignSchema = new mongoose.Schema(
     finishedAt: { type: Date, default: null },
     preparationStats: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
     executionStats: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
+    canaryProvenance: { type: mongoose.Schema.Types.Mixed, default: () => ({}) },
   },
   { timestamps: true }
 );

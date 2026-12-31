@@ -60,6 +60,7 @@ import { resetGiniSyncOneLocks } from "./services/giniSyncOne.js";
 import { setGiniImageFetch } from "./utils/giniImageDownload.js";
 import { setGiniImageIntegrityFetch } from "./utils/giniImageIntegrity.js";
 import { setGiniRetrySleep } from "./utils/giniRetry.js";
+import { authorizeCatalogBulkWithMixedCanary } from "./testHelpers/giniMixedCanaryAuthorization.js";
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || "gini-phase14c-secret";
 
@@ -281,7 +282,37 @@ async function recordBackup() {
   assert.equal(recorded.status, 200);
 }
 
+async function authorizeBulkCatalog() {
+  await authorizeCatalogBulkWithMixedCanary({
+    call,
+    createNew: (sku) => createProduct({ ibsherId: sku, extras: { stock: 2 } }),
+    createUpdate: (sku) => createProduct({ ibsherId: sku, extras: { stock: 4, price: 100000 } }),
+    seedUpdate: async (product, remoteId) => {
+      const remote = {
+        id: remoteId,
+        sku: product.itemCode,
+        name: product.itemCode,
+        description: "Local description",
+        price: 10,
+        quantity: 1,
+        is_visible: 1,
+        variants: [],
+      };
+      remoteProducts.push(remote);
+      await seedOwnedRemote(product, remote);
+    },
+    mapCollection,
+    runChangedPreview,
+    waitForPreparation: waitForGiniChangedCampaignPreparation,
+    waitForExecution: waitForGiniChangedCampaignExecution,
+    waitForFullSync: waitForGiniFullSyncWorker,
+  });
+  createCount = 0;
+  writes.length = 0;
+}
+
 async function prepareAndConfirmCampaign() {
+  await authorizeBulkCatalog();
   const prepared = await call("POST", "/api/admin/platforms/gini/changed-sync/campaign/prepare", { body: {} });
   assert.equal(prepared.status, 202);
   await waitForGiniChangedCampaignPreparation();
@@ -303,7 +334,7 @@ async function startAndWait(campaignId) {
   return { started, status };
 }
 
-describe("Gini Phase 14C controlled campaign execution", { concurrency: 1, timeout: 180000 }, () => {
+describe("Gini Phase 14C controlled campaign execution", { concurrency: 1, timeout: 300000 }, () => {
   before(async () => {
     memory = await MongoMemoryServer.create();
     await mongoose.connect(memory.getUri("brownstore-gini-phase14c"));

@@ -1229,6 +1229,19 @@ async function revalidateItem(item, merchant, credentials, context) {
   if (!merchant.connected) fail("Merchant connection is not valid.", 409, "not_connected");
   const product = await Product.findById(item.brownstoreProductId).select(PRODUCT_SELECT).lean();
   if (!product) return { ok: false, status: "blocked", reason: "missing_product" };
+  const { rejectedAdoptionExclusionMatch } = await import("./giniAdoptionCompletionReview.js");
+  const rejected = await rejectedAdoptionExclusionMatch(
+    merchant.merchantId,
+    {
+      productId: String(item.brownstoreProductId),
+      sku: item.sku,
+      remoteGiniId: item.remoteGiniId,
+    },
+    context?.rejectedAdoptionExclusions || null
+  );
+  if (rejected.excluded) {
+    return { ok: false, status: "blocked", reason: "adoption_rejected_excluded" };
+  }
   const localStarted = Date.now();
   const local = evaluateLocalReadiness(product, context);
   const freshness = currentFreshness(product, context, {
@@ -1530,7 +1543,12 @@ function mapSyncOneResult(item, executed) {
     const verifiedVariantIds = (result.evidence?.checks?.variants || result.attempt?.verificationEvidence?.checks?.variants || []).map(
       (row) => String(row.giniVariantId || row.id || "")
     );
-    const evidence = result.evidence || result.attempt?.verificationEvidence || {};
+    const evidence = {
+      ...(result.attempt?.verificationEvidence || {}),
+      ...(result.evidence || {}),
+      before: result.evidence?.before || result.attempt?.verificationEvidence?.before || result.attempt?.before || {},
+      after: result.evidence?.after || result.attempt?.verificationEvidence?.after || result.attempt?.after || {},
+    };
     const mutations =
       isUpdateVariantAction(item.requestedAction)
         ? variantMutationIds(item, evidence, verifiedVariantIds)
