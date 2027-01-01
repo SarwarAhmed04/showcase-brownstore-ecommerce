@@ -880,3 +880,29 @@ export function adoptedRemoteEvidenceChanged(adoption, remote = {}) {
   }
   return false;
 }
+
+export function copiedAdoptedRemoteEvidenceComplete(evidence = {}) {
+  return Boolean(
+    String(evidence.baselineAdoptionId || "").trim() &&
+      String(evidence.adoptedGiniProductId || "").trim() &&
+      evidence.adoptedRemotePrice != null &&
+      evidence.adoptedRemoteStock != null &&
+      evidence.adoptedRemoteVisibility != null
+  );
+}
+
+export function catalogIdentityOnlyAdoptionEvidence(adoption, snapshot) {
+  const identityOnly = Boolean(adoption && (!snapshot || snapshot.status !== "verified"));
+  if (!identityOnly) {
+    return { identityOnlyBaseline: false, baselineAdoptionId: "" };
+  }
+  return {
+    identityOnlyBaseline: true,
+    baselineAdoptionId: String(adoption._id || ""),
+    adoptedGiniProductId: String(adoption.giniProductId || ""),
+    adoptedRemotePrice: adoption.remotePrice ?? null,
+    adoptedRemoteStock: adoption.remoteStock ?? null,
+    adoptedRemoteVisibility: adoption.remoteVisibility ?? null,
+    adoptedVerifiedAt: adoption.verifiedAt || adoption.adoptedAt || null,
+  };
+}

@@ -11,7 +11,12 @@ import {
 } from "./giniFullSyncReadiness.js";
 import { scopedMappingStamp } from "./giniScopedPilotRevalidation.js";
 import { snapshotsForPage, identityOnlyAdoptionAllowedLive } from "./giniCampaignPilotScope.js";
-import { adoptionsForPage, latestAdoptedBaseline } from "./giniBaselineAdoption.js";
+import {
+  adoptionsForPage,
+  catalogIdentityOnlyAdoptionEvidence,
+  copiedAdoptedRemoteEvidenceComplete,
+  latestAdoptedBaseline,
+} from "./giniBaselineAdoption.js";
 import { findUnresolvedCreateEvidence, isAnyOperationallyExcludedSku } from "./giniOperationalExclusions.js";
 import { rejectedAdoptionExclusionMatch } from "./giniAdoptionCompletionReview.js";
 import { CATALOG_SIMPLE_ACTIONS } from "./giniCatalogCampaignScope.js";
@@ -262,8 +267,7 @@ export async function evaluateCatalogCandidate({
       approvedPrice,
       approvedStock,
       visibilityPolicy: requestedAction === "READY_TO_CREATE_SIMPLE" ? "create_hidden" : "preserve_existing",
-      identityOnlyBaseline: Boolean(adoption && (!snapshot || snapshot.status !== "verified")),
-      baselineAdoptionId: adoption && (!snapshot || snapshot.status !== "verified") ? String(adoption._id) : "",
+      ...catalogIdentityOnlyAdoptionEvidence(adoption, snapshot),
     },
     status: "pending",
   };
@@ -338,6 +342,11 @@ export async function revalidateCatalogCampaignItem(
         sku: item.sku,
       });
       if (!allowed.ok) return { ok: false, reason: allowed.reason || "missing_adoption_evidence" };
+    }
+    if (item.verificationEvidence?.identityOnlyBaseline || item.verificationEvidence?.baselineAdoptionId) {
+      if (!copiedAdoptedRemoteEvidenceComplete(item.verificationEvidence)) {
+        return { ok: false, reason: "incomplete_adoption_evidence" };
+      }
     }
   }
   const local = evaluateLocalReadiness(product, previewContext);

@@ -32,7 +32,11 @@ import {
   recordVerifiedGiniSnapshot,
 } from "./giniSyncSnapshot.js";
 import { persistIdentityIfSafe } from "./giniVerifiedPersistence.js";
-import { adoptedRemoteEvidenceChanged, latestAdoptedBaseline } from "./giniBaselineAdoption.js";
+import {
+  adoptedRemoteEvidenceChanged,
+  copiedAdoptedRemoteEvidenceComplete,
+  latestAdoptedBaseline,
+} from "./giniBaselineAdoption.js";
 import {
   DEFAULT_BATCH_LIMIT,
   HARD_MAX_BATCH_LIMIT,
@@ -1282,6 +1286,15 @@ async function revalidateItem(item, merchant, credentials, context) {
   }
   const adoptedEvidence = item.verificationEvidence || {};
   if (adoptedEvidence.identityOnlyBaseline || adoptedEvidence.baselineAdoptionId) {
+    if (!copiedAdoptedRemoteEvidenceComplete(adoptedEvidence)) {
+      return {
+        ok: false,
+        status: "requires_revalidation",
+        reason: "incomplete_adoption_evidence",
+        localValidationMs,
+        remoteVerificationMs,
+      };
+    }
     const adoption = adoptedEvidence.baselineAdoptionId
       ? await latestAdoptedBaseline(merchant.merchantId, item.brownstoreProductId)
       : null;
