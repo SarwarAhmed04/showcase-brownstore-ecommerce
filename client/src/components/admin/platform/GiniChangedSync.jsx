@@ -686,7 +686,7 @@ export default function GiniChangedSync({ t }) {
                   disabled={busy}
                   onClick={() =>
                     run(async () => {
-                      if (["preparing", "prepared"].includes(campaign.status)) {
+                      if (["preparing", "prepared", "interrupted"].includes(campaign.status) || (campaign.status === "failed" && campaign.manifestFrozen !== true && !campaign.startedAt)) {
                         await api.cancelGiniChangedSyncCampaignPreparation();
                       } else {
                         await api.cancelGiniChangedSyncCampaign({ campaignId: campaign.id });

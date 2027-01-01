@@ -431,6 +431,7 @@ async function inspectBaseline(productId, options = {}) {
       confirmedAbsent: remoteIdentity.confirmedAbsent === true,
       remoteStatus: remoteIdentity.status || "",
       remoteReason: remoteIdentity.reason || "",
+      retryAfter: remoteIdentity.retryAfter || "",
       merchantId,
       merchantName: local.merchant?.merchantName || "",
       catalogAuditUsed: false,
@@ -842,6 +843,15 @@ export async function revalidateAdoptedBaselineFreshness(adoption, pair = {}) {
   if (!bound.ok) return bound;
   const live = await inspectBaseline(adoption.brownstoreProductId);
   if (live.evidence?.lookupFailed) {
+    if (live.evidence.remoteReason === "rate_limited") {
+      const err = new GiniClientError("Gini rate limit reached. Try again shortly.", {
+        status: 429,
+        code: "rate_limited",
+        httpStatus: 429,
+      });
+      err.retryAfter = live.evidence.retryAfter || "";
+      throw err;
+    }
     return { ok: false, reason: "failed_remote_lookup" };
   }
   if (live.result === "blocked") {

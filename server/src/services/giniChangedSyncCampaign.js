@@ -77,6 +77,7 @@ import {
   revalidateScopedPilot,
 } from "./giniScopedPilotRevalidation.js";
 import { adoptionsForPage } from "./giniBaselineAdoption.js";
+import { isGiniRateLimited, rateLimitCooldownMs } from "./giniRateLimit.js";
 
 const PAGE_SIZE = 100;
 const PAGE_LIMIT_MAX = 50;
@@ -97,6 +98,7 @@ const VERIFIED_CAMPAIGN_ITEM_STATUSES = ["verified"];
 
 let worker = null;
 let preparationGate = null;
+let preparationSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let preparationStats = emptyPreparationStats();
 
 function emptyPreparationStats() {
@@ -148,8 +150,76 @@ function bumpReason(map, reason) {
   map[key] = (map[key] || 0) + 1;
 }
 
+function restoreOwnershipDiagnostics(saved = {}) {
+  const empty = emptyOwnershipDiagnostics();
+  return {
+    ...empty,
+    ...saved,
+    reasons: { ...(saved.reasons || {}) },
+  };
+}
+
+function isUnfrozenPreparationCampaign(campaign) {
+  return (
+    Boolean(campaign) &&
+    campaign.manifestFrozen !== true &&
+    !campaign.startedAt &&
+    Boolean(String(campaign.lastError || "").trim() || campaign.lastSkuNormalized || campaign.lastBrownstoreProductId)
+  );
+}
+
+function isPreparationRateLimited(err) {
+  return isGiniRateLimited(err) || err?.code === "rate_limited";
+}
+
+async function findOpenMerchantCampaign(merchantId) {
+  return GiniChangedSyncCampaign.findOne({
+    merchantId,
+    $or: [
+      { status: { $in: OPEN_CAMPAIGN_STATUSES } },
+      {
+        status: "failed",
+        manifestFrozen: { $ne: true },
+        startedAt: null,
+        $or: [
+          { lastError: { $nin: [null, ""] } },
+          { lastSkuNormalized: { $nin: [null, ""] } },
+          { lastBrownstoreProductId: { $nin: [null, ""] } },
+        ],
+      },
+    ],
+  }).lean();
+}
+
+async function waitForPreparationRateLimit(campaignId, err) {
+  const waitMs = rateLimitCooldownMs(err?.retryAfter);
+  await touchCampaign(campaignId, {
+    status: "preparing",
+    manifestFrozen: false,
+    lastError: "Gini rate limit reached. Preparation will continue after Retry-After.",
+    rateLimitCooldownUntil: new Date(Date.now() + waitMs),
+    rateLimitRetryAfter: String(err?.retryAfter || ""),
+    finishedAt: null,
+  });
+  await preparationSleep(waitMs);
+  const live = await GiniChangedSyncCampaign.findById(campaignId).lean();
+  if (!live) return "missing";
+  if (live.cancelRequested) return "cancelled";
+  await touchCampaign(campaignId, {
+    lastError: "",
+    rateLimitCooldownUntil: null,
+    heartbeatAt: new Date(),
+    lastActivityAt: new Date(),
+  });
+  return "retry";
+}
+
 export function setGiniChangedCampaignPreparationGate(fn) {
   preparationGate = typeof fn === "function" ? fn : null;
+}
+
+export function setGiniChangedCampaignPreparationSleep(fn) {
+  preparationSleep = typeof fn === "function" ? fn : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function getGiniChangedCampaignPreparationStats() {
@@ -299,6 +369,8 @@ function publicCampaign(campaign, extras = {}) {
     remainingCount: campaign.remainingCount || 0,
     scannedEligibleCount: campaign.scannedEligibleCount || 0,
     lastError: campaign.lastError || "",
+    lastSkuNormalized: campaign.lastSkuNormalized || "",
+    lastBrownstoreProductId: campaign.lastBrownstoreProductId || "",
     pauseReason: campaign.pauseReason || "",
     createdAt: campaign.createdAt,
     confirmedAt: campaign.confirmedAt,
@@ -1071,9 +1143,13 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
   const { loadRejectedAdoptionExclusionContext } = await import("./giniAdoptionCompletionReview.js");
   const exclusionContext = await loadRejectedAdoptionExclusionContext(live.merchantId);
   const collected = [];
-  const ownershipDiagnostics = emptyOwnershipDiagnostics();
-  const exclusionReasons = {};
+  const resumeFromCheckpoint = Boolean(live.lastSkuNormalized || live.lastBrownstoreProductId);
+  const ownershipDiagnostics = resumeFromCheckpoint
+    ? restoreOwnershipDiagnostics(live.ownershipDiagnostics)
+    : emptyOwnershipDiagnostics();
+  const exclusionReasons = resumeFromCheckpoint ? { ...(live.exclusionReasons || {}) } : {};
   let cursor = { lastSkuNormalized: live.lastSkuNormalized || "", lastBrownstoreProductId: live.lastBrownstoreProductId || "" };
+  if (!collectOnly && resumeFromCheckpoint) await recountCampaign(live._id);
   try {
   while (true) {
     const current = await GiniChangedSyncCampaign.findById(live._id).lean();
@@ -1109,6 +1185,8 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
     if (!rows.length) break;
     const productIds = rows.map((row) => String(row.brownstoreProductId));
     preparationStats.eligibleRowsSeen += rows.length;
+    const collectedAtPageStart = collected.length;
+    try {
     const pageProducts = await productsForPage(productIds);
     const protection = await pageProtectionContext(live.merchantId, pageProducts, {
       collectionById: previewContext.eligibility?.collectionById || new Map(),
@@ -1125,27 +1203,29 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
     let manualReview = 0;
     let ownershipRejected = 0;
     const pendingItems = [];
+    const pageOwnership = restoreOwnershipDiagnostics(ownershipDiagnostics);
+    const pageExclusions = { ...exclusionReasons };
     for (const row of rows) {
       const productId = String(row.brownstoreProductId);
       if (allowedIds && !allowedIds.has(productId)) continue;
       const identity = catalogContext.identitiesByProduct.get(productId) || protection.identitiesByProduct.get(productId) || null;
       const snapshot = catalogContext.snapshots.get(productId) || null;
       if (String(row.proposedAction || "") === "READY_TO_UPDATE_SIMPLE") {
-        ownershipDiagnostics.checkedUpdates += 1;
-        if (!identity?.giniProductId) ownershipDiagnostics.noIdentity += 1;
+        pageOwnership.checkedUpdates += 1;
+        if (!identity?.giniProductId) pageOwnership.noIdentity += 1;
         else {
-          ownershipDiagnostics.withIdentity += 1;
+          pageOwnership.withIdentity += 1;
           if (row.remoteGiniId && String(identity.giniProductId) === String(row.remoteGiniId)) {
-            ownershipDiagnostics.matchingRemoteId += 1;
+            pageOwnership.matchingRemoteId += 1;
           }
           if (snapshot?.status === "verified" && String(snapshot.giniProductId || "") === String(identity.giniProductId)) {
-            ownershipDiagnostics.matchingVerifiedSnapshot += 1;
+            pageOwnership.matchingVerifiedSnapshot += 1;
           }
         }
       }
       if (verified.has(productId)) {
         excluded += 1;
-        bumpReason(exclusionReasons, "already_verified_for_preview");
+        bumpReason(pageExclusions, "already_verified_for_preview");
         continue;
       }
       const product = protection.productsById.get(productId) || null;
@@ -1161,31 +1241,31 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
       });
       if (!decision.include) {
         excluded += 1;
-        bumpReason(exclusionReasons, decision.reason);
+        bumpReason(pageExclusions, decision.reason);
         if (decision.manualReview || isManualReviewReason(decision.reason)) manualReview += 1;
         if (OWNERSHIP_REJECTION_REASONS.has(String(decision.reason || ""))) {
           ownershipRejected += 1;
-          ownershipDiagnostics.ownershipRejections += 1;
-          bumpReason(ownershipDiagnostics.reasons, decision.reason);
+          pageOwnership.ownershipRejections += 1;
+          bumpReason(pageOwnership.reasons, decision.reason);
         }
         continue;
       }
       const vendor = vendorEligibility(product, protection);
       if (!vendor.eligible) {
         excluded += 1;
-        bumpReason(exclusionReasons, vendor.reason || "vendor_blocked");
+        bumpReason(pageExclusions, vendor.reason || "vendor_blocked");
         continue;
       }
       const collection = collectionStillValid(product, protection);
       if (!collection.eligible) {
         excluded += 1;
-        bumpReason(exclusionReasons, collection.reason || "unmapped_collection");
+        bumpReason(pageExclusions, collection.reason || "unmapped_collection");
         continue;
       }
       const skuConflict = outboundSkuConflict(row, product, protection);
       if (skuConflict) {
         excluded += 1;
-        bumpReason(exclusionReasons, skuConflict);
+        bumpReason(pageExclusions, skuConflict);
         if (isManualReviewReason(skuConflict) || skuConflict.includes("sku")) manualReview += 1;
         continue;
       }
@@ -1204,12 +1284,12 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
         if (isCreate && creates >= CATALOG_CANARY_MAX_PARENT_PRODUCTS) continue;
         if (!isCreate && updates >= CATALOG_CANARY_MAX_PARENT_PRODUCTS) continue;
         collected.push(item);
-        if (isCreate) ownershipDiagnostics.eligibleCreates += 1;
-        else ownershipDiagnostics.eligibleUpdates += 1;
+        if (isCreate) pageOwnership.eligibleCreates += 1;
+        else pageOwnership.eligibleUpdates += 1;
       } else {
         pendingItems.push(item);
-        if (String(item.requestedAction || "").startsWith("READY_TO_CREATE")) ownershipDiagnostics.eligibleCreates += 1;
-        else ownershipDiagnostics.eligibleUpdates += 1;
+        if (String(item.requestedAction || "").startsWith("READY_TO_CREATE")) pageOwnership.eligibleCreates += 1;
+        else pageOwnership.eligibleUpdates += 1;
       }
     }
     if (!collectOnly && pendingItems.length) await insertCatalogItems(live, pendingItems);
@@ -1218,8 +1298,10 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
       lastSkuNormalized: last.skuNormalized || "",
       lastBrownstoreProductId: String(last.brownstoreProductId),
     };
-    const created = pendingItems.filter((item) => String(item.requestedAction || "").startsWith("READY_TO_CREATE")).length;
-    const updated = pendingItems.filter((item) => String(item.requestedAction || "").startsWith("READY_TO_UPDATE")).length;
+    Object.assign(ownershipDiagnostics, pageOwnership);
+    Object.keys(exclusionReasons).forEach((key) => delete exclusionReasons[key]);
+    Object.assign(exclusionReasons, pageExclusions);
+    const recounted = collectOnly ? null : await recountCampaign(live._id);
     await GiniChangedSyncCampaign.updateOne(
       { _id: live._id },
       {
@@ -1230,33 +1312,45 @@ async function scanCatalogCandidates(live, { collectOnly = false, allowedIds = n
           lastBrownstoreProductId: cursor.lastBrownstoreProductId,
           ownershipDiagnostics,
           exclusionReasons,
+          ...(recounted
+            ? {
+                approvedCount: recounted.approvedCount,
+                approvedCreateCount: recounted.approvedCreateCount,
+                approvedUpdateCount: recounted.approvedUpdateCount,
+                zeroStockCount: recounted.zeroStockCount,
+                zeroCommissionCount: recounted.zeroCommissionCount,
+                pendingCount: recounted.pendingCount,
+                remainingCount: recounted.remainingCount,
+              }
+            : {}),
         },
-        $inc: collectOnly
-          ? {
-              scannedEligibleCount: rows.length,
-              excludedCount: excluded,
-              manualReviewCount: manualReview,
-              ownershipRejectionCount: ownershipRejected,
-            }
-          : {
-              scannedEligibleCount: rows.length,
-              excludedCount: excluded,
-              manualReviewCount: manualReview,
-              ownershipRejectionCount: ownershipRejected,
-              approvedCount: pendingItems.length,
-              approvedCreateCount: created,
-              approvedUpdateCount: updated,
-              zeroStockCount: pendingItems.filter((item) => Number(item.approvedStock) === 0).length,
-              zeroCommissionCount: pendingItems.filter((item) => Number(item.commissionPercentage || 0) === 0).length,
-              pendingCount: pendingItems.length,
-              remainingCount: pendingItems.length,
-            },
+        $inc: {
+          scannedEligibleCount: rows.length,
+          excludedCount: excluded,
+          manualReviewCount: manualReview,
+          ownershipRejectionCount: ownershipRejected,
+        },
       }
     );
     if (collectOnly && isCatalogCanaryScope(live.approvalScope)) {
       const creates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_CREATE"));
       const updates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_UPDATE"));
       if (creates.length >= 10 && updates.length >= 10) break;
+    }
+    } catch (err) {
+      collected.length = collectedAtPageStart;
+      if (!isPreparationRateLimited(err)) throw err;
+      const waited = await waitForPreparationRateLimit(live._id, err);
+      if (waited === "cancelled") {
+        await touchCampaign(live._id, {
+          status: "cancelled",
+          manifestFrozen: false,
+          finishedAt: new Date(),
+          lastError: "Campaign preparation was cancelled.",
+        });
+        return collected;
+      }
+      if (waited !== "retry") return collected;
     }
   }
   return collected;
@@ -1289,7 +1383,30 @@ async function prepareCatalogCampaign(campaignId) {
   );
   const campaign = await GiniChangedSyncCampaign.findById(campaignId).lean();
   if (isCatalogCanaryScope(campaign.approvalScope)) {
-    const collected = await scanCatalogCandidates(campaign, { collectOnly: true });
+    await GiniChangedSyncCampaignItem.deleteMany({ campaignId: String(campaignId), status: "pending" });
+    await GiniChangedSyncCampaignSku.deleteMany({ campaignId: String(campaignId) });
+    await GiniChangedSyncCampaign.updateOne(
+      { _id: campaignId },
+      {
+        $set: {
+          lastSkuNormalized: "",
+          lastBrownstoreProductId: "",
+          scannedEligibleCount: 0,
+          excludedCount: 0,
+          manualReviewCount: 0,
+          ownershipRejectionCount: 0,
+          approvedCount: 0,
+          approvedCreateCount: 0,
+          approvedUpdateCount: 0,
+          pendingCount: 0,
+          remainingCount: 0,
+          ownershipDiagnostics: {},
+          exclusionReasons: {},
+        },
+      }
+    );
+    const canaryCampaign = await GiniChangedSyncCampaign.findById(campaignId).lean();
+    const collected = await scanCatalogCandidates(canaryCampaign, { collectOnly: true });
     const afterCollect = await GiniChangedSyncCampaign.findById(campaignId).lean();
     if (!afterCollect || ["cancelled", "interrupted"].includes(afterCollect.status)) return;
     const creates = collected.filter((item) => String(item.requestedAction).startsWith("READY_TO_CREATE"));
@@ -1332,6 +1449,21 @@ async function runPreparation(campaignId) {
   preparationStats = emptyPreparationStats();
   try {
     await touchCampaign(campaignId, { status: "preparing", lastError: "" });
+    if (campaign.rateLimitCooldownUntil && new Date(campaign.rateLimitCooldownUntil).getTime() > Date.now()) {
+      const remainingMs = new Date(campaign.rateLimitCooldownUntil).getTime() - Date.now();
+      const waited = await waitForPreparationRateLimit(campaignId, {
+        retryAfter: String(Math.max(1, Math.ceil(remainingMs / 1000))),
+      });
+      if (waited === "cancelled") {
+        await touchCampaign(campaignId, {
+          status: "cancelled",
+          manifestFrozen: false,
+          finishedAt: new Date(),
+          lastError: "Campaign preparation was cancelled.",
+        });
+        return;
+      }
+    }
     if (isCatalogCampaignScope(campaign.approvalScope)) {
       await prepareCatalogCampaign(campaignId);
       const afterCatalog = await GiniChangedSyncCampaign.findById(campaignId).lean();
@@ -1453,6 +1585,7 @@ async function runPreparation(campaignId) {
 
       let excluded = 0;
       const pendingItems = [];
+      try {
       for (const row of rows) {
         const productId = String(row.brownstoreProductId);
         const product = protection.productsById.get(productId) || null;
@@ -1488,10 +1621,7 @@ async function runPreparation(campaignId) {
       }
 
       const last = rows[rows.length - 1];
-      const created = pendingItems.filter((item) => String(item.requestedAction || "").startsWith("READY_TO_CREATE")).length;
-      const updated = pendingItems.filter((item) => String(item.requestedAction || "").startsWith("READY_TO_UPDATE")).length;
-      const zeroStock = pendingItems.filter((item) => Number(item.approvedStock) === 0).length;
-      const zeroCommission = pendingItems.filter((item) => Number(item.commissionPercentage || 0) === 0).length;
+      const recounted = await recountCampaign(campaignId);
       await GiniChangedSyncCampaign.updateOne(
         { _id: campaignId },
         {
@@ -1500,20 +1630,34 @@ async function runPreparation(campaignId) {
             lastActivityAt: new Date(),
             lastSkuNormalized: last.skuNormalized || "",
             lastBrownstoreProductId: String(last.brownstoreProductId),
+            approvedCount: recounted.approvedCount,
+            approvedCreateCount: recounted.approvedCreateCount,
+            approvedUpdateCount: recounted.approvedUpdateCount,
+            zeroStockCount: recounted.zeroStockCount,
+            zeroCommissionCount: recounted.zeroCommissionCount,
+            pendingCount: recounted.pendingCount,
+            remainingCount: recounted.remainingCount,
           },
           $inc: {
             scannedEligibleCount: rows.length,
             excludedCount: excluded,
-            approvedCount: pendingItems.length,
-            approvedCreateCount: created,
-            approvedUpdateCount: updated,
-            zeroStockCount: zeroStock,
-            zeroCommissionCount: zeroCommission,
-            pendingCount: pendingItems.length,
-            remainingCount: pendingItems.length,
           },
         }
       );
+      } catch (err) {
+        if (!isPreparationRateLimited(err)) throw err;
+        const waited = await waitForPreparationRateLimit(campaignId, err);
+        if (waited === "cancelled") {
+          await touchCampaign(campaignId, {
+            status: "cancelled",
+            manifestFrozen: false,
+            finishedAt: new Date(),
+            lastError: "Campaign preparation was cancelled.",
+          });
+          return;
+        }
+        if (waited !== "retry") return;
+      }
     }
 
     const frozen = await freezeManifest(campaignId);
@@ -1541,6 +1685,18 @@ async function runPreparation(campaignId) {
       preparationStats: { ...preparationStats, pageSize: PAGE_SIZE, hardMaxBatchLimit: HARD_MAX_BATCH_LIMIT },
     });
   } catch (err) {
+    if (isPreparationRateLimited(err)) {
+      await touchCampaign(campaignId, {
+        status: "interrupted",
+        manifestFrozen: false,
+        lastError: sanitizeGiniText(err?.message || "Gini rate limit reached. Try again shortly."),
+        rateLimitCooldownUntil: new Date(Date.now() + rateLimitCooldownMs(err?.retryAfter)),
+        rateLimitRetryAfter: String(err?.retryAfter || ""),
+        finishedAt: null,
+        preparationStats: { ...preparationStats, pageSize: PAGE_SIZE },
+      });
+      return;
+    }
     await touchCampaign(campaignId, {
       status: "failed",
       manifestFrozen: false,
@@ -1746,10 +1902,7 @@ export async function prepareGiniChangedSyncCampaign(administrator = {}, input =
   const merchant = await currentMerchant();
   if (!merchant.connected) fail("Reconnect and test the Gini merchant connection before campaign preparation.", 409, "not_connected");
   await assertNoLegacyChangedSync(merchant.merchantId);
-  const active = await GiniChangedSyncCampaign.findOne({
-    merchantId: merchant.merchantId,
-    status: { $in: OPEN_CAMPAIGN_STATUSES },
-  }).lean();
+  const active = await findOpenMerchantCampaign(merchant.merchantId);
   if (active) fail("A Changed Sync campaign is already open for this merchant.", 409, "campaign_exists");
   const scopedPilot = wantsCreatePilotScope(input) || wantsPilotScope(input);
   const catalogPrepare = !scopedPilot;
@@ -1810,10 +1963,26 @@ export async function resumeGiniChangedSyncCampaignPreparation(administrator = {
   const merchant = await currentMerchant();
   const campaign = await GiniChangedSyncCampaign.findOne({
     merchantId: merchant.merchantId,
-    status: "interrupted",
+    $or: [
+      { status: "interrupted", manifestFrozen: { $ne: true } },
+      {
+        status: "failed",
+        manifestFrozen: { $ne: true },
+        startedAt: null,
+        $or: [
+          { lastError: { $nin: [null, ""] } },
+          { lastSkuNormalized: { $nin: [null, ""] } },
+          { lastBrownstoreProductId: { $nin: [null, ""] } },
+        ],
+      },
+    ],
   }).sort({ createdAt: -1 });
   if (!campaign) fail("There is no interrupted campaign preparation to resume.", 409, "nothing_to_resume");
   if (campaign.manifestFrozen) fail("A frozen campaign manifest cannot be resumed for preparation.", 409, "manifest_frozen");
+  if (!isUnfrozenPreparationCampaign(campaign)) {
+    fail("Only an unfinished campaign preparation can be resumed.", 409, "nothing_to_resume");
+  }
+  await recountCampaign(campaign._id);
   const { preview, context } = await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
   if (isFrozenPilotScope(campaign.approvalScope)) {
     assertPreviewUsableForScopedPilot(preview);
@@ -1841,9 +2010,12 @@ export async function cancelGiniChangedSyncCampaignPreparation() {
   const merchant = await currentMerchant();
   const campaign = await GiniChangedSyncCampaign.findOne({
     merchantId: merchant.merchantId,
-    status: { $in: ["preparing", "interrupted", "prepared"] },
+    status: { $in: ["preparing", "interrupted", "prepared", "failed"] },
   }).sort({ createdAt: -1 });
   if (!campaign) fail("There is no campaign preparation to cancel.", 409, "nothing_to_cancel");
+  if (campaign.status === "failed" && !isUnfrozenPreparationCampaign(campaign)) {
+    fail("There is no campaign preparation to cancel.", 409, "nothing_to_cancel");
+  }
   if (campaign.status === "prepared") {
     campaign.status = "cancelled";
     campaign.finishedAt = new Date();
@@ -1852,9 +2024,10 @@ export async function cancelGiniChangedSyncCampaignPreparation() {
     return getGiniChangedSyncCampaignStatus();
   }
   campaign.cancelRequested = true;
-  if (campaign.status === "interrupted") {
+  if (["interrupted", "failed"].includes(campaign.status)) {
     campaign.status = "cancelled";
     campaign.finishedAt = new Date();
+    campaign.lastError = "Campaign preparation was cancelled.";
   }
   await campaign.save();
   return getGiniChangedSyncCampaignStatus();

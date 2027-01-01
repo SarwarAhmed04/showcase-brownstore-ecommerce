@@ -80,7 +80,7 @@ export function campaignControls(campaign = {}, executionEnabled = false, gate =
       ["paused", "interrupted"].includes(status) &&
       !campaign.resumeBlockedReason &&
       !bulkBlocked,
-    cancel: ["preparing", "prepared", "confirmed", "queued", "running", "pausing", "paused", "interrupted", "reconciliation_required"].includes(
+    cancel: ["preparing", "prepared", "confirmed", "queued", "running", "pausing", "paused", "interrupted", "reconciliation_required", "failed"].includes(
       status
     ),
     recover: ["interrupted", "failed"].includes(status),
@@ -110,6 +110,14 @@ export function prepareCampaignBlockedReason({
   if (campaignPreparing) return "campaign_preparing";
   if (campaignActive) return "campaign_active";
   if (["prepared", "confirmed", "paused", "interrupted", "reconciliation_required"].includes(campaign.status)) {
+    return "campaign_open";
+  }
+  if (
+    campaign.status === "failed" &&
+    campaign.manifestFrozen !== true &&
+    !campaign.startedAt &&
+    (campaign.lastError || campaign.lastSkuNormalized || campaign.lastBrownstoreProductId)
+  ) {
     return "campaign_open";
   }
   if (catalogMode || catalogCanary) return "";

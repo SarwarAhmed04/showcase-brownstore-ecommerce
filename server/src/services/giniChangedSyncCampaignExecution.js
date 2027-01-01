@@ -21,6 +21,7 @@ import {
   getGiniChangedSyncCampaignStatus,
   loadBoundedStampContext,
   recountCampaign,
+  resumeGiniChangedSyncCampaignPreparation,
 } from "./giniChangedSyncCampaign.js";
 import { HARD_MAX_BATCH_LIMIT, normalizeBatchLimit } from "../utils/giniBatchLimits.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
@@ -79,6 +80,7 @@ const CAMPAIGN_TRANSITIONS = {
 
 let executionWorker = null;
 let executionGate = null;
+let executionSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let controlAction = "";
 let executionStats = emptyExecutionStats();
 
@@ -95,6 +97,10 @@ function emptyExecutionStats() {
 
 export function setGiniChangedCampaignExecutionGate(fn) {
   executionGate = typeof fn === "function" ? fn : null;
+}
+
+export function setGiniChangedCampaignExecutionSleep(fn) {
+  executionSleep = typeof fn === "function" ? fn : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function getGiniChangedCampaignExecutionStats() {
@@ -153,6 +159,90 @@ async function persistRateLimitCooldown(campaignId, job) {
 
 async function persistCooldownIfRateLimited(campaignId, job) {
   if (jobHasRateLimitEvidence(job)) await persistRateLimitCooldown(campaignId, job);
+}
+
+function campaignPausedForRateLimit(campaign, job) {
+  if (!campaign || campaign.pauseRequested) return false;
+  if (/Paused by administrator/i.test(campaign.pauseReason || "")) return false;
+  return (
+    jobHasRateLimitEvidence(job) ||
+    /rate[- ]limit/i.test(`${campaign.lastError || ""} ${campaign.pauseReason || ""}`)
+  );
+}
+
+async function campaignHasReconciliation(campaignId) {
+  return (
+    (await GiniChangedSyncCampaignItem.countDocuments({
+      campaignId: String(campaignId),
+      status: "reconciliation_required",
+    })) > 0
+  );
+}
+
+async function autoContinueBulkAfterRateLimit(campaignId, job = null) {
+  const campaign = await GiniChangedSyncCampaign.findById(campaignId).lean();
+  if (!campaign || !isCatalogScope(campaign.approvalScope)) return false;
+  if (campaign.status !== "paused") return false;
+  if (campaign.pauseRequested || campaign.cancelRequested) return false;
+  if (!campaignPausedForRateLimit(campaign, job)) return false;
+  if (await campaignHasReconciliation(campaignId)) return false;
+  const until = campaign.rateLimitCooldownUntil
+    ? new Date(campaign.rateLimitCooldownUntil).getTime()
+    : Date.now() + rateLimitCooldownMs(campaign.rateLimitRetryAfter);
+  const waitMs = Math.max(0, until - Date.now());
+  if (waitMs) await executionSleep(waitMs);
+  const live = await GiniChangedSyncCampaign.findById(campaignId).lean();
+  if (!live || live.cancelRequested || live.pauseRequested) return false;
+  if (live.status !== "paused") return false;
+  if (await campaignHasReconciliation(campaignId)) return false;
+  await GiniChangedSyncCampaign.updateOne(
+    { _id: campaignId, status: "paused" },
+    { $set: { rateLimitCooldownUntil: null } }
+  );
+  try {
+    const merchant = await currentMerchant();
+    const guarded = await GiniChangedSyncCampaign.findById(campaignId);
+    await assertResumeGuards(guarded, merchant);
+    await revalidateRemainingCatalogItems(guarded);
+  } catch {
+    return false;
+  }
+  const afterGuards = await GiniChangedSyncCampaign.findById(campaignId).lean();
+  if (!afterGuards || afterGuards.status !== "paused") return false;
+  if (afterGuards.cancelRequested || afterGuards.pauseRequested) return false;
+  if (await campaignHasReconciliation(campaignId)) return false;
+  const updated = await GiniChangedSyncCampaign.findOneAndUpdate(
+    {
+      _id: campaignId,
+      status: "paused",
+      pauseRequested: { $ne: true },
+      cancelRequested: { $ne: true },
+    },
+    {
+      $set: {
+        status: "running",
+        pauseReason: "",
+        lastError: "",
+        rateLimitCooldownUntil: null,
+        heartbeatAt: new Date(),
+        lastActivityAt: new Date(),
+      },
+    },
+    { new: true }
+  );
+  return Boolean(updated);
+}
+
+async function settleFailedAutoContinue(campaignId) {
+  const live = await GiniChangedSyncCampaign.findById(campaignId).lean();
+  if (!live) return;
+  if (live.cancelRequested) {
+    await finishCancel(campaignId);
+    return;
+  }
+  if (live.status === "reconciliation_required" || (await campaignHasReconciliation(campaignId))) {
+    await stopForUncertain(campaignId);
+  }
 }
 
 function assertAdministrator(administrator = {}) {
@@ -684,6 +774,10 @@ async function runCampaignExecution(campaignId) {
         await finishCancel(campaignId);
         return;
       }
+      if (live.status === "reconciliation_required") {
+        await stopForUncertain(campaignId);
+        return;
+      }
       if (live.pauseRequested || live.status === "pausing") {
         await requestCurrentBatchPause(live);
         await waitForGiniFullSyncWorker();
@@ -770,6 +864,8 @@ async function runCampaignExecution(campaignId) {
               },
             }
           );
+          if (continued === "paused" && (await autoContinueBulkAfterRateLimit(campaignId, job))) continue;
+          if (continued === "paused") await settleFailedAutoContinue(campaignId);
           return;
         }
         const uncertain = await GiniChangedSyncCampaignItem.countDocuments({
@@ -814,6 +910,10 @@ async function runCampaignExecution(campaignId) {
       if (afterRun?.pauseRequested || afterRun?.status === "pausing" || finished?.status === "paused") {
         await persistCooldownIfRateLimited(campaignId, finished);
         await finishPause(campaignId, finished?.lastError || afterRun?.pauseReason || "Campaign execution was paused.");
+        if (!afterRun?.pauseRequested && afterRun?.status !== "pausing" && (await autoContinueBulkAfterRateLimit(campaignId, finished))) {
+          continue;
+        }
+        if (!afterRun?.pauseRequested && afterRun?.status !== "pausing") await settleFailedAutoContinue(campaignId);
         return;
       }
       if (!finished || STOP_BATCH_STATUSES.includes(finished.status)) {
@@ -1153,6 +1253,15 @@ export async function recoverGiniChangedSyncCampaign(input = {}, administrator =
       fail("Unresolved products still require administrator review before recovery.", 409, "reconciliation_required");
     }
     const live = await GiniChangedSyncCampaign.findById(campaign._id);
+    if (
+      !live.manifestFrozen &&
+      !live.startedAt &&
+      ["failed", "interrupted"].includes(live.status) &&
+      (live.status === "interrupted" ||
+        Boolean(String(live.lastError || "").trim() || live.lastSkuNormalized || live.lastBrownstoreProductId))
+    ) {
+      return resumeGiniChangedSyncCampaignPreparation(administrator);
+    }
     if (live.status !== "paused" && (CAMPAIGN_TRANSITIONS[live.status] || []).includes("paused")) {
       await transitionCampaign(live, "paused", {
         lastError: "",
