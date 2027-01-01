@@ -472,7 +472,11 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
   const verified = await verifyGiniSyncOneRemote(preview.brownstoreProductId);
   if (verified.remoteIdentity?.lookupFailed) {
     await expireGiniPreviewAfterLookupFailure(claimedPreview);
-    fail("Remote SKU lookup failed. Creation is blocked. Generate a new preview after revalidation.", 409, "lookup_failed");
+    fail(
+      "Remote SKU lookup failed. Creation is blocked. Generate a new preview after revalidation.",
+      409,
+      verified.remoteIdentity.reason === "rate_limited" ? "rate_limited" : "lookup_failed"
+    );
   }
   if (!verified.remoteIdentity?.confirmedAbsent) fail("The SKU is not confirmed absent from Gini.", 409, "sku_not_absent");
   const unresolvedCreate = await findUnresolvedCreateEvidence(preview.merchantId, preview.sku);

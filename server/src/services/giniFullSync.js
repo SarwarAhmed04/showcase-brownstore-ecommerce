@@ -10,7 +10,7 @@ import { GiniFullSyncConfirmation } from "../models/GiniFullSyncConfirmation.js"
 import { GiniFullSyncConfig } from "../models/GiniFullSyncConfig.js";
 import { GiniFullSyncWorkerLock } from "../models/GiniFullSyncWorkerLock.js";
 import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
-import { GiniClientError, giniGetProduct, giniListProducts } from "./giniClient.js";
+import { GiniClientError, giniGetProduct, giniListProducts, giniPing } from "./giniClient.js";
 import { resolveGiniCredentials } from "./giniConnection.js";
 import {
   PRODUCT_SELECT,
@@ -43,7 +43,13 @@ import {
   isAllowedBatchSize,
   normalizeBatchLimit,
 } from "../utils/giniBatchLimits.js";
-import { startGiniTelemetry, stopGiniTelemetry } from "../utils/giniSyncTelemetry.js";
+import { currentGiniTelemetry, startGiniTelemetry, stopGiniTelemetry } from "../utils/giniSyncTelemetry.js";
+import {
+  estimatedGiniCallsForItem,
+  isGiniRateLimited,
+  observationIsFresh,
+  remainingQuotaInsufficient,
+} from "./giniRateLimit.js";
 import { startGiniLockHeartbeat } from "./giniLockHeartbeat.js";
 import { assertPreviewStampsCurrent } from "./giniPreviewFreshness.js";
 import {
@@ -1386,14 +1392,19 @@ async function persistItemTelemetry(job, item, telemetry, status) {
   await GiniFullSyncItem.updateOne({ _id: item._id }, { $set: { telemetry } });
   const live = await GiniFullSyncJob.findById(job._id).lean();
   const previous = live?.telemetry || {};
-  const itemCount = Number(previous.itemCount || 0) + 1;
-  const totalItemDurationMs = Number(previous.totalItemDurationMs || 0) + Number(telemetry.totalItemDurationMs || 0);
+  const retryablePause = status === "pending";
+  const itemCount = retryablePause ? Number(previous.itemCount || 0) : Number(previous.itemCount || 0) + 1;
+  const totalItemDurationMs = retryablePause
+    ? Number(previous.totalItemDurationMs || 0)
+    : Number(previous.totalItemDurationMs || 0) + Number(telemetry.totalItemDurationMs || 0);
   const actionStats = { ...(live?.actionStats || {}) };
-  const action = String(item.requestedAction || "unknown");
-  const bucket = actionStats[action] || { success: 0, failure: 0 };
-  if (status === "verified_success" || status === "skipped") bucket.success += 1;
-  else bucket.failure += 1;
-  actionStats[action] = bucket;
+  if (!retryablePause) {
+    const action = String(item.requestedAction || "unknown");
+    const bucket = actionStats[action] || { success: 0, failure: 0 };
+    if (status === "verified_success" || status === "skipped") bucket.success += 1;
+    else bucket.failure += 1;
+    actionStats[action] = bucket;
+  }
   await GiniFullSyncJob.updateOne(
     { _id: job._id },
     {
@@ -1402,7 +1413,7 @@ async function persistItemTelemetry(job, item, telemetry, status) {
         telemetry: {
           itemCount,
           totalItemDurationMs,
-          averageItemDurationMs: Math.round(totalItemDurationMs / itemCount),
+          averageItemDurationMs: itemCount ? Math.round(totalItemDurationMs / itemCount) : 0,
           apiRequestCount: Number(previous.apiRequestCount || 0) + Number(telemetry.apiRequestCount || 0),
           readRequestCount: Number(previous.readRequestCount || 0) + Number(telemetry.readRequestCount || 0),
           writeRequestCount: Number(previous.writeRequestCount || 0) + Number(telemetry.writeRequestCount || 0),
@@ -1412,7 +1423,14 @@ async function persistItemTelemetry(job, item, telemetry, status) {
           lastRetryAfter: String(
             (telemetry.retryAfterEvents || []).slice(-1)[0]?.retryAfter || previous.lastRetryAfter || ""
           ),
-          lastRateLimitRemaining: telemetry.lastRateLimitRemaining || previous.lastRateLimitRemaining || "",
+          lastRateLimitRemaining:
+            telemetry.lastRateLimitRemaining !== "" && telemetry.lastRateLimitRemaining != null
+              ? String(telemetry.lastRateLimitRemaining)
+              : previous.lastRateLimitRemaining || "",
+          lastRateLimitObservedAt:
+            telemetry.lastRateLimitRemaining !== "" && telemetry.lastRateLimitRemaining != null
+              ? new Date()
+              : previous.lastRateLimitObservedAt || null,
           imageDownloadAndPreparationDurationMs:
             Number(previous.imageDownloadAndPreparationDurationMs || 0) +
             Number(telemetry.imageDownloadAndPreparationDurationMs || 0),
@@ -1479,6 +1497,15 @@ function confirmPayload(action, previewId) {
 async function executeApprovedAction(item, administrator, lockOwner, jobId) {
   const mode = syncOneMode(item.requestedAction);
   const preview = await previewGiniSyncOneProduct(item.brownstoreProductId, administrator, { mode });
+  if (preview.remoteIdentity?.reason === "rate_limited") {
+    const err = new GiniClientError("Gini rate limit reached. Try again shortly.", {
+      status: 429,
+      code: "rate_limited",
+      httpStatus: 429,
+    });
+    err.retryAfter = preview.remoteIdentity.retryAfter || "";
+    throw err;
+  }
   if (preview.blocked || preview.status !== "ready_for_confirmation") {
     return { status: "blocked", reason: "sync_one_preview_blocked", preview };
   }
@@ -1813,11 +1840,26 @@ async function processItem(job, item, merchant, administrator) {
       const attempt = await GiniSyncOneAttempt.findOne({ previewId }).sort({ createdAt: -1 }).lean();
       attemptId = attempt ? String(attempt._id) : "";
     }
+    const writeAttempted = Number(currentGiniTelemetry()?.writeRequestCount || 0) > 0;
+    if (isGiniRateLimited(err) && !writeAttempted) {
+      await GiniFullSyncItem.updateOne(
+        { _id: item._id },
+        {
+          $set: {
+            status: "pending",
+            reason: "",
+            errorMessage: "",
+            finishedAt: null,
+          },
+        }
+      );
+      throw err;
+    }
     await GiniFullSyncItem.updateOne(
       { _id: item._id },
       {
         $set: {
-          status: systemic ? "reconciliation_required" : revalidate ? "requires_revalidation" : blocked ? "blocked" : "failed",
+          status: isGiniRateLimited(err) || systemic ? "reconciliation_required" : revalidate ? "requires_revalidation" : blocked ? "blocked" : "failed",
           reason: err.code || "write_failed",
           errorMessage: sanitizeGiniText(err.message),
           syncOneAttemptId: attemptId,
@@ -1834,7 +1876,7 @@ async function processItem(job, item, merchant, administrator) {
       jobId: String(job._id),
       attemptId,
     });
-    if (systemic) throw err;
+    if (systemic || isGiniRateLimited(err)) throw err;
     return { isolated: true };
   } finally {
     heartbeat.stop();
@@ -2004,6 +2046,52 @@ async function reconcileInterruptedItems(job, merchant) {
   }
 }
 
+async function persistJobRateLimitObservation(jobId, remaining, retryAfter = "") {
+  const live = await GiniFullSyncJob.findById(jobId).lean();
+  const previous = live?.telemetry || {};
+  await GiniFullSyncJob.updateOne(
+    { _id: jobId },
+    {
+      $set: {
+        telemetry: {
+          ...previous,
+          lastRateLimitRemaining: remaining == null || remaining === "" ? previous.lastRateLimitRemaining || "" : String(remaining),
+          lastRateLimitObservedAt: new Date(),
+          lastRetryAfter: retryAfter || previous.lastRetryAfter || "",
+        },
+      },
+    }
+  );
+}
+
+async function pingJobRateLimitQuota(job) {
+  const credentials = await resolveGiniCredentials();
+  try {
+    const ping = await giniPing({ ...credentials, timeoutMs: 15000 });
+    await persistJobRateLimitObservation(job._id, ping.rateLimitRemaining || "", "");
+    return { remaining: ping.rateLimitRemaining || "", retryAfter: "" };
+  } catch (err) {
+    if (isGiniRateLimited(err)) {
+      await persistJobRateLimitObservation(job._id, err.rateLimitRemaining || "0", err.retryAfter || "");
+    }
+    throw err;
+  }
+}
+
+async function refreshJobRateLimitQuota(job, needed) {
+  const live = await GiniFullSyncJob.findById(job._id).lean();
+  const telemetry = live?.telemetry || job?.telemetry || {};
+  const remaining = telemetry.lastRateLimitRemaining;
+  const fresh = observationIsFresh(telemetry.lastRateLimitObservedAt);
+  if (fresh && remaining === "") {
+    return { remaining: "", retryAfter: telemetry.lastRetryAfter || "" };
+  }
+  if (fresh && remaining !== "" && !remainingQuotaInsufficient(remaining, needed)) {
+    return { remaining, retryAfter: telemetry.lastRetryAfter || "" };
+  }
+  return pingJobRateLimitQuota(job);
+}
+
 async function finishJob(jobId, status, lastError = "") {
   await recountJob(jobId);
   const job = await GiniFullSyncJob.findById(jobId).lean();
@@ -2071,8 +2159,17 @@ async function runJob(jobId) {
         await finishJob(jobId, "completed");
         return;
       }
-      await touchJob(jobId, { currentProductId: next.brownstoreProductId, currentSku: next.sku });
       try {
+        const quota = await refreshJobRateLimitQuota(live, estimatedGiniCallsForItem(next));
+        if (remainingQuotaInsufficient(quota.remaining, estimatedGiniCallsForItem(next))) {
+          await touchJob(jobId, {
+            status: "paused",
+            lastError: "Paused because the remaining Gini rate limit is too low for the next item.",
+          });
+          await recountJob(jobId);
+          return;
+        }
+        await touchJob(jobId, { currentProductId: next.brownstoreProductId, currentSku: next.sku });
         await processItem(live, next, merchant, administrator);
         consecutiveSystemic = 0;
         const afterItem = await GiniFullSyncJob.findById(jobId).lean();

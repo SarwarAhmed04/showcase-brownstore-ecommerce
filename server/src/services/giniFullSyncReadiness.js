@@ -32,6 +32,7 @@ import {
 } from "../utils/giniVariantPlan.js";
 import { plannedSourceRows, variantImagesAreValid } from "../utils/giniVariantRows.js";
 import { GiniClientError, giniGetProduct, giniListProducts } from "./giniClient.js";
+import { rethrowIfRateLimited } from "./giniRateLimit.js";
 import {
   listAllGiniProductVariants,
   parentDerivedFromVariants,
@@ -1098,6 +1099,7 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
   try {
     listed = await lookupSkuExact(credentials, sku);
   } catch (err) {
+    rethrowIfRateLimited(err);
     return {
       remoteVerificationState: "remote_lookup_failed",
       remoteGiniId: identity?.giniProductId || result.remoteGiniId || "",
@@ -1140,6 +1142,7 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
       }
       detail = fetched.detail || listed.exact[0];
     } catch (err) {
+      rethrowIfRateLimited(err);
       return {
         remoteVerificationState: "remote_lookup_failed",
         remoteGiniId: remoteId,
@@ -1165,6 +1168,7 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
           };
         }
       } catch (err) {
+        rethrowIfRateLimited(err);
         return {
           remoteVerificationState: "remote_lookup_failed",
           proposedAction: "REMOTE_VERIFICATION_REQUIRED",
@@ -1201,6 +1205,7 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
         };
       }
     } catch (err) {
+      rethrowIfRateLimited(err);
       return {
         remoteVerificationState: "remote_lookup_failed",
         remoteGiniId: identity.giniProductId,
@@ -1226,6 +1231,7 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
         };
       }
     } catch (err) {
+      rethrowIfRateLimited(err);
       return {
         remoteVerificationState: "remote_lookup_failed",
         proposedAction: "REMOTE_VERIFICATION_REQUIRED",
@@ -1243,6 +1249,7 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
     try {
       remoteVariants = await readOnlyGet(() => listAllGiniProductVariants(credentials, String(detail.id || remoteId)));
     } catch (err) {
+      rethrowIfRateLimited(err);
       return {
         remoteVerificationState: "remote_lookup_failed",
         remoteGiniId: String(detail.id || remoteId),
@@ -1297,6 +1304,7 @@ export async function verifyRemoteIdentity({ result, credentials, context }) {
             };
           }
         } catch (err) {
+          rethrowIfRateLimited(err);
           return {
             remoteVerificationState: "remote_lookup_failed",
             proposedAction: "REMOTE_VERIFICATION_REQUIRED",

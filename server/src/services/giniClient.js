@@ -706,5 +706,7 @@ export async function giniMultipartRequest({
   });
   error.responseMs = responseMs;
   error.endpoint = parsed.pathname;
+  error.retryAfter = headerValue(response, "retry-after");
+  error.rateLimitRemaining = headerValue(response, "x-ratelimit-remaining");
   throw error;
 }

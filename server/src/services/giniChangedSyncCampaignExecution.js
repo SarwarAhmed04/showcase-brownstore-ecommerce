@@ -25,7 +25,7 @@ import {
 import { HARD_MAX_BATCH_LIMIT, normalizeBatchLimit } from "../utils/giniBatchLimits.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
-import { parseRetryAfterMs } from "../utils/giniRetry.js";
+import { rateLimitCooldownMs } from "./giniRateLimit.js";
 import {
   assertGiniBulkExecutionAllowed,
   assertGiniCampaignScopeExecutionAllowed,
@@ -123,11 +123,8 @@ async function assertCatalogCanaryBeforeBulk(campaign) {
   await assertBulkCatalogItemsExcludeCanaryCreates(campaign, valid.provenance);
 }
 
-function conservativeCooldownMs(retryAfter, remaining) {
-  const parsed = parseRetryAfterMs(retryAfter);
-  if (parsed != null) return Math.max(parsed, 1000);
-  if (Number.isFinite(remaining) && remaining <= 2) return 30000;
-  return 15000;
+function conservativeCooldownMs(retryAfter) {
+  return rateLimitCooldownMs(retryAfter);
 }
 
 function jobHasRateLimitEvidence(job) {
@@ -142,8 +139,7 @@ async function persistRateLimitCooldown(campaignId, job) {
   const events = job?.telemetry?.retryAfterEvents || [];
   const lastEvent = events[events.length - 1] || {};
   const retryAfter = String(lastEvent.retryAfter || job?.telemetry?.lastRetryAfter || "");
-  const remaining = Number(job?.telemetry?.lastRateLimitRemaining);
-  const waitMs = conservativeCooldownMs(retryAfter, remaining);
+  const waitMs = conservativeCooldownMs(retryAfter);
   await GiniChangedSyncCampaign.updateOne(
     { _id: campaignId },
     {
@@ -285,13 +281,6 @@ async function assertResumeGuards(campaign, merchant) {
   }
   if (campaign.rateLimitCooldownUntil && campaign.rateLimitCooldownUntil.getTime() > Date.now()) {
     fail("Gini rate-limit cooldown is still active. Resume after Retry-After expires.", 409, "rate_limit_cooldown");
-  }
-  const remaining = campaign.currentBatchJobId
-    ? await GiniFullSyncJob.findById(campaign.currentBatchJobId).lean()
-    : null;
-  const rateRemaining = Number(remaining?.telemetry?.lastRateLimitRemaining);
-  if (remaining?.telemetry?.lastRateLimitRemaining !== "" && Number.isFinite(rateRemaining) && rateRemaining <= 2) {
-    fail("Gini rate-limit remaining is too low to resume.", 409, "rate_limit_cooldown");
   }
   return confirmation;
 }
