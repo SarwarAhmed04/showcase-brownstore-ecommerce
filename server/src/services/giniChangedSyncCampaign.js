@@ -56,6 +56,7 @@ import {
   CATALOG_CANARY_MAX_PARENT_PRODUCTS,
   isCatalogCanaryScope,
   isCatalogScope,
+  loadCampaignCatalogSnapshot,
   loadCompletedCatalogSnapshot,
   selectCanaryItems,
 } from "./giniCatalogCampaignScope.js";
@@ -78,6 +79,8 @@ import {
 } from "./giniScopedPilotRevalidation.js";
 import { adoptionsForPage } from "./giniBaselineAdoption.js";
 import { isGiniRateLimited, rateLimitCooldownMs } from "./giniRateLimit.js";
+import { GiniRemoteCatalogSnapshot } from "../models/GiniRemoteCatalogSnapshot.js";
+import { snapshotCanProveAbsence } from "./giniRemoteCatalogSnapshot.js";
 
 const PAGE_SIZE = 100;
 const PAGE_LIMIT_MAX = 50;
@@ -355,6 +358,13 @@ function publicCampaign(campaign, extras = {}) {
     blockedCount: campaign.blockedCount || 0,
     unsupportedCount: campaign.unsupportedCount || 0,
     catalogSnapshotId: campaign.catalogSnapshotId || campaign.approvalScope?.catalogSnapshotId || "",
+    catalogSnapshotFetchedAt: campaign.catalogSnapshotFetchedAt || extras.catalogSnapshotFetchedAt || null,
+    catalogSnapshotFresh: extras.catalogSnapshotFresh === true,
+    catalogSnapshotRefreshRequired: extras.catalogSnapshotRefreshRequired === true,
+    snapshotRefreshStatus: campaign.snapshotRefreshStatus || "",
+    snapshotRefreshError: campaign.snapshotRefreshError || "",
+    snapshotRefreshReviewCount: campaign.snapshotRefreshReviewCount || 0,
+    snapshotRefreshedAt: campaign.snapshotRefreshedAt || null,
     pendingCount: campaign.pendingCount || 0,
     processingCount: campaign.processingCount || 0,
     createdSuccessCount: campaign.createdSuccessCount || 0,
@@ -550,6 +560,19 @@ export async function completedChangedPreviewForCatalog(merchantId) {
   return { preview: job, context, snapshot };
 }
 
+async function completedChangedPreviewForExistingCatalogCampaign(merchantId) {
+  const job = await latestChangedPreview(merchantId);
+  if (!job) fail("Run a completed Changed Preview before preparing a Changed Sync campaign.", 409, "preview_missing");
+  if (!(job.status === "completed" || job.complete === true)) {
+    fail("The Changed Preview is incomplete. Incomplete results cannot prepare a campaign.", 409, "preview_incomplete");
+  }
+  const context = await loadBoundedStampContext(merchantId);
+  if (job.commissionRevisionStamp && job.commissionRevisionStamp !== context.commissionRevisionStamp) {
+    fail("Commission changed during campaign preparation.", 409, "stale_preview");
+  }
+  return { preview: job, context };
+}
+
 export async function assertCampaignAuthorizationCurrent(campaign, merchantId) {
   const context = await loadBoundedStampContext(merchantId);
   if (isFrozenPilotScope(campaign.approvalScope)) {
@@ -577,7 +600,7 @@ export async function assertCampaignAuthorizationCurrent(campaign, merchantId) {
     return { preview, context, scoped: true };
   }
   if (isCatalogCampaignScope(campaign.approvalScope)) {
-    const { preview, snapshot } = await completedChangedPreviewForCatalog(merchantId);
+    const { preview } = await completedChangedPreviewForExistingCatalogCampaign(merchantId);
     if (String(preview._id) !== String(campaign.previewJobId)) {
       fail("This campaign belongs to a previous Changed Preview.", 409, "stale_preview");
     }
@@ -587,9 +610,7 @@ export async function assertCampaignAuthorizationCurrent(campaign, merchantId) {
     if (campaign.mappingDocumentStamp && campaign.mappingDocumentStamp !== context.mappingDocumentStamp) {
       fail("Mapping changed during campaign preparation.", 409, "stale_preview");
     }
-    if (campaign.catalogSnapshotId && String(snapshot._id) !== String(campaign.catalogSnapshotId)) {
-      fail("The remote catalog snapshot changed after campaign preparation.", 409, "catalog_snapshot_incomplete");
-    }
+    const snapshot = await loadCampaignCatalogSnapshot(campaign);
     await assertPostAdoptionCatalogReadiness(merchantId, preview, snapshot);
     if (isCatalogScope(campaign.approvalScope)) {
       await assertFreshPreviewAfterSuccessfulCanary(merchantId, preview);
@@ -1716,7 +1737,9 @@ function startPreparation(campaignId) {
 
 export async function markInterruptedGiniChangedSyncCampaigns() {
   const { recoverGiniChangedSyncCampaignOutcomes } = await import("./giniChangedSyncCampaignExecution.js");
+  const { markInterruptedCatalogSnapshotRefreshes } = await import("./giniCatalogSnapshotRefresh.js");
   await recoverGiniChangedSyncCampaignOutcomes();
+  await markInterruptedCatalogSnapshotRefreshes();
   await GiniChangedSyncCampaign.updateMany(
     { status: { $in: ACTIVE_PREPARE_STATUSES } },
     {
@@ -1805,11 +1828,17 @@ export async function getGiniChangedSyncCampaignStatus() {
   if (!indexes.ok && ["confirmed", "paused", "interrupted"].includes(campaign?.status)) {
     resumeBlockedReason = resumeBlockedReason || indexes.blocker;
   }
+  const snapshotId = campaign?.catalogSnapshotId || campaign?.approvalScope?.catalogSnapshotId || "";
+  const snapshot = snapshotId ? await GiniRemoteCatalogSnapshot.findById(snapshotId).lean() : null;
+  const catalogSnapshotFresh = snapshotCanProveAbsence(snapshot);
   return {
     campaign: publicCampaign(campaign, {
       batchLimit,
       merchantId: merchant.merchantId,
       resumeBlockedReason,
+      catalogSnapshotFetchedAt: snapshot?.fetchedAt || campaign?.catalogSnapshotFetchedAt || null,
+      catalogSnapshotFresh,
+      catalogSnapshotRefreshRequired: Boolean(campaign?.manifestFrozen && isCatalogCampaignScope(campaign?.approvalScope) && !catalogSnapshotFresh),
     }),
     confirmationSummary: await confirmationSummary(campaign, preview),
     executionStarted: Boolean(campaign?.startedAt),

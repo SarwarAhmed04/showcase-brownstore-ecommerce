@@ -4,6 +4,9 @@ const giniRemoteCatalogSnapshotSchema = new mongoose.Schema(
   {
     merchantId: { type: String, required: true, index: true },
     previewJobId: { type: String, required: true, unique: true },
+    campaignId: { type: String, default: "", index: true },
+    purpose: { type: String, default: "preview" },
+    sourcePreviewJobId: { type: String, default: "" },
     status: {
       type: String,
       enum: ["fetching", "complete", "incomplete", "failed", "stale"],

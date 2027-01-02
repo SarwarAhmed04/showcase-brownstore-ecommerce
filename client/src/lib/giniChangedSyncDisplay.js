@@ -86,6 +86,11 @@ export function campaignControls(campaign = {}, executionEnabled = false, gate =
     recover: ["interrupted", "failed"].includes(status),
     reconcile: status === "reconciliation_required" || Number(campaign.reconciliationRequiredCount || 0) > 0,
     start: scopeEnabled && status === "confirmed" && !bulkBlocked,
+    refreshSnapshot:
+      ["catalog", "catalog_canary"].includes(mode) &&
+      campaign.manifestFrozen === true &&
+      ["prepared", "confirmed", "paused", "interrupted"].includes(status) &&
+      !["fetching", "revalidating"].includes(campaign.snapshotRefreshStatus),
   };
 }
 

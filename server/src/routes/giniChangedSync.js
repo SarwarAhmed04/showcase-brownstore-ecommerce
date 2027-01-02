@@ -35,6 +35,7 @@ import {
   resumeGiniChangedSyncCampaign,
   startGiniChangedSyncCampaignExecution,
 } from "../services/giniChangedSyncCampaignExecution.js";
+import { startGiniChangedSyncCampaignSnapshotRefresh } from "../services/giniCatalogSnapshotRefresh.js";
 import { assertNoGiniSecretLeak } from "../utils/giniRedact.js";
 
 export const giniChangedSyncRouter = Router();
@@ -239,6 +240,14 @@ giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/prepare/cancel
     res.json(assertNoGiniSecretLeak(await cancelGiniChangedSyncCampaignPreparation(), ""));
   } catch (err) {
     fail(res, err, "Failed to cancel Changed Sync campaign preparation");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/snapshot/refresh", async (req, res) => {
+  try {
+    res.status(202).json(assertNoGiniSecretLeak(await startGiniChangedSyncCampaignSnapshotRefresh(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to refresh the catalog snapshot");
   }
 });
 

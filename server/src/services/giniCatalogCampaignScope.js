@@ -106,6 +106,19 @@ export async function loadCompletedCatalogSnapshot(preview) {
   return snapshot;
 }
 
+export async function loadCampaignCatalogSnapshot(campaign) {
+  const snapshotId = String(campaign?.catalogSnapshotId || campaign?.approvalScope?.catalogSnapshotId || "");
+  const snapshot = snapshotId ? await GiniRemoteCatalogSnapshot.findById(snapshotId).lean() : null;
+  if (!snapshotCanProveAbsence(snapshot)) {
+    fail(
+      "A completed, consistent remote catalog snapshot is required before catalog campaign discovery.",
+      409,
+      "catalog_snapshot_incomplete"
+    );
+  }
+  return snapshot;
+}
+
 export async function assertCatalogCampaignScope(campaign) {
   const scope = campaign?.approvalScope || {};
   if (!isCatalogCampaignScope(scope)) return scope;

@@ -42,6 +42,7 @@ import {
 } from "./giniCatalogCanaryAuthorization.js";
 import { assertGiniCreatePilotAllowed } from "./giniBulkExecutionGate.js";
 import { loadCatalogPreviewContext, revalidateCatalogCampaignItem } from "./giniCatalogCampaignRevalidation.js";
+import { ensureFreshCampaignCatalogSnapshot } from "./giniCatalogSnapshotRefresh.js";
 import { Product } from "../models/Product.js";
 import { GiniProductIdentity } from "../models/GiniProductIdentity.js";
 import { GiniSyncSnapshot } from "../models/GiniSyncSnapshot.js";
@@ -768,7 +769,7 @@ async function runCampaignExecution(campaignId) {
     );
 
     while (true) {
-      const live = await GiniChangedSyncCampaign.findById(campaignId).lean();
+      let live = await GiniChangedSyncCampaign.findById(campaignId).lean();
       if (!live) return;
       if (live.cancelRequested) {
         await finishCancel(campaignId);
@@ -814,6 +815,16 @@ async function runCampaignExecution(campaignId) {
       }
 
       try {
+        const refreshed = await ensureFreshCampaignCatalogSnapshot(live, { automatic: true });
+        if (refreshed?.cancelRequested || refreshed?.status === "cancelled") {
+          await finishCancel(campaignId);
+          return;
+        }
+        if (refreshed?.pauseRequested || refreshed?.status === "pausing" || refreshed?.status === "paused") {
+          await finishPause(campaignId, refreshed.pauseReason || "Campaign execution was paused.");
+          return;
+        }
+        live = refreshed || live;
         await assertCampaignAuthorizationCurrent(live, live.merchantId);
         assertExecutionAllowed(live.approvalScope);
         await assertCatalogCanaryBeforeBulk(live);
@@ -990,7 +1001,7 @@ export async function startGiniChangedSyncCampaignExecution(input = {}, administ
   assertGiniBulkExecutionAllowed();
   const merchant = await currentMerchant();
   if (!merchant.connected) fail("Reconnect and test the Gini merchant connection before campaign execution.", 409, "not_connected");
-  const campaign = await GiniChangedSyncCampaign.findOne({
+  let campaign = await GiniChangedSyncCampaign.findOne({
     _id: input.campaignId,
     merchantId: merchant.merchantId,
   });
@@ -1007,6 +1018,8 @@ export async function startGiniChangedSyncCampaignExecution(input = {}, administ
   await assertCatalogCanaryBeforeBulk(campaign);
   const { assertCampaignItemsExcludeRejectedAdoption } = await import("./giniAdoptionCompletionReview.js");
   await assertCampaignItemsExcludeRejectedAdoption(campaign);
+  const refreshedStart = await ensureFreshCampaignCatalogSnapshot(campaign, { automatic: true });
+  if (refreshedStart) campaign = refreshedStart;
   await assertCampaignAuthorizationCurrent(campaign, merchant.merchantId);
   if (isCreatePilotScope(campaign.approvalScope)) assertGiniCreatePilotAllowed();
   await assertFrozenPilotScope(campaign, { liveRemoteCheck: isCreatePilotScope(campaign.approvalScope) });
@@ -1094,12 +1107,14 @@ export async function resumeGiniChangedSyncCampaign(input = {}, administrator = 
     }
     if (executionWorker) fail("A Changed Sync campaign is already executing.", 409, "campaign_running");
     await recoverGiniChangedSyncCampaignOutcomes();
-    const live = await GiniChangedSyncCampaign.findById(campaign._id);
+    let live = await GiniChangedSyncCampaign.findById(campaign._id);
     const uncertain = await GiniChangedSyncCampaignItem.countDocuments({
       campaignId: String(campaign._id),
       status: "reconciliation_required",
     });
     if (uncertain) fail("Uncertain writes require reconciliation before this campaign can resume.", 409, "reconciliation_required");
+    const refreshedResume = await ensureFreshCampaignCatalogSnapshot(live, { automatic: true });
+    if (refreshedResume) live = refreshedResume;
     await assertResumeGuards(live, merchant);
     await revalidateRemainingCatalogItems(live);
     await transitionCampaign(live, "queued", {

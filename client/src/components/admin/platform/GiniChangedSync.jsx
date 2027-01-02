@@ -111,6 +111,7 @@ export default function GiniChangedSync({ t }) {
   const previewComplete = preview.status === "completed" && preview.complete === true;
   const campaignPreparing = campaign.status === "preparing";
   const campaignActive = ["queued", "running", "pausing"].includes(campaign.status);
+  const snapshotRefreshing = ["fetching", "revalidating"].includes(campaign.snapshotRefreshStatus);
   const parsedPilotProductIds = pilotProductIds.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
   const parsedPilotSkus = pilotSkus.split(/[\s,]+/).map((value) => value.trim()).filter(Boolean);
   const catalogMode = !createPilot && !updatePilot;
@@ -197,12 +198,12 @@ export default function GiniChangedSync({ t }) {
   }, []);
 
   useEffect(() => {
-    if (!previewRunning && !campaignPreparing && !campaignActive) return undefined;
+    if (!previewRunning && !campaignPreparing && !campaignActive && !snapshotRefreshing) return undefined;
     const id = setInterval(() => {
       load(pagination.page || 1, campaignPagination.page || 1).catch(() => {});
     }, 2500);
     return () => clearInterval(id);
-  }, [previewRunning, campaignPreparing, campaignActive, pagination.page, campaignPagination.page, q, proposedAction, productType]);
+  }, [previewRunning, campaignPreparing, campaignActive, snapshotRefreshing, pagination.page, campaignPagination.page, q, proposedAction, productType]);
 
   const progressCards = [
     [t.giniTotalApproved, campaign.approvedCount || 0],
@@ -549,10 +550,26 @@ export default function GiniChangedSync({ t }) {
                   {t.giniAcknowledgeZeroCommission}
                 </label>
               ) : null}
+              {campaign.catalogSnapshotRefreshRequired ? (
+                <p className="mt-3 text-sm text-red-700">{t.giniCatalogSnapshotRefreshRequired}</p>
+              ) : null}
+              {Number(campaign.snapshotRefreshReviewCount || campaign.requiresRevalidationCount || 0) > 0 ? (
+                <p className="mt-2 text-sm text-brown/70">
+                  {t.giniCatalogSnapshotReviewRequired}: {campaign.snapshotRefreshReviewCount || campaign.requiresRevalidationCount}
+                </p>
+              ) : null}
               <button
                 type="button"
                 className={`${BUTTON} mt-4`}
-                disabled={busy || confirming || !ackVisibility || !ackUnsupported || (zeroCommissionRequired && !ackZeroCommission)}
+                disabled={
+                  busy ||
+                  confirming ||
+                  campaign.catalogSnapshotRefreshRequired === true ||
+                  snapshotRefreshing ||
+                  !ackVisibility ||
+                  !ackUnsupported ||
+                  (zeroCommissionRequired && !ackZeroCommission)
+                }
                 onClick={() => {
                   if (busy || confirming) return;
                   setConfirming(true);
@@ -598,6 +615,10 @@ export default function GiniChangedSync({ t }) {
             {t.giniLastActivity}: {formatWhen(campaign.lastActivityAt)}
           </p>
           {campaign.lastError ? <p className="mt-2 text-sm text-red-700">{campaign.lastError}</p> : null}
+          {campaign.snapshotRefreshError ? <p className="mt-1 text-sm text-red-700">{campaign.snapshotRefreshError}</p> : null}
+          {campaign.catalogSnapshotRefreshRequired ? (
+            <p className="mt-1 text-sm text-red-700">{t.giniCatalogSnapshotRefreshRequired}</p>
+          ) : null}
           {campaign.pauseReason ? <p className="mt-1 text-sm text-brown/55">{t.giniPauseReason}: {campaign.pauseReason}</p> : null}
           {campaign.rateLimitCooldownUntil ? (
             <p className="mt-1 text-sm text-brown/55">
@@ -635,6 +656,14 @@ export default function GiniChangedSync({ t }) {
               onClick={() => setRecovering(true)}
             >
               {t.giniRecoverCampaign}
+            </button>
+            <button
+              type="button"
+              className={GHOST}
+              disabled={busy || !controls.refreshSnapshot}
+              onClick={() => run(() => api.refreshGiniChangedSyncCampaignSnapshot({ campaignId: campaign.id }))}
+            >
+              {t.giniRefreshCatalogSnapshot}
             </button>
             <button
               type="button"

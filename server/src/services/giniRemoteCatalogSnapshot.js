@@ -9,6 +9,7 @@ import { isSupportedVariantShape } from "../utils/giniVariantPlan.js";
 export const CATALOG_PER_PAGE = 100;
 export const CATALOG_PAGE_DELAY_MS = 200;
 export const SNAPSHOT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+export const SNAPSHOT_REFRESH_MARGIN_MS = 30 * 60 * 1000;
 const MAX_RETRIES = 4;
 
 let sleepImpl = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -61,6 +62,11 @@ export function snapshotProductFromListRow(row = {}, fetchedAt = new Date()) {
 export function snapshotIsFresh(snapshot, now = Date.now()) {
   if (!snapshot?.fetchedAt) return false;
   return now - new Date(snapshot.fetchedAt).getTime() <= SNAPSHOT_MAX_AGE_MS;
+}
+
+export function snapshotNeedsRefresh(snapshot, now = Date.now()) {
+  if (!snapshotCanProveAbsence(snapshot)) return true;
+  return now - new Date(snapshot.fetchedAt).getTime() >= SNAPSHOT_MAX_AGE_MS - SNAPSHOT_REFRESH_MARGIN_MS;
 }
 
 export function snapshotCanProveAbsence(snapshot) {

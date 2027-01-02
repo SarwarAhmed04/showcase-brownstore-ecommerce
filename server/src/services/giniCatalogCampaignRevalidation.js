@@ -97,7 +97,7 @@ function snapshotIndexFromMatches(matchesBySku) {
   return { exactBySku, normalizedBySku };
 }
 
-function remoteMatchForSku(sku, index) {
+export function remoteMatchForSku(sku, index) {
   const exact = index.exactBySku.get(String(sku || "")) || [];
   const normalized = index.normalizedBySku.get(normalizeGiniSku(sku)) || [];
   if (exact.length > 1 || (exact.length === 0 && normalized.length > 1)) {

@@ -966,6 +966,11 @@ export const api = {
     request("/api/admin/platforms/gini/changed-sync/campaign/prepare/cancel", {
       method: "POST",
     }),
+  refreshGiniChangedSyncCampaignSnapshot: (body) =>
+    request("/api/admin/platforms/gini/changed-sync/campaign/snapshot/refresh", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
   confirmGiniChangedSyncCampaign: (body) =>
     request("/api/admin/platforms/gini/changed-sync/campaign/confirm", {
       method: "POST",
