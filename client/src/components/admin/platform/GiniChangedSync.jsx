@@ -99,6 +99,7 @@ export default function GiniChangedSync({ t }) {
   const [catalogCanary, setCatalogCanary] = useState(false);
   const [ackCreatePilot, setAckCreatePilot] = useState(false);
   const [recovering, setRecovering] = useState(false);
+  const [quarantining, setQuarantining] = useState(false);
   const actionLock = useRef(false);
   const loadBusy = useRef(false);
   const loadQueued = useRef(false);
@@ -218,6 +219,7 @@ export default function GiniChangedSync({ t }) {
     [t.giniCancelledProducts, campaign.cancelledCount || 0],
     [t.giniRequiresRevalidation, campaign.requiresRevalidationCount || 0],
     [t.giniReconciliationRequired, campaign.reconciliationRequiredCount || 0],
+    [t.giniQuarantinedProducts, campaign.quarantinedCount || 0],
   ];
 
   return (
@@ -629,6 +631,51 @@ export default function GiniChangedSync({ t }) {
           {resumeBlockedMessage(t, campaign.resumeBlockedReason) ? (
             <p className="mt-1 text-sm text-red-700">{resumeBlockedMessage(t, campaign.resumeBlockedReason)}</p>
           ) : null}
+          {campaign.reconciliation?.unresolvedCount ? (
+            <div className="mt-3 rounded-2xl bg-cream p-4 text-sm text-brown">
+              <p className="font-semibold">{t.giniReconciliationStatus}</p>
+              <p className="mt-1">
+                {t.giniReconciliationUnresolved}: {campaign.reconciliation.unresolvedCount}
+              </p>
+              <p className="mt-1">
+                {t.giniResumePermitted}: {campaign.reconciliation.resumePermitted ? t.giniYes : t.giniNo}
+              </p>
+              {campaign.reconciliation.nextRetryAt ? (
+                <p className="mt-1">
+                  {t.giniNextRetryAt}: {formatWhen(campaign.reconciliation.nextRetryAt)}
+                </p>
+              ) : null}
+              {(campaign.reconciliation.items || []).map((item) => (
+                <div key={`${item.sku}-${item.brownstoreProductId}`} className="mt-2">
+                  <p>
+                    {t.giniAffectedSku}: {item.sku || "—"} · {item.classification || item.reason || "—"}
+                  </p>
+                  <p>
+                    {t.giniExactIdentityVerified}: {item.exactIdentityVerified ? t.giniYes : t.giniNo} · {t.giniAbsenceEstablished}:{" "}
+                    {item.absenceEstablished ? t.giniYes : t.giniNo} · {t.giniRetrySafe}: {item.retrySafe ? t.giniYes : t.giniNo}
+                  </p>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          {campaign.quarantinedCount || campaign.reconciliation?.quarantinedCount ? (
+            <div className="mt-3 rounded-2xl bg-cream p-4 text-sm text-brown">
+              <p className="font-semibold">{t.giniQuarantinedProducts}</p>
+              <p className="mt-1">
+                {t.giniQuarantinedProducts}: {campaign.quarantinedCount || campaign.reconciliation?.quarantinedCount || 0}
+              </p>
+              {(campaign.reconciliation?.quarantinedItems || []).map((item) => (
+                <div key={`quarantine-${item.sku}-${item.brownstoreProductId}`} className="mt-2">
+                  <p>
+                    {t.giniAffectedSku}: {item.sku || "—"} · {item.reason || item.status || "—"}
+                  </p>
+                  <p>
+                    {t.giniUnresolvedWriteLock}: {item.unresolvedWriteLock ? t.giniYes : t.giniNo}
+                  </p>
+                </div>
+              ))}
+            </div>
+          ) : null}
           <div className="mt-3 flex flex-wrap gap-2">
             <button type="button" className={GHOST} disabled={busy || !controls.pause} onClick={() => run(() => api.pauseGiniChangedSyncCampaign())}>
               {t.giniPauseSync}
@@ -676,12 +723,54 @@ export default function GiniChangedSync({ t }) {
             <button
               type="button"
               className={GHOST}
+              disabled={busy || !controls.quarantine}
+              onClick={() => setQuarantining(true)}
+            >
+              {t.giniQuarantineItem}
+            </button>
+            <button
+              type="button"
+              className={GHOST}
               disabled={busy || !campaign.id}
               onClick={() => run(() => api.downloadGiniChangedSyncCampaignCsv({ campaignId: campaign.id }))}
             >
               {t.giniExportCampaign}
             </button>
           </div>
+          {quarantining ? (
+            <div className="mt-4 rounded-2xl bg-cream p-4">
+              <p className="text-sm text-brown">{t.giniQuarantineConfirm}</p>
+              <p className="mt-2 text-sm text-brown/70">{t.giniQuarantineHint}</p>
+              <p className="mt-2 text-sm text-brown">
+                {t.giniAffectedSku}: {campaign.reconciliation?.items?.[0]?.sku || "—"}
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className={BUTTON}
+                  disabled={busy || !campaign.reconciliation?.items?.[0]?.sku}
+                  onClick={() =>
+                    run(async () => {
+                      const unresolved = campaign.reconciliation?.items?.[0] || {};
+                      if (!unresolved.sku) return;
+                      await api.quarantineGiniChangedSyncCampaignItem({
+                        campaignId: campaign.id,
+                        sku: unresolved.sku,
+                        confirm: true,
+                        approveQuarantine: true,
+                      });
+                      setQuarantining(false);
+                    })
+                  }
+                >
+                  {t.giniConfirmQuarantine}
+                </button>
+                <button type="button" className={GHOST} disabled={busy} onClick={() => setQuarantining(false)}>
+                  {t.giniKeepCampaign}
+                </button>
+              </div>
+            </div>
+          ) : null}
           {recovering ? (
             <div className="mt-4 rounded-2xl bg-cream p-4">
               <p className="text-sm text-brown">{t.giniRecoverCampaignConfirm}</p>

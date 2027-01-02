@@ -7,7 +7,19 @@ import { GiniFullSyncWorkerLock } from "../models/GiniFullSyncWorkerLock.js";
 import { GiniChangedSyncCampaign } from "../models/GiniChangedSyncCampaign.js";
 import { GiniChangedSyncCampaignItem } from "../models/GiniChangedSyncCampaignItem.js";
 import { GiniChangedSyncCampaignConfirmation } from "../models/GiniChangedSyncCampaignConfirmation.js";
-import { GiniClientError } from "./giniClient.js";
+import { GiniClientError, giniListProducts, giniPing } from "./giniClient.js";
+import { resolveGiniCredentials } from "./giniConnection.js";
+import { isGiniEdgeBlocked } from "./giniEdgeBlock.js";
+import {
+  activateUnresolvedWriteLock,
+  completeRegisteringUnresolvedWriteLocks,
+  findHeldUnresolvedWriteLock,
+  preserveAttemptEvidence,
+  registerUnresolvedWriteLock,
+  releaseUnresolvedWriteLock,
+} from "./giniUnresolvedWriteLock.js";
+import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
+import { lookupExactSkuComplete, readExactRemoteProduct } from "./giniExactSkuLookup.js";
 import { evaluateGiniBackupPreflight } from "./giniBackupEvidence.js";
 import {
   reconcileAuthorizedGiniFullSyncJob,
@@ -32,7 +44,8 @@ import {
   assertGiniCampaignScopeExecutionAllowed,
   isGiniChangedCampaignExecutionEnabled,
 } from "./giniBulkExecutionGate.js";
-import { assertGiniSafetyIndexes } from "./giniSafetyIndexes.js";
+import { assertGiniSafetyIndexes, ensureGiniUnresolvedWriteLockIndex } from "./giniSafetyIndexes.js";
+import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
 import { assertFrozenPilotScope, isCatalogCampaignScope, isCreatePilotScope } from "./giniCampaignPilotScope.js";
 import { isCatalogCanaryScope, isCatalogScope } from "./giniCatalogCampaignScope.js";
 import {
@@ -52,7 +65,7 @@ export { isGiniChangedCampaignExecutionEnabled };
 
 const TERMINAL_BATCH_STATUSES = ["completed", "completed_with_issues"];
 const STOP_BATCH_STATUSES = ["paused", "interrupted", "failed", "cancelled"];
-const TERMINAL_CAMPAIGN_ITEM_STATUSES = ["verified", "skipped", "cancelled"];
+const TERMINAL_CAMPAIGN_ITEM_STATUSES = ["verified", "skipped", "cancelled", "quarantined"];
 const ACTIVE_EXECUTION_STATUSES = ["queued", "running", "pausing"];
 const RESUMABLE_STATUSES = ["paused", "interrupted"];
 const CANCELLABLE_STATUSES = [
@@ -76,11 +89,12 @@ const CAMPAIGN_TRANSITIONS = {
   cancelled: [],
   completed: [],
   completed_with_issues: [],
-  failed: [],
+  failed: ["paused", "reconciliation_required", "interrupted"],
 };
 
 let executionWorker = null;
 let executionGate = null;
+let quarantineFault = "";
 let executionSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let controlAction = "";
 let executionStats = emptyExecutionStats();
@@ -98,6 +112,10 @@ function emptyExecutionStats() {
 
 export function setGiniChangedCampaignExecutionGate(fn) {
   executionGate = typeof fn === "function" ? fn : null;
+}
+
+export function setGiniQuarantineFault(value = "") {
+  quarantineFault = String(value || "");
 }
 
 export function setGiniChangedCampaignExecutionSleep(fn) {
@@ -142,6 +160,10 @@ function jobHasRateLimitEvidence(job) {
   );
 }
 
+function jobHasEdgeBlockEvidence(job) {
+  return /edge[- ]block/i.test(job?.lastError || "");
+}
+
 async function persistRateLimitCooldown(campaignId, job) {
   const events = job?.telemetry?.retryAfterEvents || [];
   const lastEvent = events[events.length - 1] || {};
@@ -159,7 +181,7 @@ async function persistRateLimitCooldown(campaignId, job) {
 }
 
 async function persistCooldownIfRateLimited(campaignId, job) {
-  if (jobHasRateLimitEvidence(job)) await persistRateLimitCooldown(campaignId, job);
+  if (jobHasRateLimitEvidence(job) || jobHasEdgeBlockEvidence(job)) await persistRateLimitCooldown(campaignId, job);
 }
 
 function campaignPausedForRateLimit(campaign, job) {
@@ -283,6 +305,7 @@ function mapBatchStatus(status, reason = "") {
   if (status === "skipped" && reason === "cancelled") return "cancelled";
   if (status === "skipped") return "skipped";
   if (status === "requires_revalidation" || status === "blocked") return "requires_revalidation";
+  if (status === "quarantined") return "quarantined";
   if (status === "reconciliation_required" || status === "partial_failure") return "reconciliation_required";
   if (status === "failed" && ["server_error", "timeout", "network_error"].includes(reason)) return "reconciliation_required";
   if (status === "failed") return "failed";
@@ -452,6 +475,12 @@ async function createAuthorizedBatch(campaign, confirmation, items) {
   if (!items.length) return null;
   if (items.length > 10) fail("Internal campaign batches cannot exceed 10 parents.", 409, "batch_limit");
   for (const item of items) {
+    if (item.status === "quarantined") {
+      fail("A quarantined campaign item cannot enter an execution batch.", 409, "quarantined_item");
+    }
+    if (await findHeldUnresolvedWriteLock(campaign.merchantId, item.sku)) {
+      fail("A merchant SKU with an unresolved write lock cannot enter an execution batch.", 409, "unresolved_write_lock");
+    }
     if (campaignItemPayload(item) !== item.payloadFingerprint) {
       fail("Approved campaign values changed after confirmation.", 409, "approved_values_changed");
     }
@@ -587,6 +616,7 @@ async function applyBatchOutcomes(campaignId, jobId) {
 }
 
 export async function recoverGiniChangedSyncCampaignOutcomes() {
+  await completeRegisteringUnresolvedWriteLocks();
   const campaigns = await GiniChangedSyncCampaign.find({
     status: { $in: ["queued", "running", "pausing", "paused", "interrupted", "reconciliation_required", "failed"] },
   }).lean();
@@ -604,6 +634,28 @@ export async function recoverGiniChangedSyncCampaignOutcomes() {
       await applyBatchOutcomes(campaign._id, jobId);
     }
     await recountCampaign(campaign._id);
+    const live = await GiniChangedSyncCampaign.findById(campaign._id).lean();
+    if (!live) continue;
+    const uncertain = await GiniChangedSyncCampaignItem.countDocuments({
+      campaignId: String(campaign._id),
+      status: "reconciliation_required",
+    });
+    const quarantined = await GiniChangedSyncCampaignItem.countDocuments({
+      campaignId: String(campaign._id),
+      status: "quarantined",
+    });
+    if (!uncertain && quarantined && ["reconciliation_required", "failed", "interrupted"].includes(live.status)) {
+      await GiniChangedSyncCampaign.updateOne(
+        { _id: live._id },
+        {
+          $set: {
+            status: "paused",
+            lastError: "",
+            pauseReason: "Quarantined unresolved writes remain isolated. Manual resume is required.",
+          },
+        }
+      );
+    }
   }
 }
 
@@ -728,13 +780,20 @@ async function continueCurrentBatch(campaign, confirmation) {
     await GiniChangedSyncCampaign.updateOne({ _id: campaign._id }, { $set: { currentBatchJobId: job.status === "cancelled" ? String(job._id) : "" } });
     return job.status;
   }
+  if (["failed", "interrupted"].includes(job.status)) {
+    const pending = await GiniFullSyncItem.countDocuments({ jobId: String(job._id), status: "pending" });
+    if (!pending || job.status === "failed") {
+      await GiniChangedSyncCampaign.updateOne({ _id: campaign._id }, { $set: { currentBatchJobId: "" } });
+      return null;
+    }
+  }
   if (job.status === "queued") {
     await startAuthorizedGiniFullSyncJob(String(job._id));
   } else if (["paused", "interrupted"].includes(job.status)) {
     const pending = await GiniFullSyncItem.countDocuments({ jobId: String(job._id), status: "pending" });
     if (!pending) {
       await GiniChangedSyncCampaign.updateOne({ _id: campaign._id }, { $set: { currentBatchJobId: "" } });
-      return job.status;
+      return null;
     }
     await resumeAuthorizedGiniFullSyncJob(String(job._id));
   } else if (job.status === "running") {
@@ -929,13 +988,22 @@ async function runCampaignExecution(campaignId) {
       }
       if (!finished || STOP_BATCH_STATUSES.includes(finished.status)) {
         await persistCooldownIfRateLimited(campaignId, finished);
+        const uncertainAfterStop = await GiniChangedSyncCampaignItem.countDocuments({
+          campaignId: String(campaignId),
+          status: "reconciliation_required",
+        });
+        if (uncertainAfterStop) {
+          await stopForUncertain(campaignId);
+          return;
+        }
         await GiniChangedSyncCampaign.updateOne(
           { _id: campaignId },
           {
             $set: {
-              status: finished?.status === "failed" ? "failed" : "interrupted",
+              status: finished?.status === "failed" ? "failed" : finished?.status === "paused" ? "paused" : "interrupted",
               lastError: finished?.lastError || "Campaign execution stopped before the next internal batch.",
-              finishedAt: new Date(),
+              pauseReason: finished?.status === "paused" ? finished?.lastError || "Campaign execution was paused." : "",
+              finishedAt: finished?.status === "paused" ? null : new Date(),
             },
           }
         );
@@ -962,7 +1030,10 @@ async function runCampaignExecution(campaignId) {
 
     const counts = await recountCampaign(campaignId);
     const issues =
-      (counts?.failedCount || 0) + (counts?.requiresRevalidationCount || 0) + (counts?.reconciliationRequiredCount || 0);
+      (counts?.failedCount || 0) +
+      (counts?.requiresRevalidationCount || 0) +
+      (counts?.reconciliationRequiredCount || 0) +
+      (counts?.quarantinedCount || 0);
     await GiniChangedSyncCampaign.updateOne(
       { _id: campaignId },
       {
@@ -1113,6 +1184,7 @@ export async function resumeGiniChangedSyncCampaign(input = {}, administrator = 
       status: "reconciliation_required",
     });
     if (uncertain) fail("Uncertain writes require reconciliation before this campaign can resume.", 409, "reconciliation_required");
+    await assertReadOnlyGiniConnectivity();
     const refreshedResume = await ensureFreshCampaignCatalogSnapshot(live, { automatic: true });
     if (refreshedResume) live = refreshedResume;
     await assertResumeGuards(live, merchant);
@@ -1184,7 +1256,10 @@ export async function reconcileGiniChangedSyncCampaign(input = {}, administrator
       merchantId: merchant.merchantId,
     });
     if (!campaign) fail("Changed Sync campaign was not found.", 404, "missing_campaign");
-    if (["cancelled", "completed", "completed_with_issues", "failed"].includes(campaign.status)) {
+    if (["cancelled", "completed", "completed_with_issues"].includes(campaign.status)) {
+      fail("A completed or cancelled campaign cannot be reconciled for further writes.", 409, "terminal_campaign");
+    }
+    if (campaign.status === "failed" && campaign.manifestFrozen !== true) {
       fail("A completed or cancelled campaign cannot be reconciled for further writes.", 409, "terminal_campaign");
     }
     const jobIds = [
@@ -1283,6 +1358,275 @@ export async function recoverGiniChangedSyncCampaign(input = {}, administrator =
         pauseReason: "Recovered. Manual resume is required before any further writes.",
       });
     }
+    return getGiniChangedSyncCampaignStatus();
+  });
+}
+
+async function assertReadOnlyGiniConnectivity() {
+  const merchant = await currentMerchant();
+  if (!merchant.connected) {
+    fail("Reconnect and test the Gini merchant connection before campaign execution.", 409, "not_connected");
+  }
+  try {
+    const credentials = await resolveGiniCredentials();
+    const ping = await giniPing({ ...credentials, timeoutMs: 15000 });
+    if (!ping?.json?.data?.ok) {
+      fail("Gini connectivity could not be verified through a read-only check.", 409, "not_connected");
+    }
+    await giniListProducts({ ...credentials, timeoutMs: 15000 }, { page: 1, per_page: 1 });
+  } catch (err) {
+    if (err instanceof GiniClientError && ["not_connected", "auth_failed"].includes(err.code)) throw err;
+    if (isGiniEdgeBlocked(err) || err?.code === "edge_blocked") {
+      fail("A persistent Gini edge block is still active. Resume stays blocked.", 409, "edge_blocked");
+    }
+    if (err?.code === "auth_failed" || Number(err?.httpStatus) === 401) {
+      fail("Gini authentication failed. Resume stays blocked.", 409, "auth_failed");
+    }
+    throw err;
+  }
+}
+
+async function writeWasAttemptedForItem(campaignItem, fullSyncItem) {
+  if (Number(fullSyncItem?.telemetry?.writeRequestCount || 0) > 0) return true;
+  const attemptId = fullSyncItem?.syncOneAttemptId || campaignItem?.syncOneAttemptId || "";
+  if (!attemptId) return false;
+  const attempt = await GiniSyncOneAttempt.findById(attemptId).lean();
+  if (!attempt) return true;
+  return ["creating", "sending", "uncertain_outcome", "accepted_or_queued", "failed", "verified_success"].includes(
+    String(attempt.requestStatus || "")
+  );
+}
+
+export async function quarantineGiniChangedSyncCampaignItem(input = {}, administrator = {}) {
+  assertAdministrator(administrator);
+  if (input.confirm !== true) {
+    fail("Explicit administrator confirmation is required to quarantine an unresolved campaign item.", 400, "confirmation_required");
+  }
+  if (input.approveQuarantine !== true) {
+    fail("Separate administrator approval is required to quarantine an unresolved campaign item.", 409, "quarantine_approval_required");
+  }
+  return withControl("quarantine", async () => {
+    await ensureGiniUnresolvedWriteLockIndex();
+    await completeRegisteringUnresolvedWriteLocks();
+    const merchant = await currentMerchant();
+    const campaign = await GiniChangedSyncCampaign.findOne({
+      _id: input.campaignId,
+      merchantId: merchant.merchantId,
+    });
+    if (!campaign) fail("Changed Sync campaign was not found.", 404, "missing_campaign");
+    if (["cancelled", "completed", "completed_with_issues"].includes(campaign.status)) {
+      fail("A completed or cancelled campaign cannot quarantine items for continuation.", 409, "terminal_campaign");
+    }
+    if (!["failed", "reconciliation_required", "paused", "interrupted"].includes(campaign.status)) {
+      fail("Quarantine is allowed only while the campaign is stopped.", 409, "campaign_not_stopped");
+    }
+    if (campaign.manifestFrozen !== true) {
+      fail("Only a frozen campaign can quarantine an unresolved item.", 409, "manifest_not_frozen");
+    }
+    await ensureGiniUnresolvedWriteLockIndex();
+    await assertGiniSafetyIndexes();
+    const item = await GiniChangedSyncCampaignItem.findOne({
+      campaignId: String(campaign._id),
+      merchantId: merchant.merchantId,
+      ...(input.itemId ? { _id: input.itemId } : {}),
+      ...(input.sku ? { sku: String(input.sku) } : {}),
+      status: { $in: ["reconciliation_required", "quarantined"] },
+    });
+    if (!item) fail("There is no unresolved campaign item eligible for quarantine.", 409, "nothing_to_quarantine");
+    if (item.status === "verified") fail("A verified product cannot be quarantined.", 409, "verified_item");
+    const fullSyncItem = item.jobId
+      ? await GiniFullSyncItem.findOne({
+          jobId: String(item.jobId),
+          brownstoreProductId: item.brownstoreProductId,
+        })
+      : await GiniFullSyncItem.findOne({
+          campaignId: String(campaign._id),
+          brownstoreProductId: item.brownstoreProductId,
+        }).sort({ createdAt: -1 });
+    if (fullSyncItem && ["verified_success", "skipped"].includes(String(fullSyncItem.status || ""))) {
+      fail("A verified product cannot be quarantined.", 409, "verified_item");
+    }
+    const retrySafe = ["verified_absent_retry_safe", "verified_unapplied_retry_safe"].includes(String(item.reason || ""));
+    if (retrySafe) {
+      fail("This item is retry-safe after reconciliation and cannot be quarantined as an uncertain write.", 409, "retry_safe");
+    }
+    const attempted = await writeWasAttemptedForItem(item, fullSyncItem);
+    if (!attempted && item.status !== "quarantined") {
+      fail("Quarantine is reserved for unresolved writes that were already attempted.", 409, "write_not_attempted");
+    }
+    const lockOwner = `quarantine:${campaign._id}:${item.sku}`;
+    const writeLock = await acquireGiniProductWriteLock({
+      merchantId: merchant.merchantId,
+      brownstoreProductId: item.brownstoreProductId,
+      sku: item.sku,
+      owner: lockOwner,
+      jobId: String(item.jobId || fullSyncItem?.jobId || ""),
+    });
+    try {
+    const attempt = await preserveAttemptEvidence(fullSyncItem?.syncOneAttemptId || item.syncOneAttemptId);
+    const lock = await registerUnresolvedWriteLock({
+      merchantId: merchant.merchantId,
+      sku: item.sku,
+      brownstoreProductId: item.brownstoreProductId,
+      campaignId: String(campaign._id),
+      campaignItemId: String(item._id),
+      jobId: String(item.jobId || fullSyncItem?.jobId || ""),
+      fullSyncItemId: fullSyncItem ? String(fullSyncItem._id) : "",
+      syncOneAttemptId: String(attempt?._id || item.syncOneAttemptId || ""),
+      originalItemStatus: item.status,
+      originalReason: item.reason || fullSyncItem?.reason || "",
+      originalRequestStatus: attempt?.requestStatus || "",
+      originalVerificationResult: attempt?.verificationResult || "",
+      writeRequestCount: Number(fullSyncItem?.telemetry?.writeRequestCount || 0),
+      administratorId: String(administrator.id || ""),
+      administratorEmail: String(administrator.email || ""),
+    });
+    if (quarantineFault === "after_lock") {
+      fail("Quarantine stopped after lock registration.", 500, "quarantine_partial");
+    }
+    await GiniChangedSyncCampaignItem.updateOne(
+      { _id: item._id, status: { $in: ["reconciliation_required", "quarantined"] } },
+      {
+        $set: {
+          status: "quarantined",
+          reason: item.reason || "quarantined_unresolved_write",
+          finishedAt: item.finishedAt || new Date(),
+        },
+      }
+    );
+    if (fullSyncItem) {
+      await GiniFullSyncItem.updateOne(
+        { _id: fullSyncItem._id, status: { $nin: ["verified_success", "skipped"] } },
+        {
+          $set: {
+            status: "quarantined",
+            reason: fullSyncItem.reason || item.reason || "quarantined_unresolved_write",
+            finishedAt: fullSyncItem.finishedAt || new Date(),
+          },
+        }
+      );
+    }
+    if (quarantineFault === "after_item") {
+      fail("Quarantine stopped after item isolation.", 500, "quarantine_partial");
+    }
+    await activateUnresolvedWriteLock(lock._id);
+    if (campaign.currentBatchJobId) {
+      await applyBatchOutcomes(campaign._id, campaign.currentBatchJobId);
+      const remainingUncertain = await GiniFullSyncItem.countDocuments({
+        jobId: String(campaign.currentBatchJobId),
+        status: { $in: ["reconciliation_required", "partial_failure"] },
+      });
+      if (!remainingUncertain) {
+        await GiniChangedSyncCampaign.updateOne({ _id: campaign._id }, { $set: { currentBatchJobId: "" } });
+      }
+    }
+    await recountCampaign(campaign._id);
+    const frozen = await freezeManifest(campaign._id);
+    if (frozen.fingerprint !== campaign.manifestFingerprint || frozen.count !== campaign.approvedCount) {
+      fail("The frozen campaign manifest changed after confirmation.", 409, "manifest_changed");
+    }
+    const live = await GiniChangedSyncCampaign.findById(campaign._id);
+    if (live.status !== "paused") {
+      if ((CAMPAIGN_TRANSITIONS[live.status] || []).includes("paused")) {
+        await transitionCampaign(live, "paused", {
+          lastError: "",
+          pauseReason: "Quarantined unresolved write. Manual resume is required before any further writes.",
+          administratorId: String(administrator.id || live.administratorId || ""),
+          administratorEmail: String(administrator.email || live.administratorEmail || ""),
+        });
+      } else {
+        await GiniChangedSyncCampaign.updateOne(
+          { _id: live._id },
+          {
+            $set: {
+              status: "paused",
+              lastError: "",
+              pauseReason: "Quarantined unresolved write. Manual resume is required before any further writes.",
+            },
+          }
+        );
+      }
+    } else {
+      await GiniChangedSyncCampaign.updateOne(
+        { _id: live._id },
+        {
+          $set: {
+            lastError: "",
+            pauseReason: "Quarantined unresolved write. Manual resume is required before any further writes.",
+          },
+        }
+      );
+    }
+    return getGiniChangedSyncCampaignStatus();
+    } finally {
+      if (writeLock?.created !== false) {
+        await releaseGiniProductWriteLock({
+          merchantId: merchant.merchantId,
+          brownstoreProductId: item.brownstoreProductId,
+          owner: lockOwner,
+        });
+      }
+    }
+  });
+}
+
+export async function releaseGiniChangedSyncCampaignSkuLock(input = {}, administrator = {}) {
+  assertAdministrator(administrator);
+  if (input.confirm !== true) {
+    fail("Explicit administrator confirmation is required to release an unresolved write lock.", 400, "confirmation_required");
+  }
+  if (input.approveRelease !== true) {
+    fail("Separate administrator approval is required to release an unresolved write lock.", 409, "release_approval_required");
+  }
+  return withControl("release_lock", async () => {
+    const merchant = await currentMerchant();
+    const campaign = await GiniChangedSyncCampaign.findOne({
+      _id: input.campaignId,
+      merchantId: merchant.merchantId,
+    });
+    if (!campaign) fail("Changed Sync campaign was not found.", 404, "missing_campaign");
+    const item = await GiniChangedSyncCampaignItem.findOne({
+      campaignId: String(campaign._id),
+      sku: String(input.sku || ""),
+      status: "quarantined",
+    });
+    if (!item) fail("There is no quarantined campaign item for this SKU.", 409, "missing_item");
+    await assertReadOnlyGiniConnectivity();
+    const credentials = await resolveGiniCredentials();
+    let matches;
+    try {
+      matches = await lookupExactSkuComplete(credentials, item.sku);
+    } catch (err) {
+      if (isGiniEdgeBlocked(err)) fail("A persistent Gini edge block is still active. The SKU lock stays held.", 409, "edge_blocked");
+      throw err;
+    }
+    if (matches.length !== 1) {
+      fail("Authoritative exact-SKU identity evidence is required before the lock can be released.", 409, "authoritative_evidence_required");
+    }
+    const detail = (await readExactRemoteProduct(credentials, matches[0].id)) || matches[0];
+    if (String(detail?.sku || "") !== String(item.sku)) {
+      fail("The remote product identity does not match the quarantined SKU.", 409, "identity_mismatch");
+    }
+    if (Number(detail?.price) !== Number(item.approvedPrice) || Number(detail?.quantity) !== Number(item.approvedStock)) {
+      fail("The remote product does not match the approved payload. The lock stays held.", 409, "remote_mismatch_requires_review");
+    }
+    await releaseUnresolvedWriteLock({
+      merchantId: merchant.merchantId,
+      sku: item.sku,
+      evidence: {
+        authoritative: true,
+        exactIdentityVerified: true,
+        absenceOnly: false,
+        remoteProductId: String(detail.id || matches[0].id || ""),
+        sku: item.sku,
+      },
+    });
+    item.status = "verified";
+    item.reason = "reconciled_existing_create";
+    item.verifiedRemoteId = String(detail.id || matches[0].id || "");
+    item.finishedAt = new Date();
+    await item.save();
+    await recountCampaign(campaign._id);
     return getGiniChangedSyncCampaignStatus();
   });
 }

@@ -61,6 +61,7 @@ const giniChangedSyncCampaignSchema = new mongoose.Schema(
     requiresRevalidationCount: { type: Number, default: 0 },
     failedCount: { type: Number, default: 0 },
     reconciliationRequiredCount: { type: Number, default: 0 },
+    quarantinedCount: { type: Number, default: 0 },
     remainingCount: { type: Number, default: 0 },
     scannedEligibleCount: { type: Number, default: 0 },
     lastSkuNormalized: { type: String, default: "" },

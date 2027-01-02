@@ -37,7 +37,7 @@ export function retryAtIso(err, now = Date.now()) {
 }
 
 export function isRetryableGiniRead(err) {
-  return ["rate_limited", "timeout", "network_error", "server_error"].includes(String(err?.code || ""));
+  return ["rate_limited", "timeout", "network_error", "server_error", "edge_blocked"].includes(String(err?.code || ""));
 }
 
 export function isUncertainGiniWrite(err) {
@@ -45,6 +45,7 @@ export function isUncertainGiniWrite(err) {
     err?.code === "timeout" ||
     err?.classification === "timeout" ||
     err?.code === "rate_limited" ||
+    err?.code === "edge_blocked" ||
     Number(err?.httpStatus) === 429 ||
     /timed out/i.test(err?.message || "")
   );

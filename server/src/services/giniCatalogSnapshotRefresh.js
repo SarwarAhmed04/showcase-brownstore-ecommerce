@@ -17,7 +17,7 @@ import {
 import { isGiniRateLimited, rateLimitCooldownMs } from "./giniRateLimit.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 
-const REFRESHABLE_STATUSES = ["prepared", "confirmed", "paused", "interrupted"];
+const REFRESHABLE_STATUSES = ["prepared", "confirmed", "paused", "interrupted", "failed", "reconciliation_required"];
 const ACTIVE_REFRESH_STATUSES = ["fetching", "revalidating"];
 
 let refreshWorker = null;

@@ -1005,6 +1005,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body || {}),
     }),
+  quarantineGiniChangedSyncCampaignItem: (body) =>
+    request("/api/admin/platforms/gini/changed-sync/campaign/quarantine", {
+      method: "POST",
+      body: JSON.stringify(body || {}),
+    }),
   giniChangedSyncCampaignItems: (params = {}) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(params)) {

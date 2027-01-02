@@ -51,6 +51,9 @@ import {
   remainingQuotaInsufficient,
 } from "./giniRateLimit.js";
 import { startGiniLockHeartbeat } from "./giniLockHeartbeat.js";
+import { isGiniEdgeBlocked } from "./giniEdgeBlock.js";
+import { lookupExactSkuComplete, readExactRemoteProduct } from "./giniExactSkuLookup.js";
+import { withGiniReadRetry } from "../utils/giniRetry.js";
 import { assertPreviewStampsCurrent } from "./giniPreviewFreshness.js";
 import {
   assertGiniBulkExecutionAllowed,
@@ -70,6 +73,7 @@ import {
   isOperationallyExcludedSku,
   primeUnresolvedCreateEvidenceCache,
 } from "./giniOperationalExclusions.js";
+import { assertGiniSkuWritesAllowed, completeRegisteringUnresolvedWriteLocks } from "./giniUnresolvedWriteLock.js";
 
 const CONFIRMATION_TTL_MS = 10 * 60 * 1000;
 const WORKER_LOCK_MS = 2 * 60 * 1000;
@@ -576,6 +580,7 @@ async function computeJobCounts(jobId) {
     failedCount: counts.failed || 0,
     partialFailureCount: counts.partial_failure || 0,
     reconciliationRequiredCount: counts.reconciliation_required || 0,
+    quarantinedCount: counts.quarantined || 0,
     requiresRevalidationCount: counts.requires_revalidation || 0,
     verifiedSuccessCount: counts.verified_success || 0,
   };
@@ -1230,9 +1235,13 @@ function systemicError(err) {
       "request_already_used",
     ].includes(code) ||
     status === 401 ||
-    status === 403 ||
+    (status === 403 && !isGiniEdgeBlocked(err)) ||
     /auth|credential|merchant mismatch|invalid signature/i.test(err?.message || "")
   );
+}
+
+function edgeBlockedError(err) {
+  return isGiniEdgeBlocked(err);
 }
 
 async function revalidateItem(item, merchant, credentials, context) {
@@ -1263,7 +1272,7 @@ async function revalidateItem(item, merchant, credentials, context) {
   });
   const localValidationMs = Date.now() - localStarted;
   const remoteStarted = Date.now();
-  const remote = await verifyRemoteIdentity({ result: local, credentials, context });
+  const remote = await withGiniReadRetry(() => verifyRemoteIdentity({ result: local, credentials, context }));
   const remoteVerificationMs = Date.now() - remoteStarted;
   if (remote.lookupFailed) {
     return { ok: false, status: "requires_revalidation", reason: "failed_remote_lookup", localValidationMs, remoteVerificationMs };
@@ -1639,6 +1648,28 @@ function mapSyncOneResult(item, executed) {
 
 async function processItem(job, item, merchant, administrator) {
   await assertCampaignJobWriteAllowed(job);
+  if (item.status === "quarantined") {
+    return { isolated: true };
+  }
+  try {
+    await assertGiniSkuWritesAllowed(merchant.merchantId, [item.sku, ...(item.variantSkus || [])]);
+  } catch (err) {
+    if (err?.code === "unresolved_write_lock") {
+      await GiniFullSyncItem.updateOne(
+        { _id: item._id, status: { $ne: "quarantined" } },
+        {
+          $set: {
+            status: "reconciliation_required",
+            reason: "unresolved_write_lock",
+            errorMessage: err.message,
+            finishedAt: new Date(),
+          },
+        }
+      );
+      return { isolated: true };
+    }
+    throw err;
+  }
   if (isAnyOperationallyExcludedSku([item.sku, ...(item.variantSkus || [])])) {
     await GiniFullSyncItem.updateOne(
       { _id: item._id },
@@ -1841,14 +1872,14 @@ async function processItem(job, item, merchant, administrator) {
       attemptId = attempt ? String(attempt._id) : "";
     }
     const writeAttempted = Number(currentGiniTelemetry()?.writeRequestCount || 0) > 0;
-    if (isGiniRateLimited(err) && !writeAttempted) {
+    if ((isGiniRateLimited(err) || edgeBlockedError(err)) && !writeAttempted) {
       await GiniFullSyncItem.updateOne(
         { _id: item._id },
         {
           $set: {
             status: "pending",
-            reason: "",
-            errorMessage: "",
+            reason: edgeBlockedError(err) ? "edge_blocked_read" : "",
+            errorMessage: edgeBlockedError(err) ? sanitizeGiniText(err.message) : "",
             finishedAt: null,
           },
         }
@@ -1859,7 +1890,14 @@ async function processItem(job, item, merchant, administrator) {
       { _id: item._id },
       {
         $set: {
-          status: isGiniRateLimited(err) || systemic ? "reconciliation_required" : revalidate ? "requires_revalidation" : blocked ? "blocked" : "failed",
+          status:
+            isGiniRateLimited(err) || systemic || (edgeBlockedError(err) && writeAttempted)
+              ? "reconciliation_required"
+              : revalidate
+                ? "requires_revalidation"
+                : blocked
+                  ? "blocked"
+                  : "failed",
           reason: err.code || "write_failed",
           errorMessage: sanitizeGiniText(err.message),
           syncOneAttemptId: attemptId,
@@ -1876,7 +1914,7 @@ async function processItem(job, item, merchant, administrator) {
       jobId: String(job._id),
       attemptId,
     });
-    if (systemic || isGiniRateLimited(err)) throw err;
+    if (systemic || isGiniRateLimited(err) || edgeBlockedError(err)) throw err;
     return { isolated: true };
   } finally {
     heartbeat.stop();
@@ -1900,10 +1938,17 @@ async function processItem(job, item, merchant, administrator) {
 }
 
 async function lookupExactSku(credentials, sku) {
-  const listed = await giniListProducts({ ...credentials, timeoutMs: 15000 }, { sku, per_page: 20 });
-  const rows = Array.isArray(listed.json?.data) ? listed.json.data : Array.isArray(listed.json) ? listed.json : null;
-  if (!rows) fail("The Gini SKU lookup returned an incomplete response.", 502, "lookup_failed");
-  return rows.filter((row) => String(row?.sku || "") === String(sku));
+  return lookupExactSkuComplete(credentials, sku);
+}
+
+async function writeWasAttempted(item) {
+  if (Number(item?.telemetry?.writeRequestCount || 0) > 0) return true;
+  if (!item?.syncOneAttemptId) return false;
+  const attempt = await GiniSyncOneAttempt.findById(item.syncOneAttemptId).lean();
+  if (!attempt) return true;
+  return ["creating", "sending", "uncertain_outcome", "accepted_or_queued", "failed", "verified_success"].includes(
+    String(attempt.requestStatus || "")
+  );
 }
 
 function hiddenRemote(value) {
@@ -1925,7 +1970,7 @@ async function reconcileUncertainCreate(item, credentials) {
     matches = await lookupExactSku(credentials, item.sku);
   } catch (err) {
     item.status = "reconciliation_required";
-    item.reason = "remote_lookup_failed";
+    item.reason = isGiniEdgeBlocked(err) ? "edge_blocked" : "remote_lookup_failed";
     item.errorMessage = sanitizeGiniText(err.message);
     await item.save();
     return item;
@@ -1937,19 +1982,44 @@ async function reconcileUncertainCreate(item, credentials) {
     return item;
   }
   if (!matches.length) {
+    const attempted = await writeWasAttempted(item);
+    if (!attempted) {
+      item.status = "pending";
+      item.reason = "verified_absent_retry_safe";
+      item.errorMessage = "";
+      item.finishedAt = null;
+      await item.save();
+      return item;
+    }
     item.status = "reconciliation_required";
-    item.reason = "verified_absent_awaiting_retry_approval";
+    item.reason = "verified_absent_insufficient_retry_evidence";
+    item.errorMessage =
+      "Exact SKU absence was established, but a previous create may have been sent. Absence alone is not authorization to retry.";
     await item.save();
     return item;
   }
   let detail = matches[0];
   try {
-    const got = await giniGetProduct({ ...credentials, timeoutMs: 15000 }, matches[0].id);
-    detail = got.json?.data || matches[0];
+    detail = (await readExactRemoteProduct(credentials, matches[0].id)) || matches[0];
   } catch (err) {
     item.status = "reconciliation_required";
-    item.reason = "remote_lookup_failed";
+    item.reason = isGiniEdgeBlocked(err) ? "edge_blocked" : "remote_lookup_failed";
     item.errorMessage = sanitizeGiniText(err.message);
+    await item.save();
+    return item;
+  }
+  if (String(detail?.sku || "") !== String(item.sku)) {
+    item.status = "reconciliation_required";
+    item.reason = "remote_mismatch_requires_review";
+    item.verifiedRemoteId = String(detail.id || "");
+    await item.save();
+    return item;
+  }
+  const remoteMerchantId = String(detail?.merchant_id || detail?.merchantId || detail?.merchant?.id || "");
+  if (remoteMerchantId && remoteMerchantId !== String(item.merchantId || "")) {
+    item.status = "reconciliation_required";
+    item.reason = "merchant_ownership_mismatch";
+    item.verifiedRemoteId = String(detail.id || "");
     await item.save();
     return item;
   }
@@ -1989,6 +2059,80 @@ async function reconcileUncertainCreate(item, credentials) {
       context,
     });
   }
+  return item;
+}
+
+async function reconcileUncertainUpdate(item, credentials) {
+  const remoteId = String(item.verifiedRemoteId || item.remoteGiniId || item.expectedRemoteProductId || "");
+  if (!remoteId) {
+    item.status = "reconciliation_required";
+    item.reason = "missing_verified_identity";
+    await item.save();
+    return item;
+  }
+  let matches;
+  try {
+    matches = await lookupExactSku(credentials, item.sku);
+  } catch (err) {
+    item.status = "reconciliation_required";
+    item.reason = isGiniEdgeBlocked(err) ? "edge_blocked" : "remote_lookup_failed";
+    item.errorMessage = sanitizeGiniText(err.message);
+    await item.save();
+    return item;
+  }
+  if (matches.length > 1) {
+    item.status = "reconciliation_required";
+    item.reason = "ambiguous_remote_match";
+    await item.save();
+    return item;
+  }
+  if (!matches.length || String(matches[0].id) !== remoteId) {
+    item.status = "reconciliation_required";
+    item.reason = matches.length ? "identity_mismatch" : "update_target_missing";
+    await item.save();
+    return item;
+  }
+  let detail;
+  try {
+    detail = await readExactRemoteProduct(credentials, remoteId);
+  } catch (err) {
+    item.status = "reconciliation_required";
+    item.reason = isGiniEdgeBlocked(err) ? "edge_blocked" : "remote_lookup_failed";
+    item.errorMessage = sanitizeGiniText(err.message);
+    await item.save();
+    return item;
+  }
+  if (!detail || String(detail.sku || "") !== String(item.sku) || String(detail.id || "") !== remoteId) {
+    item.status = "reconciliation_required";
+    item.reason = "identity_mismatch";
+    await item.save();
+    return item;
+  }
+  const priceMatches = Number(detail.price) === Number(item.approvedPrice);
+  const stockMatches = Number(detail.quantity) === Number(item.approvedStock);
+  if (priceMatches && stockMatches) {
+    item.status = "verified_success";
+    item.reason = "reconciled_existing_update";
+    item.verifiedRemoteId = remoteId;
+    item.remoteGiniId = remoteId;
+    item.errorMessage = "";
+    item.finishedAt = new Date();
+    await item.save();
+    return item;
+  }
+  const attempted = await writeWasAttempted(item);
+  if (!attempted) {
+    item.status = "pending";
+    item.reason = "verified_unapplied_retry_safe";
+    item.errorMessage = "";
+    item.finishedAt = null;
+    await item.save();
+    return item;
+  }
+  item.status = "reconciliation_required";
+  item.reason = "remote_write_requires_review";
+  item.errorMessage = "The remote update outcome is still uncertain. Resume stays blocked until administrator review.";
+  await item.save();
   return item;
 }
 
@@ -2032,6 +2176,10 @@ async function reconcileInterruptedItems(job, merchant) {
           await item.save();
           continue;
         }
+      }
+      if (item.requestedAction === "READY_TO_UPDATE_SIMPLE" && item.sku) {
+        await reconcileUncertainUpdate(item, credentials);
+        continue;
       }
       if (PROCESSING_STATUSES.includes(item.status)) {
         item.status = "reconciliation_required";
@@ -2200,6 +2348,22 @@ async function runJob(jobId) {
           });
           await recountJob(jobId);
           return;
+        } else if (isGiniEdgeBlocked(err)) {
+          const uncertain = await GiniFullSyncItem.countDocuments({
+            jobId: String(jobId),
+            status: { $in: ["reconciliation_required", "partial_failure"] },
+          });
+          await persistJobRateLimitObservation(jobId, "", err.retryAfter || "");
+          await touchJob(jobId, {
+            status: uncertain ? "interrupted" : "paused",
+            lastError: sanitizeGiniText(
+              uncertain
+                ? "Uncertain write requires reconciliation before the campaign can continue."
+                : err.message || "Paused after a Gini edge-block response."
+            ),
+          });
+          await recountJob(jobId);
+          return;
         } else if (err?.code === "lost_lock_ownership" || err?.code === "lost_worker_ownership") {
           await finishJob(jobId, "interrupted", sanitizeGiniText(err.message || "Lock ownership was lost."));
           return;
@@ -2288,6 +2452,7 @@ export async function startAuthorizedGiniFullSyncJob(jobId) {
 }
 
 export async function markInterruptedGiniFullSyncs() {
+  await completeRegisteringUnresolvedWriteLocks();
   await GiniFullSyncJob.updateMany(
     { status: { $in: ["queued", "running", "cancel_requested"] } },
     {
@@ -2505,7 +2670,10 @@ export async function recoverGiniFullSync(input = {}, administrator = {}) {
     jobId: String(job._id),
     status: { $in: ["reconciliation_required", "partial_failure"] },
   });
-  const blockedReview = unresolved.filter((item) => item.reason !== "verified_absent_awaiting_retry_approval");
+  const blockedReview = unresolved.filter(
+    (item) =>
+      !["verified_absent_awaiting_retry_approval", "verified_absent_insufficient_retry_evidence"].includes(item.reason)
+  );
   if (blockedReview.length) {
     fail("Unresolved products still require administrator review before recovery.", 409, "reconciliation_required");
   }

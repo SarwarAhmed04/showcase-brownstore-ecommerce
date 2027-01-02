@@ -30,6 +30,7 @@ import { GiniChangedSyncCampaignConfirmation } from "./models/GiniChangedSyncCam
 import { GiniSyncOneAttempt } from "./models/GiniSyncOneAttempt.js";
 import { GiniSyncOnePreview } from "./models/GiniSyncOnePreview.js";
 import { GiniSyncOneCreateLock } from "./models/GiniSyncOneCreateLock.js";
+import { GiniUnresolvedWriteLock } from "./models/GiniUnresolvedWriteLock.js";
 import { saveGiniConnection, testGiniConnection } from "./services/giniConnection.js";
 import { setGiniFetch } from "./services/giniClient.js";
 import { refreshGiniCategories, saveGiniCollectionMapping } from "./services/giniCollectionMapping.js";
@@ -397,6 +398,7 @@ describe("Gini Phase 15G.3 create-pilot preview token uniqueness", { concurrency
       GiniProductIdentity.syncIndexes(),
       GiniSyncSnapshot.syncIndexes(),
       GiniSyncOnePreview.syncIndexes(),
+      GiniUnresolvedWriteLock.syncIndexes(),
     ]);
     await ensureProductionPreviewTokenIndex();
   });
@@ -598,7 +600,11 @@ describe("Gini Phase 15G.3 create-pilot preview token uniqueness", { concurrency
     await waitForGiniChangedCampaignExecution();
     await waitForGiniFullSyncWorker();
     const failed = await call("GET", "/api/admin/platforms/gini/changed-sync/campaign");
-    assert.equal(["completed_with_issues", "failed", "interrupted"].includes(failed.json.campaign.status), true, JSON.stringify(failed.json.campaign));
+    assert.equal(
+      ["completed_with_issues", "failed", "interrupted", "reconciliation_required"].includes(failed.json.campaign.status),
+      true,
+      JSON.stringify(failed.json.campaign)
+    );
     assert.equal(writes.filter((row) => row.method === "POST").length, 1);
     const identityAfterFail = await GiniProductIdentity.findOne({ brownstoreProductId: String(product._id) }).lean();
     const snapshotAfterFail = await GiniSyncSnapshot.findOne({ brownstoreProductId: String(product._id) }).lean();

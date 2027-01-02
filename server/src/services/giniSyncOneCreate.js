@@ -19,6 +19,7 @@ import {
   isAnyOperationallyExcludedSku,
   isOperationallyExcludedSku,
 } from "./giniOperationalExclusions.js";
+import { assertGiniSkuWriteAllowed } from "./giniUnresolvedWriteLock.js";
 import {
   claimReadyGiniPreview,
   expireGiniPreviewAfterLookupFailure,
@@ -479,6 +480,7 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
     );
   }
   if (!verified.remoteIdentity?.confirmedAbsent) fail("The SKU is not confirmed absent from Gini.", 409, "sku_not_absent");
+  await assertGiniSkuWriteAllowed(preview.merchantId, preview.sku);
   const unresolvedCreate = await findUnresolvedCreateEvidence(preview.merchantId, preview.sku);
   if (unresolvedCreate) {
     fail(
@@ -569,6 +571,7 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
   try {
     let created;
     try {
+      await assertGiniSkuWriteAllowed(preview.merchantId, preview.sku);
       created = await giniCreateProduct(
         { ...credentials, timeoutMs: 20000 },
         {
@@ -630,7 +633,7 @@ export async function confirmGiniSyncOneCreate(input = {}, administrator = {}, o
           };
         }
         attempt.requestStatus = "uncertain_outcome";
-        attempt.verificationResult = "uncertain_timeout";
+        attempt.verificationResult = err?.code === "edge_blocked" ? "uncertain_edge_blocked" : "uncertain_timeout";
         attempt.errorMessage = sanitizeGiniText(err.message);
         attempt.finishedAt = new Date();
         await attempt.save();

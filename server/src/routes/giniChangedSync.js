@@ -34,6 +34,8 @@ import {
   recoverGiniChangedSyncCampaign,
   resumeGiniChangedSyncCampaign,
   startGiniChangedSyncCampaignExecution,
+  quarantineGiniChangedSyncCampaignItem,
+  releaseGiniChangedSyncCampaignSkuLock,
 } from "../services/giniChangedSyncCampaignExecution.js";
 import { startGiniChangedSyncCampaignSnapshotRefresh } from "../services/giniCatalogSnapshotRefresh.js";
 import { assertNoGiniSecretLeak } from "../utils/giniRedact.js";
@@ -304,5 +306,21 @@ giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/recover", asyn
     res.json(assertNoGiniSecretLeak(await recoverGiniChangedSyncCampaign(req.body || {}, administrator(req)), ""));
   } catch (err) {
     fail(res, err, "Failed to recover Changed Sync campaign");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/quarantine", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await quarantineGiniChangedSyncCampaignItem(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to quarantine Changed Sync campaign item");
+  }
+});
+
+giniChangedSyncRouter.post("/platforms/gini/changed-sync/campaign/lock/release", async (req, res) => {
+  try {
+    res.json(assertNoGiniSecretLeak(await releaseGiniChangedSyncCampaignSkuLock(req.body || {}, administrator(req)), ""));
+  } catch (err) {
+    fail(res, err, "Failed to release Changed Sync unresolved write lock");
   }
 });

@@ -81,6 +81,7 @@ export function itemStatusLabel(t, status) {
     failed: "giniItemFailed",
     partial_failure: "giniItemPartialFailure",
     reconciliation_required: "giniItemReconciliationRequired",
+    quarantined: "giniItemQuarantined",
   };
   return t?.[keys[status]] || status || "—";
 }
@@ -115,6 +116,8 @@ const CODE_KEYS = {
   ambiguous_remote_match: "giniReasonAmbiguousMatch",
   ambiguous_remote_identity: "giniAmbiguousRemote",
   uncertain_create_requires_reconciliation: "giniReasonUncertainCreate",
+  unresolved_write_lock: "giniReasonUnresolvedWriteLock",
+  quarantined_unresolved_write: "giniReasonQuarantined",
   interrupted_before_verification: "giniReasonInterrupted",
   unresolved_duplicate: "giniUnresolvedDuplicates",
   unresolved_duplicate_sku: "giniUnresolvedDuplicates",

@@ -32,6 +32,7 @@ import { normalizeGiniSku, productDisplayName, vendorFromProduct } from "../util
 import { classifyProductShape, isSupportedVariantShape, productHasGenuineVariants } from "../utils/giniVariantPlan.js";
 import { sanitizeGiniText } from "../utils/giniRedact.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
+import { assertGiniSkuWriteAllowed } from "./giniUnresolvedWriteLock.js";
 import { persistVerifiedSyncOneUpdate } from "./giniVerifiedPersistence.js";
 import {
   claimReadyGiniPreview,
@@ -893,6 +894,7 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
       sku: preview.sku,
       remoteGiniId: preview.remoteGiniId || preview.giniProductId || "",
     });
+    await assertGiniSkuWriteAllowed(preview.merchantId, preview.sku);
     const local = await validateGiniSyncOneProduct(preview.brownstoreProductId);
     if (local.blocked) fail("Local validation failed. Generate a new preview.", 409, "validation_failed");
     if (local.noRuleApplies && input.acknowledgeNoCommissionRule !== true) {
@@ -966,6 +968,7 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
     const visibility = verified.remoteDetail?.is_visible;
     let writeResult = null;
     try {
+      await assertGiniSkuWriteAllowed(preview.merchantId, preview.sku);
       writeResult = await giniPatchProductStock(
         { ...credentials, timeoutMs: 15000 },
         preview.remoteProductId,
@@ -988,7 +991,11 @@ export async function confirmGiniSyncOneUpdate(input = {}, administrator = {}, o
           reason: "timeout_readback_failed",
         }));
         attempt.requestStatus = readback.ok ? "verified_success" : "uncertain_outcome";
-        attempt.verificationResult = readback.ok ? "verified_after_timeout" : "uncertain_timeout";
+        attempt.verificationResult = readback.ok
+          ? "verified_after_timeout"
+          : err?.code === "edge_blocked"
+            ? "uncertain_edge_blocked"
+            : "uncertain_timeout";
         attempt.errorMessage = sanitizeGiniText(err.message);
         attempt.finishedAt = new Date();
         if (readback.detail) {

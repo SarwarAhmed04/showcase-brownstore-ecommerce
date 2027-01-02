@@ -46,6 +46,7 @@ import {
   isAnyOperationallyExcludedSku,
   isOperationallyExcludedSku,
 } from "./giniOperationalExclusions.js";
+import { assertGiniSkuWritesAllowed } from "./giniUnresolvedWriteLock.js";
 import {
   claimReadyGiniPreview,
   expireGiniPreviewAfterLookupFailure,
@@ -1051,8 +1052,9 @@ async function verifyCreatedVariants(credentials, remoteId, payload) {
   };
 }
 
-async function createRemoteVariants(credentials, remoteId, payload, imageFiles) {
+async function createRemoteVariants(credentials, remoteId, payload, imageFiles, merchantId) {
   assertOperationalCreateAllowed(variantCreateSkus({ payload }), "");
+  await assertGiniSkuWritesAllowed(merchantId, variantCreateSkus({ payload }));
   return giniSaveProductVariants(
     { ...credentials, timeoutMs: 20000 },
     remoteId,
@@ -1153,6 +1155,7 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
     fail("Remote SKU lookup failed. Creation is blocked. Generate a new preview after revalidation.", 409, "lookup_failed");
   }
   if (!rebuilt.remoteIdentity?.confirmedAbsent) fail("The parent SKU is not confirmed absent from Gini.", 409, "sku_not_absent");
+  await assertGiniSkuWritesAllowed(preview.merchantId, [preview.sku, ...(preview.variantSkus || [])]);
   const unresolvedParent = await findUnresolvedCreateEvidence(preview.merchantId, preview.sku);
   if (unresolvedParent) {
     fail(
@@ -1215,6 +1218,7 @@ export async function confirmGiniSyncOneCreateVariants(input = {}, administrator
   try {
     let remoteId = "";
     try {
+      await assertGiniSkuWritesAllowed(preview.merchantId, variantCreateSkus(preview));
       const created = await giniCreateProduct(
         { ...credentials, timeoutMs: 20000 },
         {
@@ -1366,7 +1370,7 @@ async function completeVariantCreation({ credentials, preview, attempt, remoteId
 
   await recordStage(attempt, "creating_variants", { requestStatus: "creating_variants", remoteProductId: remoteId });
   try {
-    await createRemoteVariants(credentials, remoteId, payload, images.images);
+    await createRemoteVariants(credentials, remoteId, payload, images.images, preview.merchantId);
   } catch (err) {
     const timedOut = isUncertainGiniWrite(err);
     let remoteVariants = [];
@@ -1488,6 +1492,7 @@ export async function resumeGiniSyncOneCreateVariants(input = {}, administrator 
   }
   if (String(parent.id) !== remoteId) fail("Resume is blocked because the remote parent ID does not match.", 409, "identity_mismatch");
   assertOperationalCreateAllowed(variantCreateSkus(preview), preview.merchantId);
+  await assertGiniSkuWritesAllowed(preview.merchantId, variantCreateSkus(preview));
 
   const lockOwner = String(options.lockOwner || giniSyncOneLockOwner(preview.brownstoreProductId));
   const writeLock = await acquireGiniProductWriteLock({

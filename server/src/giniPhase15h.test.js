@@ -30,6 +30,7 @@ import { GiniSyncOnePreview } from "./models/GiniSyncOnePreview.js";
 import { GiniRemoteCatalogSnapshot } from "./models/GiniRemoteCatalogSnapshot.js";
 import { GiniRemoteCatalogProduct } from "./models/GiniRemoteCatalogProduct.js";
 import { GiniSyncOneAttempt } from "./models/GiniSyncOneAttempt.js";
+import { GiniUnresolvedWriteLock } from "./models/GiniUnresolvedWriteLock.js";
 import { saveGiniConnection, testGiniConnection } from "./services/giniConnection.js";
 import { setGiniFetch } from "./services/giniClient.js";
 import { refreshGiniCategories, saveGiniCollectionMapping } from "./services/giniCollectionMapping.js";
@@ -362,6 +363,7 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
       GiniChangedSyncCampaignSku.syncIndexes(),
       GiniChangedSyncCampaignConfirmation.syncIndexes(),
       GiniSyncOnePreview.syncIndexes(),
+      GiniUnresolvedWriteLock.syncIndexes(),
     ]);
   });
 
@@ -1325,7 +1327,11 @@ describe("Gini Phase 15H production-ready bulk Changed Sync", { concurrency: 1, 
     );
     assert.equal(elapsedMs >= 45000, true);
     assert.equal(windows >= 4, true);
-    assert.equal(["paused", "interrupted"].includes(paused.json.campaign.status), true, JSON.stringify(paused.json.campaign));
+    assert.equal(
+      ["paused", "interrupted", "reconciliation_required"].includes(paused.json.campaign.status),
+      true,
+      JSON.stringify(paused.json.campaign)
+    );
     assert.equal(driftedItem.status, "requires_revalidation");
     assert.equal(remoteProducts.some((row) => row.sku === "WIN-NEW-24"), false);
     assert.equal(liveStats.fullCatalogLoads <= windows + 2, true, JSON.stringify(liveStats));

@@ -8,6 +8,7 @@ export const GINI_CHANGED_SYNC_CAMPAIGN_ITEM_STATUSES = [
   "requires_revalidation",
   "failed",
   "reconciliation_required",
+  "quarantined",
   "cancelled",
 ];
 

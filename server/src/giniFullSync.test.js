@@ -1524,7 +1524,7 @@ describe("Gini controlled full sync execution", { concurrency: 1, timeout: 18000
     });
     assert.equal(absent.status, 200);
     items = await call("GET", "/api/admin/platforms/gini/full-sync/items");
-    assert.equal(items.json.items[0].reason, "verified_absent_awaiting_retry_approval");
+    assert.equal(items.json.items[0].reason, "verified_absent_insufficient_retry_evidence");
     const ackOnly = await call("POST", "/api/admin/platforms/gini/full-sync/recover", {
       body: { jobId: prepared.json.job.id, confirm: true, acknowledgeReconciliation: true },
     });

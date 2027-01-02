@@ -14,6 +14,7 @@ export const GINI_FULL_SYNC_ITEM_STATUSES = [
   "failed",
   "partial_failure",
   "reconciliation_required",
+  "quarantined",
 ];
 
 const giniFullSyncItemSchema = new mongoose.Schema(

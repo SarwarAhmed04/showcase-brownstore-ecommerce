@@ -18,6 +18,7 @@ import {
   latestAdoptedBaseline,
 } from "./giniBaselineAdoption.js";
 import { findUnresolvedCreateEvidence, isAnyOperationallyExcludedSku } from "./giniOperationalExclusions.js";
+import { findHeldUnresolvedWriteLock } from "./giniUnresolvedWriteLock.js";
 import { rejectedAdoptionExclusionMatch } from "./giniAdoptionCompletionReview.js";
 import { CATALOG_SIMPLE_ACTIONS } from "./giniCatalogCampaignScope.js";
 import { collectProductSkuEntries, effectiveParentSku } from "../utils/giniSkuGroups.js";
@@ -159,6 +160,9 @@ export async function evaluateCatalogCandidate({
   const sku = effectiveParentSku(product);
   if (isAnyOperationallyExcludedSku([sku, row.sku])) {
     return { include: false, reason: "operational_sku_excluded" };
+  }
+  if ((await findHeldUnresolvedWriteLock(merchantId, sku)) || (row.sku && (await findHeldUnresolvedWriteLock(merchantId, row.sku)))) {
+    return { include: false, reason: "unresolved_write_lock", manualReview: true };
   }
   const rejected = await rejectedAdoptionExclusionMatch(
     merchantId,

@@ -37,6 +37,7 @@ import {
   primeUnresolvedCreateEvidenceCache,
   publicOperationalExclusions,
 } from "./giniOperationalExclusions.js";
+import { findHeldUnresolvedWriteLock, listHeldUnresolvedWriteLocks } from "./giniUnresolvedWriteLock.js";
 import {
   assertFrozenPilotScope,
   assertPilotPairBindings,
@@ -182,12 +183,19 @@ async function findOpenMerchantCampaign(merchantId) {
       { status: { $in: OPEN_CAMPAIGN_STATUSES } },
       {
         status: "failed",
-        manifestFrozen: { $ne: true },
-        startedAt: null,
         $or: [
-          { lastError: { $nin: [null, ""] } },
-          { lastSkuNormalized: { $nin: [null, ""] } },
-          { lastBrownstoreProductId: { $nin: [null, ""] } },
+          { manifestFrozen: true },
+          { startedAt: { $ne: null } },
+          { reconciliationRequiredCount: { $gt: 0 } },
+          {
+            manifestFrozen: { $ne: true },
+            startedAt: null,
+            $or: [
+              { lastError: { $nin: [null, ""] } },
+              { lastSkuNormalized: { $nin: [null, ""] } },
+              { lastBrownstoreProductId: { $nin: [null, ""] } },
+            ],
+          },
         ],
       },
     ],
@@ -376,6 +384,7 @@ function publicCampaign(campaign, extras = {}) {
     requiresRevalidationCount: campaign.requiresRevalidationCount || 0,
     failedCount: campaign.failedCount || 0,
     reconciliationRequiredCount: campaign.reconciliationRequiredCount || 0,
+    quarantinedCount: campaign.quarantinedCount || 0,
     remainingCount: campaign.remainingCount || 0,
     scannedEligibleCount: campaign.scannedEligibleCount || 0,
     lastError: campaign.lastError || "",
@@ -428,8 +437,78 @@ function campaignProgressPercentage(campaign) {
     Number(campaign?.cancelledCount || 0) +
     Number(campaign?.failedCount || 0) +
     Number(campaign?.requiresRevalidationCount || 0) +
-    Number(campaign?.reconciliationRequiredCount || 0);
+    Number(campaign?.reconciliationRequiredCount || 0) +
+    Number(campaign?.quarantinedCount || 0);
   return Math.max(0, Math.min(100, Math.round((done / approved) * 100)));
+}
+
+async function campaignReconciliationSummary(campaign) {
+  if (!campaign?._id) {
+    return {
+      unresolvedCount: 0,
+      quarantinedCount: 0,
+      items: [],
+      quarantinedItems: [],
+      unresolvedWriteLocks: [],
+      resumePermitted: false,
+      nextRetryAt: campaign?.rateLimitCooldownUntil || null,
+    };
+  }
+  const rows = await GiniChangedSyncCampaignItem.find({
+    campaignId: String(campaign._id),
+    status: "reconciliation_required",
+  })
+    .select("sku brownstoreProductId requestedAction status reason verifiedRemoteId")
+    .lean();
+  const quarantinedRows = await GiniChangedSyncCampaignItem.find({
+    campaignId: String(campaign._id),
+    status: "quarantined",
+  })
+    .select("sku brownstoreProductId requestedAction status reason verifiedRemoteId")
+    .lean();
+  const locks = await listHeldUnresolvedWriteLocks(campaign.merchantId, String(campaign._id));
+  const items = rows.map((row) => {
+    const reason = String(row.reason || "");
+    return {
+      sku: row.sku || "",
+      brownstoreProductId: row.brownstoreProductId || "",
+      requestedAction: row.requestedAction || "",
+      status: row.status,
+      reason,
+      classification: reason === "edge_blocked" || reason === "edge_blocked_read" ? "edge_blocked" : reason,
+      exactIdentityVerified: Boolean(row.verifiedRemoteId) && reason === "reconciled_existing_create",
+      absenceEstablished: ["verified_absent_retry_safe", "verified_absent_insufficient_retry_evidence", "verified_absent_awaiting_retry_approval"].includes(
+        reason
+      ),
+      retrySafe: reason === "verified_absent_retry_safe" || reason === "verified_unapplied_retry_safe",
+    };
+  });
+  return {
+    unresolvedCount: items.length,
+    quarantinedCount: quarantinedRows.length,
+    items,
+    quarantinedItems: quarantinedRows.map((row) => ({
+      sku: row.sku || "",
+      brownstoreProductId: row.brownstoreProductId || "",
+      requestedAction: row.requestedAction || "",
+      status: row.status,
+      reason: row.reason || "",
+      unresolvedWriteLock: locks.some((lock) => normalizeGiniSku(lock.sku) === normalizeGiniSku(row.sku)),
+    })),
+    unresolvedWriteLocks: locks.map((lock) => ({
+      sku: lock.sku || "",
+      status: lock.status,
+      campaignId: lock.campaignId || "",
+      writeRequestCount: lock.writeRequestCount || 0,
+      originalRequestStatus: lock.originalRequestStatus || "",
+      originalVerificationResult: lock.originalVerificationResult || "",
+    })),
+    resumePermitted:
+      items.length === 0 &&
+      ["paused", "interrupted"].includes(campaign.status) &&
+      !(campaign.rateLimitCooldownUntil && new Date(campaign.rateLimitCooldownUntil).getTime() > Date.now()),
+    nextRetryAt: campaign.rateLimitCooldownUntil || null,
+  };
 }
 
 function campaignResumeBlockedReason(campaign) {
@@ -676,6 +755,7 @@ export async function recountCampaign(campaignId) {
     requiresRevalidationCount,
     failedCount,
     reconciliationRequiredCount,
+    quarantinedCount,
   ] = await Promise.all([
     GiniChangedSyncCampaignItem.countDocuments(match),
     GiniChangedSyncCampaignItem.countDocuments({ ...match, requestedAction: { $regex: "^READY_TO_CREATE" } }),
@@ -693,6 +773,7 @@ export async function recountCampaign(campaignId) {
     GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "requires_revalidation" }),
     GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "failed" }),
     GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "reconciliation_required" }),
+    GiniChangedSyncCampaignItem.countDocuments({ ...match, status: "quarantined" }),
   ]);
   const remainingCount = pendingCount + processingCount + requiresRevalidationCount;
   const patch = {
@@ -712,6 +793,7 @@ export async function recountCampaign(campaignId) {
     requiresRevalidationCount,
     failedCount,
     reconciliationRequiredCount,
+    quarantinedCount,
     remainingCount,
   };
   await GiniChangedSyncCampaign.updateOne({ _id: campaignId }, { $set: patch });
@@ -946,6 +1028,10 @@ async function evaluateCandidate(row, { product, identity, snapshot, adoption, v
   if (!product) return { include: false, reason: "missing_source_product" };
   if (isAnyOperationallyExcludedSku([row.sku, ...outboundSkus(row).variants])) {
     return { include: false, reason: "operational_sku_excluded" };
+  }
+  for (const sku of outboundSkus(row).all) {
+    const lockedSku = await findHeldUnresolvedWriteLock(campaign.merchantId || row.merchantId, sku);
+    if (lockedSku) return { include: false, reason: "unresolved_write_lock", manualReview: true };
   }
   const { rejectedAdoptionExclusionMatch } = await import("./giniAdoptionCompletionReview.js");
   const rejected = await rejectedAdoptionExclusionMatch(
@@ -1738,6 +1824,8 @@ function startPreparation(campaignId) {
 export async function markInterruptedGiniChangedSyncCampaigns() {
   const { recoverGiniChangedSyncCampaignOutcomes } = await import("./giniChangedSyncCampaignExecution.js");
   const { markInterruptedCatalogSnapshotRefreshes } = await import("./giniCatalogSnapshotRefresh.js");
+  const { completeRegisteringUnresolvedWriteLocks } = await import("./giniUnresolvedWriteLock.js");
+  await completeRegisteringUnresolvedWriteLocks();
   await recoverGiniChangedSyncCampaignOutcomes();
   await markInterruptedCatalogSnapshotRefreshes();
   await GiniChangedSyncCampaign.updateMany(
@@ -1763,14 +1851,21 @@ export async function markInterruptedGiniChangedSyncCampaigns() {
       campaignId: String(campaign._id),
       status: "reconciliation_required",
     });
+    const quarantined = await GiniChangedSyncCampaignItem.countDocuments({
+      campaignId: String(campaign._id),
+      status: "quarantined",
+    });
     await GiniChangedSyncCampaign.updateOne(
       { _id: campaign._id },
       {
         $set: {
-          status: uncertain ? "reconciliation_required" : "interrupted",
+          status: uncertain ? "reconciliation_required" : quarantined ? "paused" : "interrupted",
           lastError: uncertain
             ? "Campaign execution interrupted with uncertain writes that require reconciliation."
-            : "Campaign execution interrupted before completion.",
+            : quarantined
+              ? "Campaign execution interrupted with quarantined unresolved writes. Manual resume is required."
+              : "Campaign execution interrupted before completion.",
+          pauseReason: quarantined && !uncertain ? "Quarantined unresolved writes remain isolated. Manual resume is required." : "",
           pauseRequested: false,
           controlAction: "",
         },
@@ -1831,6 +1926,7 @@ export async function getGiniChangedSyncCampaignStatus() {
   const snapshotId = campaign?.catalogSnapshotId || campaign?.approvalScope?.catalogSnapshotId || "";
   const snapshot = snapshotId ? await GiniRemoteCatalogSnapshot.findById(snapshotId).lean() : null;
   const catalogSnapshotFresh = snapshotCanProveAbsence(snapshot);
+  const reconciliation = await campaignReconciliationSummary(campaign);
   return {
     campaign: publicCampaign(campaign, {
       batchLimit,
@@ -1839,6 +1935,7 @@ export async function getGiniChangedSyncCampaignStatus() {
       catalogSnapshotFetchedAt: snapshot?.fetchedAt || campaign?.catalogSnapshotFetchedAt || null,
       catalogSnapshotFresh,
       catalogSnapshotRefreshRequired: Boolean(campaign?.manifestFrozen && isCatalogCampaignScope(campaign?.approvalScope) && !catalogSnapshotFresh),
+      reconciliation,
     }),
     confirmationSummary: await confirmationSummary(campaign, preview),
     executionStarted: Boolean(campaign?.startedAt),
@@ -1893,16 +1990,14 @@ export async function streamGiniChangedSyncCampaignCsv(query = {}, writable) {
     "approvedStock",
     "verifiedRemoteId",
     "reason",
+    "quarantined",
+    "unresolvedWriteLock",
   ];
   writable.write(`${header.join(",")}\n`);
-  const cursor = GiniChangedSyncCampaignItem.find({
-    merchantId: merchant.merchantId,
-    campaignId: String(campaign._id),
-  })
-    .sort({ skuNormalized: 1, brownstoreProductId: 1 })
-    .lean()
-    .cursor();
-  for await (const row of cursor) {
+  const locks = await listHeldUnresolvedWriteLocks(merchant.merchantId, String(campaign._id));
+  const lockedSkus = new Set(locks.map((lock) => String(lock.skuNormalized || "")));
+  const writeRow = (row) => {
+    const quarantined = row.status === "quarantined";
     const values = [
       row.sku,
       row.brownstoreProductId,
@@ -1912,9 +2007,29 @@ export async function streamGiniChangedSyncCampaignCsv(query = {}, writable) {
       row.approvedStock,
       row.verifiedRemoteId,
       row.reason,
+      quarantined ? "yes" : "no",
+      lockedSkus.has(String(row.skuNormalized || "")) ? "held" : "",
     ].map((value) => `"${String(value ?? "").replace(/"/g, '""')}"`);
     writable.write(`${values.join(",")}\n`);
-  }
+  };
+  const quarantinedCursor = GiniChangedSyncCampaignItem.find({
+    merchantId: merchant.merchantId,
+    campaignId: String(campaign._id),
+    status: "quarantined",
+  })
+    .sort({ skuNormalized: 1, brownstoreProductId: 1 })
+    .lean()
+    .cursor();
+  for await (const row of quarantinedCursor) writeRow(row);
+  const cursor = GiniChangedSyncCampaignItem.find({
+    merchantId: merchant.merchantId,
+    campaignId: String(campaign._id),
+    status: { $ne: "quarantined" },
+  })
+    .sort({ skuNormalized: 1, brownstoreProductId: 1 })
+    .lean()
+    .cursor();
+  for await (const row of cursor) writeRow(row);
 }
 
 async function assertNoLegacyChangedSync(merchantId) {

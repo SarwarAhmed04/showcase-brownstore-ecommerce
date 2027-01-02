@@ -1,6 +1,7 @@
 import { GiniSyncOneAttempt } from "../models/GiniSyncOneAttempt.js";
 import { normalizeGiniSku } from "../utils/giniSkuMatch.js";
 import { GiniClientError } from "./giniClient.js";
+import { findHeldUnresolvedWriteLock } from "./giniUnresolvedWriteLock.js";
 
 export const GINI_OPERATIONAL_EXCLUSION_POLICY = {
   id: "gini-temporary-operational-exclusions",
@@ -105,6 +106,15 @@ export async function findUnresolvedCreateEvidence(merchantId, sku) {
   const raw = String(sku || "").trim();
   const key = normalizeGiniSku(raw);
   if (!merchantId || !key) return null;
+  const lock = await findHeldUnresolvedWriteLock(merchantId, raw);
+  if (lock) {
+    return {
+      blocked: true,
+      reason: "unresolved_write_lock",
+      requestStatus: lock.originalRequestStatus || "failed",
+      sku: lock.sku || raw,
+    };
+  }
   const attempts = await loadUnresolvedCreateAttempts(merchantId);
   const attempt = attempts.find((row) => normalizeGiniSku(row.sku) === key);
   if (attempt) {

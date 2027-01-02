@@ -28,7 +28,8 @@ export function campaignProgressPercentage(campaign = {}) {
     Number(campaign.cancelledCount || 0) +
     Number(campaign.failedCount || 0) +
     Number(campaign.requiresRevalidationCount || 0) +
-    Number(campaign.reconciliationRequiredCount || 0);
+    Number(campaign.reconciliationRequiredCount || 0) +
+    Number(campaign.quarantinedCount || 0);
   return Math.max(0, Math.min(100, Math.round((done / approved) * 100)));
 }
 
@@ -85,11 +86,15 @@ export function campaignControls(campaign = {}, executionEnabled = false, gate =
     ),
     recover: ["interrupted", "failed"].includes(status),
     reconcile: status === "reconciliation_required" || Number(campaign.reconciliationRequiredCount || 0) > 0,
+    quarantine:
+      Number(campaign.reconciliationRequiredCount || 0) > 0 ||
+      status === "reconciliation_required" ||
+      (status === "failed" && Number(campaign.reconciliationRequiredCount || 0) > 0),
     start: scopeEnabled && status === "confirmed" && !bulkBlocked,
     refreshSnapshot:
       ["catalog", "catalog_canary"].includes(mode) &&
       campaign.manifestFrozen === true &&
-      ["prepared", "confirmed", "paused", "interrupted"].includes(status) &&
+      ["prepared", "confirmed", "paused", "interrupted", "failed", "reconciliation_required"].includes(status) &&
       !["fetching", "revalidating"].includes(campaign.snapshotRefreshStatus),
   };
 }
@@ -153,6 +158,8 @@ export function prepareCampaignBlockedMessage(t, reason) {
 
 export function resumeBlockedMessage(t, reason) {
   if (reason === "reconciliation_required") return t.giniResumeBlockedUncertain;
+  if (reason === "edge_blocked") return t.giniResumeBlockedEdge;
+  if (reason === "auth_failed" || reason === "not_connected") return t.giniResumeBlockedAuth;
   if (reason === "rate_limit_cooldown") return t.giniResumeBlockedCooldown;
   if (reason === "mapping_changed") return t.giniResumeBlockedMapping;
   if (reason === "commission_changed") return t.giniResumeBlockedCommission;

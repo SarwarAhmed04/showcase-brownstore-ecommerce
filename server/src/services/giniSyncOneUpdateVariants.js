@@ -27,6 +27,7 @@ import { evaluateGiniVendorEligibility } from "./giniVendorMapping.js";
 import { loadEligibilityContext } from "./giniVariantMapping.js";
 import { giniSyncOneLockOwner } from "./giniSyncOne.js";
 import { acquireGiniProductWriteLock, releaseGiniProductWriteLock } from "./giniProductWriteLock.js";
+import { assertGiniSkuWriteAllowed } from "./giniUnresolvedWriteLock.js";
 import { persistVerifiedSyncOneUpdate } from "./giniVerifiedPersistence.js";
 import {
   claimReadyGiniPreview,
@@ -785,6 +786,7 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
       sku: preview.sku,
       remoteGiniId: preview.remoteGiniId || preview.giniProductId || "",
     });
+    await assertGiniSkuWriteAllowed(preview.merchantId, preview.sku);
     const verified = await verifyGiniSyncOneVariantUpdateRemote(preview.brownstoreProductId);
     if (verified.remoteIdentity?.lookupFailed) {
       await expireGiniPreviewAfterLookupFailure(claimedPreview);
@@ -871,6 +873,8 @@ export async function confirmGiniSyncOneUpdateVariants(input = {}, administrator
           price: row.proposedPrice,
           quantity: row.proposedQuantity,
         };
+        await assertGiniSkuWriteAllowed(preview.merchantId, preview.sku);
+        if (row.giniSku || row.sku) await assertGiniSkuWriteAllowed(preview.merchantId, row.giniSku || row.sku);
         await giniPatchProductStock({ ...credentials, timeoutMs: 15000 }, preview.remoteProductId, body);
         applied.push(body);
       }
